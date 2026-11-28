@@ -57,6 +57,7 @@ sudo ./deploy/install-linux.sh ./dist/patchnest-agent-linux-amd64 ./config.json
 ```
 
 The installer creates an unprivileged `patchnest-agent` user, prompts for the bootstrap key without echoing it, registers and sends the first observation, then enables the systemd service. It places configuration in `/etc/patchnest-agent/config.json` and the token in `/var/lib/patchnest-agent/state.json`.
+The installer and service set `PATCHNEST_STATE_FILE` to that writable state path even if the copied config contains a relative `state_file`.
 
 ## Install on Windows (Task Scheduler)
 

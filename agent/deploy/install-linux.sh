@@ -43,7 +43,7 @@ if [[ ! -f /var/lib/patchnest-agent/state.json ]]; then
     echo "A bootstrap key is required for first registration." >&2
     exit 1
   fi
-  runuser -u patchnest-agent -- /usr/local/bin/patchnest-agent \
+  runuser -u patchnest-agent -- env PATCHNEST_STATE_FILE=/var/lib/patchnest-agent/state.json /usr/local/bin/patchnest-agent \
     -config /etc/patchnest-agent/config.json -once
   unset PATCHNEST_BOOTSTRAP_KEY
 fi

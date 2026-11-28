@@ -75,6 +75,12 @@ func loadConfig(path string) (config, error) {
 	} else if !filepath.IsAbs(c.StateFile) {
 		c.StateFile = filepath.Join(filepath.Dir(absPath), c.StateFile)
 	}
+	if stateFile := os.Getenv("PATCHNEST_STATE_FILE"); stateFile != "" {
+		if !filepath.IsAbs(stateFile) {
+			return c, errors.New("PATCHNEST_STATE_FILE must be an absolute path")
+		}
+		c.StateFile = stateFile
+	}
 	if key := os.Getenv("PATCHNEST_BOOTSTRAP_KEY"); key != "" {
 		c.BootstrapKey = key
 	}
