@@ -13,7 +13,7 @@ Unicode true
 !include "LogicLib.nsh"
 
 Name "Patchnest Agent ${VERSION}"
-OutFile "${__FILEDIR__}\..\dist\Patchnest-Agent-Setup-${ARCH}.exe"
+OutFile "..\dist\Patchnest-Agent-Setup-${ARCH}.exe"
 InstallDir "$PROGRAMFILES64\Patchnest Agent"
 RequestExecutionLevel admin
 ShowInstDetails show
@@ -179,11 +179,11 @@ Section "Install"
   SetRegView 64
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
-  File "/oname=patchnest-agent.exe" "${__FILEDIR__}\..\dist\patchnest-agent-windows-${ARCH}.exe"
+  File "/oname=patchnest-agent.exe" "..\dist\patchnest-agent-windows-${ARCH}.exe"
   SetOutPath "$INSTDIR"
-  File "${__FILEDIR__}\install-windows.ps1"
-  File "${__FILEDIR__}\run-windows.ps1"
-  File "${__FILEDIR__}\uninstall-windows.ps1"
+  File "install-windows.ps1"
+  File "run-windows.ps1"
+  File "uninstall-windows.ps1"
 
   StrCpy $NativePowerShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
   System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_SERVER_URL", "$ServerUrl").r0'
