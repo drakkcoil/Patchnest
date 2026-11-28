@@ -1,0 +1,1117 @@
+const API_BASE =
+  window.PATCHNEST_API_BASE ||
+  (location.port === "5173" || location.port === "8080"
+    ? "http://localhost:4100"
+    : "");
+const app = document.getElementById("app");
+const icons = {
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+  rack: '<rect x="4" y="2" width="16" height="20" rx="2"/><path d="M4 8h16M4 14h16"/><path d="M8 5h.01M8 11h.01M8 17h.01"/>',
+  devices:
+    '<rect x="3" y="3" width="18" height="13" rx="2"/><path d="M8 21h8M12 16v5"/>',
+  cable:
+    '<path d="M7 6h9a4 4 0 0 1 4 4v3a4 4 0 0 1-4 4H8"/><path d="M7 3v6M4 4v4M8 14v6M5 15v4"/>',
+  network:
+    '<rect x="9" y="2" width="6" height="5" rx="1"/><rect x="2" y="17" width="6" height="5" rx="1"/><rect x="16" y="17" width="6" height="5" rx="1"/><path d="M12 7v5M5 17v-5h14v5"/>',
+  agent:
+    '<rect x="3" y="4" width="18" height="14" rx="2"/><path d="M7 21h10M12 18v3M7 9l2 2-2 2M12 13h4"/>',
+  settings:
+    '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06-1.91 1.91-.06-.06A1.65 1.65 0 0 0 16 18.4a1.65 1.65 0 0 0-1 .6V21H9v-2a1.65 1.65 0 0 0-1-.6 1.65 1.65 0 0 0-1.82.33l-.06.06-1.91-1.91.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-.6-1H2v-4h2a1.65 1.65 0 0 0 .6-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06 1.91-1.91.06.06A1.65 1.65 0 0 0 8 5.6a1.65 1.65 0 0 0 1-.6V3h6v2a1.65 1.65 0 0 0 1 .6 1.65 1.65 0 0 0 1.82-.33l.06-.06 1.91 1.91-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 .6 1h2v4h-2a1.65 1.65 0 0 0-.6 1z"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>',
+  bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/>',
+  down: '<path d="m6 9 6 6 6-6"/>',
+  menu: '<path d="M3 6h18M3 12h18M3 18h18"/>',
+  bolt: '<path d="m13 2-9 12h7l-1 8 10-12h-7z"/>',
+  activity: '<path d="M3 12h4l3-7 4 14 3-7h4"/>',
+  location:
+    '<path d="M20 10c0 5-8 12-8 12S4 15 4 10a8 8 0 1 1 16 0z"/><circle cx="12" cy="10" r="2"/>',
+  server:
+    '<rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.01M7 17.5h.01M12 6.5h5M12 17.5h5"/>',
+  switch:
+    '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M6 10h2M11 10h2M16 10h2M6 14h2M11 14h2M16 14h2"/>',
+  router:
+    '<rect x="3" y="11" width="18" height="9" rx="2"/><path d="M7 11V4m10 7V4M5 5l2-2 2 2M15 5l2-2 2 2M7 16h.01M11 16h.01"/>',
+  storage:
+    '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 2 4 3 9 3s9-1 9-3V5M3 12c0 2 4 3 9 3s9-1 9-3"/>',
+  edit: '<path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L9 17l-4 1 1-4z"/>',
+  trash: '<path d="M3 6h18M8 6V4h8v2M6 6l1 15h10l1-15M10 10v7M14 10v7"/>',
+  chevron: '<path d="m9 18 6-6-6-6"/>',
+  copy: '<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/>',
+  download: '<path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v4h16v-4"/>',
+  info: '<circle cx="12" cy="12" r="10"/><path d="M12 10v7M12 7h.01"/>',
+  link: '<path d="M10 13a5 5 0 0 0 7 .5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>',
+  check: '<path d="m4 12 5 5L20 6"/>',
+  cube: '<path d="M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+};
+const svg = (name, size = 20) =>
+  `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || icons.cube}</svg>`;
+const esc = (value) =>
+  String(value ?? "").replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ],
+  );
+const byId = (id, list) => list.find((item) => String(item.id) === String(id));
+const n = (v) => Number(v || 0).toLocaleString();
+const dateAgo = (raw) => {
+  if (!raw) return "Never";
+  const diff = Math.max(0, Date.now() - new Date(raw).getTime());
+  if (!Number.isFinite(diff)) return "—";
+  if (diff < 60000) return "Just now";
+  if (diff < 3600000) return `${Math.floor(diff / 60000)} min ago`;
+  if (diff < 86400000) return `${Math.floor(diff / 3600000)} hr ago`;
+  return `${Math.floor(diff / 86400000)} d ago`;
+};
+const demoData = () => {
+  const now = Date.now();
+  const racks = [
+    {
+      id: "r1",
+      name: "Main rack",
+      site: "Home lab",
+      room: "Server room",
+      heightU: 24,
+      powerCapacityWatts: 2200,
+      notes: "Primary network and compute rack",
+    },
+    {
+      id: "r2",
+      name: "Network cabinet",
+      site: "Home lab",
+      room: "Utility closet",
+      heightU: 12,
+      powerCapacityWatts: 900,
+      notes: "Patch and gateway equipment",
+    },
+  ];
+  const devices = [
+    {
+      id: "d1",
+      name: "core-switch-01",
+      hostname: "core-switch-01",
+      ip: "192.168.1.2",
+      mac: "6C:1A:6F:12:34:01",
+      vendor: "Ubiquiti",
+      model: "USW Pro 24",
+      type: "switch",
+      status: "online",
+      rackId: "r1",
+      rackUnit: 20,
+      rackHeightU: 1,
+      powerDrawWatts: 42,
+      source: "demo",
+      lastSeenAt: new Date(now - 120000).toISOString(),
+      ports: [22, 80, 443],
+      services: ["ssh", "http", "https"],
+      notes: "Core aggregation switch",
+    },
+    {
+      id: "d2",
+      name: "compute-node-01",
+      hostname: "compute-node-01",
+      ip: "192.168.1.10",
+      mac: "D8:5E:D3:1A:40:11",
+      vendor: "Dell",
+      model: "PowerEdge R740",
+      type: "server",
+      status: "online",
+      rackId: "r1",
+      rackUnit: 15,
+      rackHeightU: 2,
+      powerDrawWatts: 325,
+      source: "demo",
+      lastSeenAt: new Date(now - 180000).toISOString(),
+      ports: [22, 443],
+      services: ["ssh", "https"],
+      notes: "Proxmox cluster node",
+    },
+    {
+      id: "d3",
+      name: "nas-primary",
+      hostname: "nas-primary",
+      ip: "192.168.1.20",
+      mac: "D8:5E:D3:1A:40:22",
+      vendor: "Synology",
+      model: "RS1221+",
+      type: "storage",
+      status: "online",
+      rackId: "r1",
+      rackUnit: 11,
+      rackHeightU: 2,
+      powerDrawWatts: 112,
+      source: "demo",
+      lastSeenAt: new Date(now - 300000).toISOString(),
+      ports: [80, 443, 5000],
+      services: ["http", "https"],
+      notes: "Shared storage and backups",
+    },
+    {
+      id: "d4",
+      name: "gateway-01",
+      hostname: "gateway-01",
+      ip: "192.168.1.1",
+      mac: "74:83:C2:8E:22:50",
+      vendor: "Ubiquiti",
+      model: "UDM Pro",
+      type: "router",
+      status: "online",
+      rackId: "r2",
+      rackUnit: 10,
+      rackHeightU: 1,
+      powerDrawWatts: 38,
+      source: "demo",
+      lastSeenAt: new Date(now - 110000).toISOString(),
+      ports: [53, 80, 443],
+      services: ["dns", "https"],
+      notes: "Primary gateway",
+    },
+    {
+      id: "d5",
+      name: "patch-panel-a",
+      hostname: "",
+      ip: "",
+      mac: "",
+      vendor: "",
+      model: "24 port",
+      type: "patch panel",
+      status: "unknown",
+      rackId: "r2",
+      rackUnit: 12,
+      rackHeightU: 1,
+      powerDrawWatts: 0,
+      source: "demo",
+      lastSeenAt: null,
+      ports: [],
+      services: [],
+      notes: "Structured cabling",
+    },
+    {
+      id: "d6",
+      name: "lab-mini-02",
+      hostname: "lab-mini-02",
+      ip: "192.168.20.32",
+      mac: "98:FA:9B:22:10:02",
+      vendor: "Lenovo",
+      model: "ThinkCentre Tiny",
+      type: "server",
+      status: "offline",
+      rackId: null,
+      rackUnit: null,
+      rackHeightU: 1,
+      powerDrawWatts: 35,
+      source: "demo",
+      lastSeenAt: new Date(now - 86400000).toISOString(),
+      ports: [22],
+      services: ["ssh"],
+      notes: "",
+    },
+  ];
+  const cables = [
+    {
+      id: "c1",
+      label: "C-001",
+      fromDeviceId: "d4",
+      fromPort: "LAN 1",
+      toDeviceId: "d1",
+      toPort: "Port 1",
+      type: "Cat6A",
+      color: "green",
+      notes: "Gateway uplink",
+    },
+    {
+      id: "c2",
+      label: "C-002",
+      fromDeviceId: "d1",
+      fromPort: "Port 5",
+      toDeviceId: "d2",
+      toPort: "NIC 1",
+      type: "Cat6A",
+      color: "blue",
+      notes: "",
+    },
+    {
+      id: "c3",
+      label: "C-003",
+      fromDeviceId: "d1",
+      fromPort: "Port 6",
+      toDeviceId: "d3",
+      toPort: "LAN 1",
+      type: "Cat6A",
+      color: "blue",
+      notes: "",
+    },
+  ];
+  const vlans = [
+    {
+      id: "v1",
+      number: 1,
+      name: "Management",
+      subnet: "192.168.1.0/24",
+      gateway: "192.168.1.1",
+      site: "Home lab",
+      notes: "Core infrastructure",
+    },
+    {
+      id: "v2",
+      number: 20,
+      name: "Services",
+      subnet: "192.168.20.0/24",
+      gateway: "192.168.20.1",
+      site: "Home lab",
+      notes: "Application hosts",
+    },
+    {
+      id: "v3",
+      number: 30,
+      name: "IoT",
+      subnet: "192.168.30.0/24",
+      gateway: "192.168.30.1",
+      site: "Home lab",
+      notes: "Isolated devices",
+    },
+  ];
+  const agents = [
+    {
+      id: "a1",
+      name: "homelab-probe",
+      hostname: "lab-mini-01",
+      os: "linux",
+      status: "online",
+      lastSeenAt: new Date(now - 110000).toISOString(),
+      lastIp: "192.168.1.15",
+      scanCidrs: ["192.168.1.0/24", "192.168.20.0/24"],
+    },
+  ];
+  const serviceLogs = [
+    {
+      id: "l1",
+      deviceId: "d2",
+      title: "Firmware update",
+      details: "Updated BIOS and remote management firmware.",
+      performedAt: new Date(now - 7 * 86400000).toISOString(),
+      nextDueAt: null,
+    },
+    {
+      id: "l2",
+      deviceId: "d3",
+      title: "Drive health check",
+      details: "All drives healthy.",
+      performedAt: new Date(now - 14 * 86400000).toISOString(),
+      nextDueAt: null,
+    },
+  ];
+  return {
+    devices,
+    racks,
+    cables,
+    vlans,
+    agents,
+    serviceLogs,
+    summary: {
+      devices: { total: devices.length, online: 4, offline: 1, unknown: 1 },
+      agents: { total: 1, online: 1 },
+      racks: { total: 2, occupiedUnits: 7, totalUnits: 36 },
+      cables: { total: 3 },
+      vlans: { total: 3 },
+      power: { drawWatts: 552, capacityWatts: 3100 },
+    },
+  };
+};
+const state = {
+  page: "overview",
+  data: demoData(),
+  demo: false,
+  apiError: false,
+  loading: true,
+  needsAuth: false,
+  adminToken: sessionStorage.getItem("patchnest_admin_token") || "",
+  search: "",
+  filter: "all",
+  selectedRackId: null,
+  selectedDeviceId: null,
+  modal: null,
+  mobileOpen: false,
+  toast: null,
+};
+const navPrimary = [
+  ["overview", "grid", "Overview"],
+  ["racks", "rack", "Racks"],
+  ["devices", "devices", "Devices"],
+  ["cables", "cable", "Cables"],
+  ["network", "network", "Network"],
+  ["agents", "agent", "Agents"],
+];
+async function api(path, options = {}) {
+  const response = await fetch(`${API_BASE}${path}`, {
+    ...options,
+    headers: {
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(state.adminToken
+        ? { Authorization: `Bearer ${state.adminToken}` }
+        : {}),
+      ...(options.headers || {}),
+    },
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    const error = new Error(
+      body.error || body.message || `Request failed (${response.status})`,
+    );
+    error.status = response.status;
+    throw error;
+  }
+  return response.status === 204 ? null : response.json();
+}
+async function loadAll(silent = false) {
+  if (!silent) {
+    state.loading = true;
+    render();
+  }
+  try {
+    await api("/api/auth/check");
+    const keys = [
+      "summary",
+      "devices",
+      "racks",
+      "cables",
+      "vlans",
+      "agents",
+      "service-logs",
+    ];
+    const results = await Promise.all(keys.map((k) => api(`/api/${k}`)));
+    const data = {};
+    keys.forEach(
+      (key, i) =>
+        (data[key] = key === "summary" ? results[i] : results[i].items || []),
+    );
+    data.serviceLogs = data["service-logs"];
+    delete data["service-logs"];
+    state.data = data;
+    state.demo = false;
+    state.apiError = false;
+    state.needsAuth = false;
+    if (!byId(state.selectedRackId, data.racks))
+      state.selectedRackId = data.racks[0]?.id || null;
+    if (!byId(state.selectedDeviceId, data.devices))
+      state.selectedDeviceId = data.devices[0]?.id || null;
+  } catch (err) {
+    if (err.status === 401) {
+      state.needsAuth = true;
+      state.demo = false;
+      state.apiError = false;
+    } else if (!silent || !state.demo) {
+      state.data = demoData();
+      state.demo = true;
+      state.apiError = true;
+      state.needsAuth = false;
+      if (!state.selectedRackId) state.selectedRackId = "r1";
+      if (!state.selectedDeviceId) state.selectedDeviceId = "d1";
+    }
+  } finally {
+    state.loading = false;
+    render();
+  }
+}
+const statusLabel = (s) =>
+  s === "online" ? "Online" : s === "offline" ? "Offline" : "Unknown";
+function status(s) {
+  const key = ["online", "offline"].includes(s) ? s : "unknown";
+  return `<span class="status ${key}"><i class="status-dot"></i>${statusLabel(key)}</span>`;
+}
+function deviceName(d) {
+  return d?.name || d?.hostname || d?.ip || "Unnamed device";
+}
+function deviceType(d) {
+  return String(d?.type || "device").toLowerCase();
+}
+function deviceIcon(d) {
+  const t = deviceType(d);
+  return ["server", "switch", "router", "storage"].includes(t) ? t : "devices";
+}
+function deviceLabel(d) {
+  return `<span class="name-cell"><span class="device-icon ${esc(deviceType(d))}">${svg(deviceIcon(d))}</span><span><strong>${esc(deviceName(d))}</strong><small>${esc(d.model || d.vendor || d.type || "Device")}</small></span></span>`;
+}
+function rackName(id) {
+  return byId(id, state.data.racks)?.name || "Unassigned";
+}
+function statCard(label, value, meta, icon) {
+  return `<article class="stat-card"><div class="stat-top"><span>${label}</span><span class="stat-icon">${svg(icon)}</span></div><div class="stat-number">${n(value)}</div><div class="stat-meta">${meta}</div></article>`;
+}
+function empty(title, body, action = "", icon = "cube") {
+  return `<div class="empty"><div class="empty-icon">${svg(icon)}</div><strong>${esc(title)}</strong><p>${esc(body)}</p>${action}</div>`;
+}
+function pageHeader(kicker, title, subtitle, actions = "") {
+  return `<div class="page-head"><div><p class="eyebrow">${esc(kicker)}</p><h1 class="page-title">${esc(title)}</h1><p class="page-subtitle">${esc(subtitle)}</p></div><div class="head-actions">${actions}</div></div>`;
+}
+function render() {
+  if (state.needsAuth) {
+    app.innerHTML = renderLogin();
+    return;
+  }
+  const page = state.page;
+  app.innerHTML = `<div class="shell"><div class="mobile-overlay ${state.mobileOpen ? "show" : ""}" data-action="close-mobile"></div><aside class="sidebar ${state.mobileOpen ? "open" : ""}"><a href="#overview" class="brand" data-page="overview"><span class="brand-mark">${svg("rack", 21)}</span><span><span class="brand-name">PATCHNEST</span><span class="brand-sub">Infrastructure mapped</span></span></a><div class="nav-label">Workspace</div><nav class="nav" aria-label="Main navigation">${navPrimary.map(([id, icon, label]) => `<button class="nav-item ${page === id ? "active" : ""}" data-page="${id}">${svg(icon)}<span>${label}</span>${id === "agents" && state.data.agents.length ? `<span class="nav-badge">${state.data.agents.length}</span>` : ""}</button>`).join("")}</nav><div class="nav-spacer"></div><div class="nav-label">Manage</div><nav class="nav"><button class="nav-item ${page === "settings" ? "active" : ""}" data-page="settings">${svg("settings")}<span>Settings</span></button></nav><div class="sidebar-bottom"><div class="community-card"><p class="eyebrow">OPEN SOURCE & FREE</p><strong>Your infrastructure,<br>your source of truth.</strong><p>Bring racks, network records and live discovery together.</p><a href="https://github.com/drakkcoil/Patchnest" target="_blank" rel="noopener">View project on GitHub</a></div><div class="sidebar-footer"><i class="status-dot ${state.demo ? "" : "online"}"></i>${state.demo ? "Preview mode · sample data" : "Connected to Patchnest API"}</div></div></aside><main class="main"><header class="topbar"><div class="breadcrumb"><button class="icon-button mobile-header" data-action="open-mobile" aria-label="Open menu">${svg("menu")}</button><span>Workspace</span>${svg("chevron", 13)}<strong>${esc(page === "devices" ? "Devices" : page.charAt(0).toUpperCase() + page.slice(1))}</strong></div><div class="top-actions"><span class="live"><i class="status-dot ${state.demo ? "" : "online"}"></i>${state.demo ? "Demo preview" : "Local workspace"}</span><span class="top-divider"></span><button class="icon-button" data-action="refresh" aria-label="Refresh data" title="Refresh data">${svg("activity")}</button><div class="avatar" aria-label="Patchnest workspace">PN</div></div></header><div class="content">${state.demo ? `<div class="banner">${svg("info")}<span><strong>Preview mode.</strong> This is sample data. Start the API and choose Retry to see your own infrastructure.</span><button class="btn small" data-action="refresh">Retry</button></div>` : ""}${state.loading ? `<div class="panel">${empty("Loading workspace", "Connecting to your Patchnest API…", "", "activity")}</div>` : renderPage()}<div class="footer-note">Patchnest · Open source infrastructure mapping</div></div></main></div>${state.modal ? renderModal() : ""}${state.toast ? `<div class="toast ${state.toast.error ? "error" : ""}" role="status">${esc(state.toast.message)}</div>` : ""}`;
+}
+function renderLogin() {
+  return `<div class="login-screen"><div class="login-ambient"></div><div class="login-card"><div class="brand"><span class="brand-mark">${svg("rack", 21)}</span><span><span class="brand-name">PATCHNEST</span><span class="brand-sub">Infrastructure mapped</span></span></div><p class="eyebrow">SECURE WORKSPACE</p><h1>Welcome back.</h1><p>Enter the administrator token configured on your Patchnest server to open your workspace.</p><form id="login-form"><div class="field"><label for="admin-token">Administrator token</label><input id="admin-token" name="token" type="password" autocomplete="off" required autofocus placeholder="Paste your token"></div><button class="btn primary" type="submit">Open workspace</button></form><small>Your token stays in this browser tab’s session storage.</small></div></div>${state.toast ? `<div class="toast ${state.toast.error ? "error" : ""}" role="status">${esc(state.toast.message)}</div>` : ""}`;
+}
+function renderPage() {
+  switch (state.page) {
+    case "racks":
+      return renderRacks();
+    case "devices":
+      return renderDevices();
+    case "cables":
+      return renderCables();
+    case "network":
+      return renderNetwork();
+    case "agents":
+      return renderAgents();
+    case "settings":
+      return renderSettings();
+    default:
+      return renderOverview();
+  }
+}
+function renderOverview() {
+  const { summary, devices, racks, cables, vlans, agents } = state.data;
+  const featured = racks[0];
+  const online = summary.devices.online || 0;
+  const recent = [...devices]
+    .sort((a, b) => new Date(b.lastSeenAt || 0) - new Date(a.lastSeenAt || 0))
+    .slice(0, 5);
+  return `${pageHeader("Workspace overview", "Know every connection.", "A clear view of your racks, network inventory and local discovery.", `<button class="btn quiet" data-action="export">${svg("download")}Export JSON</button><button class="btn primary" data-action="new-device">${svg("plus")}Add device</button>`)}<div class="grid stat-grid">${statCard("Devices", summary.devices.total, `<em>${n(online)} online</em> across your network`, "devices")}${statCard("Racks", summary.racks.total, `${n(summary.racks.occupiedUnits)} of ${n(summary.racks.totalUnits)} units occupied`, "rack")}${statCard("Connections", summary.cables.total, `${n(vlans.length)} VLANs documented`, "cable")}${statCard("Discovery agents", summary.agents.total, `<em>${n(summary.agents.online)} reporting</em> recently`, "agent")}</div><div class="grid dashboard-grid"><div class="stack"><section class="hero-card"><div class="hero-content"><p class="eyebrow">YOUR INFRASTRUCTURE, IN FOCUS</p><h2>Everything has<br>a place in the nest.</h2><p>Document physical gear and network details in one workspace, then let a local agent keep discovery fresh.</p><button class="btn" data-page="racks">Explore racks</button></div><div class="hero-illustration" aria-hidden="true"><i></i><i></i><i></i><i></i></div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">Device inventory</h2><p class="panel-subtitle">Recently seen and manually documented gear</p></div><button class="panel-link" data-page="devices">View all</button></div>${recent.length ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>IP address</th><th>Status</th><th>Placement</th></tr></thead><tbody>${recent.map((d) => `<tr data-device="${esc(d.id)}"><td>${deviceLabel(d)}</td><td class="mono">${esc(d.ip || "—")}</td><td>${status(d.status)}</td><td>${esc(rackName(d.rackId))}</td></tr>`).join("")}</tbody></table></div>` : empty("No devices yet", "Add one manually or install an agent to discover your network.", `<button class="btn primary" data-action="new-device">Add device</button>`, "devices")}</section></div><div class="stack"><section class="panel"><div class="panel-header"><div><h2 class="panel-title">${esc(featured?.name || "Rack overview")}</h2><p class="panel-subtitle">${featured ? `${esc(featured.site || "Site")} · ${n(featured.heightU)}U elevation` : "Your physical layout at a glance"}</p></div><button class="panel-link" data-page="racks">Open rack</button></div><div class="panel-body">${featured ? renderMiniRack(featured) : empty("No racks yet", "Create a rack to map where your devices live.", `<button class="btn" data-action="new-rack">Create rack</button>`, "rack")}</div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">Discovery activity</h2><p class="panel-subtitle">Signals from your local network</p></div><button class="panel-link" data-page="agents">Agents</button></div><div class="activity-list">${
+    agents.length
+      ? agents
+          .slice(0, 3)
+          .map(
+            (a) =>
+              `<div class="activity-item"><span class="activity-icon">${svg("activity")}</span><div><p><strong>${esc(a.name || a.hostname || "Agent")}</strong> ${a.status === "online" ? "is reporting from your network" : "has not reported recently"}</p><time>${esc(dateAgo(a.lastSeenAt))}</time></div></div>`,
+          )
+          .join("")
+      : `<div class="activity-item"><span class="activity-icon">${svg("agent")}</span><div><p>No agent is connected yet. Add one to bring live discovery into Patchnest.</p><time>Ready when you are</time></div></div>`
+  }</div></section></div></div>`;
+}
+function renderMiniRack(rack) {
+  const devices = state.data.devices.filter((d) => d.rackId === rack.id);
+  const occupied = devices.reduce((s, d) => s + Number(d.rackHeightU || 1), 0);
+  const pct = Math.min(
+    100,
+    Math.round((occupied / Math.max(1, rack.heightU)) * 100),
+  );
+  return `<div class="rack-mini"><div class="rack-art" aria-label="Miniature rack elevation">${Array.from({ length: 6 }, (_, i) => `<i class="unit ${i >= Math.min(6, devices.length) ? "blank" : ""}"></i>`).join("")}</div><div class="rack-summary"><div><strong>${esc(rack.name)}</strong><span>${esc(rack.room || rack.site || "No location set")}</span></div><div><div class="small-stat-row"><div><b>${n(devices.length)}</b><small>Devices</small></div><div><b>${n(occupied)}U</b><small>Occupied</small></div></div></div><div><div class="progress"><i style="width:${pct}%"></i></div><span>${pct}% rack utilization</span></div></div></div>`;
+}
+function renderRacks() {
+  const racks = state.data.racks;
+  const rack = byId(state.selectedRackId, racks) || racks[0];
+  if (rack && !state.selectedRackId) state.selectedRackId = rack.id;
+  const devices = rack
+    ? state.data.devices.filter((d) => d.rackId === rack.id)
+    : [];
+  const used = devices.reduce((sum, d) => sum + Number(d.rackHeightU || 1), 0);
+  const draw = devices.reduce(
+    (sum, d) => sum + Number(d.powerDrawWatts || 0),
+    0,
+  );
+  const height = Number(rack?.heightU || 0);
+  const power = Number(rack?.powerCapacityWatts || 0);
+  const header = pageHeader(
+    "Physical infrastructure",
+    "Racks & elevations",
+    "Map every device to its physical rack unit, from the floor up.",
+    `<button class="btn primary" data-action="new-rack">${svg("plus")}New rack</button>`,
+  );
+  if (!racks.length)
+    return `${header}<div class="panel">${empty("Your first rack starts here", "Create a rack, set its height in U, and place devices into its elevation.", `<button class="btn primary" data-action="new-rack">Create rack</button>`, "rack")}</div>`;
+  const list = racks
+    .map(
+      (r) =>
+        `<button class="${r.id === rack.id ? "selected" : ""}" data-rack="${esc(r.id)}"><strong>${esc(r.name)}</strong><span>${esc([r.site, r.floor, r.room].filter(Boolean).join(" · ") || `${r.heightU}U rack`)}</span></button>`,
+    )
+    .join("");
+  const rows = Array.from({ length: height }, (_, i) => height - i)
+    .map((u) => {
+      const d = devices.find(
+        (x) =>
+          Number(x.rackUnit || 0) <= u &&
+          Number(x.rackUnit || 0) + Number(x.rackHeightU || 1) > u,
+      );
+      const first =
+        d && u === Number(d.rackUnit || 0) + Number(d.rackHeightU || 1) - 1;
+      const slotClass = d ? (first ? "occupied" : "occupied continuation") : "";
+      const attrs = d
+        ? `data-device="${esc(d.id)}"`
+        : `data-action="new-device" data-rack-id="${esc(rack.id)}" data-rack-unit="${u}"`;
+      const content = d
+        ? first
+          ? `<span>${esc(deviceName(d))}</span><span class="leds"><i></i><i></i></span>`
+          : "<span></span>"
+        : "<span>Empty · Add device</span>";
+      return `<div class="rack-row"><span class="u">${u}</span><button class="rack-slot ${slotClass}" ${attrs} aria-label="${d ? esc(deviceName(d)) : `Add device at U${u}`}">${content}</button><span class="u">${u}</span></div>`;
+    })
+    .join("");
+  const deviceList = devices.length
+    ? devices
+        .sort((a, b) => Number(b.rackUnit) - Number(a.rackUnit))
+        .map(
+          (d) =>
+            `<button data-device="${esc(d.id)}">${esc(deviceName(d))}<small>U${esc(d.rackUnit)} · ${esc(d.rackHeightU || 1)}U · ${esc(d.type || "device")}</small></button>`,
+        )
+        .join("")
+    : "<p>No devices placed yet.</p>";
+  return `${header}<div class="rack-layout"><section class="panel"><div class="panel-header"><div><h2 class="panel-title">Your racks</h2><p class="panel-subtitle">${n(racks.length)} documented locations</p></div></div><div class="rack-list">${list}</div></section><section class="panel"><div class="rack-elevation-wrap"><div class="rack-elevation-head"><h3>Front elevation · ${esc(rack.name)}</h3><span>${height}U rack</span></div><div class="rack-elevation">${rows}</div><div class="rack-legend"><span><i></i>Device</span><span><i class="empty-swatch"></i>Available unit</span></div></div></section><section class="panel rack-side"><div class="detail-heading">Rack details</div><div class="large">${esc(rack.name)}</div><p>${esc([rack.site, rack.floor, rack.room].filter(Boolean).join(" / ") || "No location set")}</p><div class="metric"><div class="metric-head"><span>Rack space</span><strong>${n(used)} / ${n(height)}U</strong></div><div class="progress"><i style="width:${Math.min(100, Math.round((used / Math.max(1, height)) * 100))}%"></i></div></div><div class="metric"><div class="metric-head"><span>Estimated power draw</span><strong>${n(draw)} / ${n(power || 0)} W</strong></div><div class="progress ${power && draw / power > 0.8 ? "amber" : ""}"><i style="width:${power ? Math.min(100, Math.round((draw / power) * 100)) : 0}%"></i></div></div><div class="detail-divider"></div><div class="detail-heading">Installed devices</div><div class="rack-device-list">${deviceList}</div><div class="detail-actions"><button class="btn small" data-action="edit-rack" data-id="${esc(rack.id)}">${svg("edit")}Edit rack</button><button class="btn small quiet" data-action="delete-rack" data-id="${esc(rack.id)}">${svg("trash")}Delete</button></div></section></div>`;
+}
+function renderDevices() {
+  const devices = state.data.devices;
+  const q = state.search.toLowerCase().trim();
+  const filtered = devices.filter((d) => {
+    const text = [
+      d.name,
+      d.hostname,
+      d.ip,
+      d.mac,
+      d.vendor,
+      d.model,
+      d.type,
+      rackName(d.rackId),
+    ]
+      .join(" ")
+      .toLowerCase();
+    return (
+      (!q || text.includes(q)) &&
+      (state.filter === "all" || d.status === state.filter)
+    );
+  });
+  const selected = byId(state.selectedDeviceId, devices) || filtered[0];
+  return `${pageHeader("Asset inventory", "Devices", "Keep discovered hosts and physical equipment in one searchable inventory.", `<button class="btn primary" data-action="new-device">${svg("plus")}Add device</button>`)}<div class="toolbar"><div class="toolbar-left"><label class="search">${svg("search")}<input id="device-search" type="search" placeholder="Search devices, IPs, models…" value="${esc(state.search)}" aria-label="Search devices"></label><select id="device-filter" class="filter-select" aria-label="Filter status"><option value="all" ${state.filter === "all" ? "selected" : ""}>All statuses</option><option value="online" ${state.filter === "online" ? "selected" : ""}>Online</option><option value="offline" ${state.filter === "offline" ? "selected" : ""}>Offline</option><option value="unknown" ${state.filter === "unknown" ? "selected" : ""}>Unknown</option></select></div><div class="toolbar-right"><span class="muted" style="font-size:12px">${n(filtered.length)} of ${n(devices.length)} devices</span></div></div><div class="split"><section class="panel">${filtered.length ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>IP address</th><th>Status</th><th>Rack</th><th>Source</th></tr></thead><tbody>${filtered.map((d) => `<tr data-device="${esc(d.id)}"><td>${deviceLabel(d)}</td><td class="mono">${esc(d.ip || "—")}</td><td>${status(d.status)}</td><td>${esc(rackName(d.rackId))}</td><td><span class="tag ${d.source === "agent" ? "green" : ""}">${esc(d.source || "manual")}</span></td></tr>`).join("")}</tbody></table></div>` : empty("No matching devices", devices.length ? "Try another search or status filter." : "Add your first device manually or connect an agent.", `<button class="btn primary" data-action="new-device">Add device</button>`, "devices")}</section>${selected ? renderDeviceDetail(selected) : `<aside class="panel detail-panel">${empty("Select a device", "Its placement, network identity and notes will appear here.", "", "devices")}</aside>`}</div>`;
+}
+function renderDeviceDetail(d) {
+  const logs = (state.data.serviceLogs || [])
+    .filter((x) => x.deviceId === d.id)
+    .slice(0, 3);
+  const observed = d.observedByAgent
+    ? `<div class="observation-card"><div class="detail-heading">Latest agent observation</div><div class="detail-grid"><div><label>Observed IP</label><span class="mono">${esc(d.observedIp || "—")}${d.observedIp && d.ip && d.observedIp !== d.ip ? '<em class="observed-diff">Differs from record</em>' : ""}</span></div><div><label>Observed MAC</label><span class="mono">${esc(d.observedMac || "—")}</span></div><div><label>Observed hostname</label><span>${esc(d.observedHostname || "—")}</span></div><div><label>Reported by</label><span>${esc(d.agentName || "Agent")}</span></div></div></div>`
+    : "";
+  const history = logs.length
+    ? logs
+        .map(
+          (l) =>
+            `<div class="service-log"><strong>${esc(l.title)}</strong><span>${esc(new Date(l.performedAt).toLocaleDateString())}</span><p>${esc(l.details || "")}</p></div>`,
+        )
+        .join("")
+    : '<p class="sub">No service notes yet.</p>';
+  return `<aside class="panel detail-panel"><div class="detail-top"><span class="detail-avatar">${svg(deviceIcon(d))}</span>${status(d.status)}</div><h3>${esc(deviceName(d))}</h3><p class="sub">${esc([d.vendor, d.model].filter(Boolean).join(" · ") || d.type || "Device")}</p><div class="detail-heading">Documented identity</div><div class="detail-grid"><div><label>IP address</label><span class="mono">${esc(d.ip || "—")}</span></div><div><label>MAC address</label><span class="mono">${esc(d.mac || "—")}</span></div><div><label>Hostname</label><span>${esc(d.hostname || "—")}</span></div><div><label>Last observed</label><span>${esc(dateAgo(d.lastSeenAt))}</span></div></div>${observed}<div class="detail-divider"></div><div class="detail-heading">Physical details</div><div class="detail-grid"><div><label>Rack</label><span>${esc(rackName(d.rackId))}</span></div><div><label>Rack position</label><span>${d.rackUnit ? `U${esc(d.rackUnit)} · ${esc(d.rackHeightU || 1)}U` : "—"}</span></div><div><label>VLAN</label><span>${esc(d.vlanName || byId(d.vlanId, state.data.vlans)?.name || "—")}</span></div><div><label>Power draw</label><span>${d.powerDrawWatts ? `${n(d.powerDrawWatts)} W` : "—"}</span></div><div><label>Open ports</label><span>${Array.isArray(d.ports) && d.ports.length ? esc(d.ports.join(", ")) : "—"}</span></div><div><label>Observed by agent</label><span>${d.observedByAgent ? "Yes" : "No"}</span></div></div>${d.notes ? `<div class="detail-divider"></div><div class="detail-heading">Notes</div><p class="sub">${esc(d.notes)}</p>` : ""}<div class="detail-divider"></div><div class="detail-heading">Service history</div>${history}<div class="detail-actions"><button class="btn small quiet" data-action="new-log" data-id="${esc(d.id)}">${svg("plus")}Add note</button></div><div class="detail-actions"><button class="btn small" data-action="edit-device" data-id="${esc(d.id)}">${svg("edit")}Edit</button><button class="btn small quiet" data-action="delete-device" data-id="${esc(d.id)}">${svg("trash")}Delete</button></div></aside>`;
+}
+function renderCables() {
+  const cables = state.data.cables;
+  return `${pageHeader("Physical connections", "Cable paths", "Trace each patch from its source port to its destination.", `<button class="btn primary" data-action="new-cable">${svg("plus")}Add cable</button>`)}<section class="panel">${cables.length ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Label</th><th>From</th><th>To</th><th>Media</th><th>Notes</th><th></th></tr></thead><tbody>${cables.map((c) => `<tr><td><span class="tag green">${esc(c.label || "Unlabeled")}</span></td><td><strong>${esc(deviceName(byId(c.fromDeviceId, state.data.devices)))}</strong><br><span class="muted">${esc(c.fromPort || "Port not set")}</span></td><td><strong>${esc(deviceName(byId(c.toDeviceId, state.data.devices)))}</strong><br><span class="muted">${esc(c.toPort || "Port not set")}</span></td><td>${esc(c.type || "—")}</td><td>${esc(c.notes || "—")}</td><td class="right"><button class="icon-button" data-action="edit-cable" data-id="${esc(c.id)}" aria-label="Edit cable">${svg("edit")}</button></td></tr>`).join("")}</tbody></table></div>` : empty("No cables mapped yet", "Add the first path between two devices and label both ends.", `<button class="btn primary" data-action="new-cable">Add cable</button>`, "cable")}</section>`;
+}
+function renderNetwork() {
+  const vlans = state.data.vlans;
+  return `${pageHeader("Logical infrastructure", "Networks & VLANs", "Keep your address plan close to the devices and cables it connects.", `<button class="btn primary" data-action="new-vlan">${svg("plus")}Add VLAN</button>`)}${vlans.length ? `<div class="network-grid">${vlans.map((v) => `<article class="panel vlan-card"><div class="vlan-card-top"><span class="vlan-number">VLAN ${esc(v.number)}</span><button class="icon-button" data-action="edit-vlan" data-id="${esc(v.id)}" aria-label="Edit VLAN">${svg("edit")}</button></div><h3>${esc(v.name)}</h3><p>${esc(v.notes || v.site || "Network segment")}</p><div class="line"></div><dl><div><dt>Subnet</dt><dd class="mono">${esc(v.subnet || "—")}</dd></div><div><dt>Gateway</dt><dd class="mono">${esc(v.gateway || "—")}</dd></div><div><dt>Site</dt><dd>${esc(v.site || "—")}</dd></div><div><dt>Addresses seen</dt><dd>${n(state.data.devices.filter((d) => d.ip && v.subnet && sameSubnet24(d.ip, v.subnet)).length)}</dd></div></dl></article>`).join("")}</div>` : `<div class="panel">${empty("No VLANs documented", "Add a VLAN with a subnet and gateway to start your network plan.", `<button class="btn primary" data-action="new-vlan">Add VLAN</button>`, "network")}</div>`}<div class="footer-note">Address counts are an approximate preview for IPv4 /24 networks; validate routing and subnet allocations separately.</div>`;
+}
+function sameSubnet24(ip, cidr) {
+  if (!cidr.endsWith("/24")) return false;
+  return (
+    ip.split(".").slice(0, 3).join(".") ===
+    cidr.split("/")[0].split(".").slice(0, 3).join(".")
+  );
+}
+function renderAgents() {
+  const agents = state.data.agents;
+  return `${pageHeader("Local discovery", "Agents", "A lightweight collector on your network reports observations securely to Patchnest.", `<button class="btn primary" data-action="show-install">${svg("plus")}Install agent</button>`)}${agents.length ? `<div class="stack" style="margin-bottom:16px">${agents.map((a) => `<section class="panel agent-card"><span class="agent-icon">${svg("agent")}</span><div><h3>${esc(a.name || a.hostname || "Unnamed agent")}</h3><p>${esc([a.hostname, a.os].filter(Boolean).join(" · "))}</p></div><div class="agent-meta">${status(a.status)}<small>Last seen ${esc(dateAgo(a.lastSeenAt))}</small></div></section>`).join("")}</div>` : ""}<section class="panel onboarding"><p class="eyebrow">GET CONNECTED</p><h2>Bring your network into view</h2><p>Install the Patchnest agent on one Windows or Linux machine in the network you manage. Choose the exact subnets to scan. Observations appear alongside your manually documented equipment.</p><div class="steps"><div class="step"><span class="step-num">1</span><h3>Install</h3><p>Build or download the small agent for Windows or Linux and run it on a local host.</p></div><div class="step"><span class="step-num">2</span><h3>Configure</h3><p>Set your Patchnest URL, enrollment key and allowed CIDR ranges.</p></div><div class="step"><span class="step-num">3</span><h3>Discover</h3><p>The agent reports observed hosts over HTTPS using its own token.</p></div></div><div class="detail-actions"><button class="btn primary" data-action="show-install">View setup instructions</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Agent source</a></div></section>`;
+}
+function renderSettings() {
+  return `${pageHeader("Workspace settings", "Settings", "Export your records and manage this browser’s connection to the API.", `<button class="btn quiet" data-action="refresh">${svg("activity")}Refresh</button>`)}<div class="split"><section class="panel onboarding"><p class="eyebrow">DATA PORTABILITY</p><h2>Your records are yours.</h2><p>Download the visible workspace data as JSON. In preview mode, this exports sample data; with an API connection, it exports your current inventory.</p><button class="btn primary" data-action="export">${svg("download")}Export workspace JSON</button></section><section class="panel onboarding"><p class="eyebrow">CONNECTION</p><h2>${state.demo ? "Preview mode" : "API connected"}</h2><p>${state.demo ? "The API is not currently reachable. Run the API locally and refresh to connect." : "Your inventory is coming from the Patchnest API."}</p><div class="code-block">${esc(API_BASE || location.origin)}</div><div class="detail-actions"><button class="btn" data-action="refresh">Retry connection</button></div></section></div>`;
+}
+const field = (name, label, value = "", opts = {}) => {
+  const {
+    type = "text",
+    full = false,
+    placeholder = "",
+    required = false,
+    min,
+    max,
+    hint = "",
+  } = opts;
+  return `<div class="field ${full ? "full" : ""}"><label for="f-${name}">${esc(label)}</label>${type === "textarea" ? `<textarea id="f-${name}" name="${name}" placeholder="${esc(placeholder)}">${esc(value)}</textarea>` : `<input id="f-${name}" name="${name}" type="${type}" value="${esc(value)}" placeholder="${esc(placeholder)}" ${required ? "required" : ""} ${min !== undefined ? `min="${min}"` : ""} ${max !== undefined ? `max="${max}"` : ""}>`}${hint ? `<small>${esc(hint)}</small>` : ""}</div>`;
+};
+const selectField = (name, label, value, options, full = false) =>
+  `<div class="field ${full ? "full" : ""}"><label for="f-${name}">${esc(label)}</label><select id="f-${name}" name="${name}">${options.map(([v, label]) => `<option value="${esc(v)}" ${String(v) === String(value ?? "") ? "selected" : ""}>${esc(label)}</option>`).join("")}</select></div>`;
+function renderModal() {
+  const { kind, id, prefill = {} } = state.modal;
+  if (kind === "install")
+    return `<div class="modal-backdrop" data-action="close-modal"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><h2 id="modal-title">Install a local agent</h2><p>Windows and Linux · outbound connection only</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><div class="install-guide"><p>The collector runs on a machine inside your network. It scans only the CIDR ranges you configure and sends observations to Patchnest over HTTPS.</p><h3>1. Set up the server</h3><div class="code-block">cp .env.example .env
+# Set long admin and enrollment tokens; use HOST=0.0.0.0 for LAN access.
+npm run dev</div><p>Put TLS in front of the server when agents connect from another machine. Keep both keys private.</p><h3>2. Build and install</h3><div class="install-tabs"><strong>Linux</strong><div class="code-block">cd agent
+cp config.example.json config.json
+# Edit server_url and networks in config.json.
+./build.sh
+sudo ./deploy/install-linux.sh ./dist/patchnest-agent-linux-amd64 ./config.json</div><strong>Windows PowerShell</strong><div class="code-block">.\\deploy\\install-windows.ps1 -BinaryPath .\\dist\\patchnest-agent-windows-amd64.exe -ServerUrl https://your-patchnest-host -Networks @('192.168.1.0/24')</div></div><p>See the <a href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">agent guide</a> for configuration, build requirements and service setup.</p></div><div class="form-actions"><button class="btn" data-action="close-modal">Done</button></div></div></section></div>`;
+  const map = {
+    rack: ["Rack", byId(id, state.data.racks)],
+    device: ["Device", byId(id, state.data.devices)],
+    cable: ["Cable", byId(id, state.data.cables)],
+    vlan: ["VLAN", byId(id, state.data.vlans)],
+    log: ["Service note", null],
+  };
+  const [label, item] = map[kind] || ["Record", null];
+  const obj = { ...item, ...prefill };
+  let fields = "";
+  if (kind === "rack")
+    fields =
+      field("name", "Rack name", obj.name, {
+        required: true,
+        placeholder: "Main rack",
+      }) +
+      field("heightU", "Height (U)", obj.heightU || 24, {
+        type: "number",
+        required: true,
+        min: 1,
+        max: 64,
+      }) +
+      field("site", "Site", obj.site, { placeholder: "Toronto office" }) +
+      field("floor", "Floor", obj.floor, { placeholder: "Second floor" }) +
+      field("room", "Room", obj.room, { placeholder: "Server room" }) +
+      field(
+        "powerCapacityWatts",
+        "Power capacity (W)",
+        obj.powerCapacityWatts || 0,
+        { type: "number", min: 0 },
+      ) +
+      field("notes", "Notes", obj.notes, { type: "textarea", full: true });
+  if (kind === "device")
+    fields =
+      field("name", "Device name", obj.name, {
+        required: true,
+        placeholder: "core-switch-01",
+      }) +
+      selectField(
+        "type",
+        "Type",
+        obj.type || "server",
+        [
+          "server",
+          "switch",
+          "router",
+          "storage",
+          "firewall",
+          "UPS",
+          "patch panel",
+          "access point",
+          "other",
+        ].map((v) => [v, v.charAt(0).toUpperCase() + v.slice(1)]),
+      ) +
+      field("hostname", "Hostname", obj.hostname, {
+        placeholder: "host.local",
+      }) +
+      field("ip", "IP address", obj.ip, { placeholder: "192.168.1.10" }) +
+      field("mac", "MAC address", obj.mac, {
+        placeholder: "AA:BB:CC:DD:EE:FF",
+      }) +
+      selectField("status", "Status", obj.status || "unknown", [
+        ["unknown", "Unknown"],
+        ["online", "Online"],
+        ["offline", "Offline"],
+      ]) +
+      field("vendor", "Vendor", obj.vendor, { placeholder: "Dell" }) +
+      field("model", "Model", obj.model, { placeholder: "PowerEdge R740" }) +
+      field("serial", "Serial number", obj.serial) +
+      field("os", "Operating system", obj.os) +
+      selectField("rackId", "Rack", obj.rackId || "", [
+        ["", "Unassigned"],
+        ...state.data.racks.map((r) => [r.id, r.name]),
+      ]) +
+      field("rackUnit", "Bottom rack unit", obj.rackUnit || "", {
+        type: "number",
+        min: 1,
+        max: 64,
+        hint: "Position is measured from the bottom.",
+      }) +
+      field("rackHeightU", "Height (U)", obj.rackHeightU || 1, {
+        type: "number",
+        required: true,
+        min: 1,
+        max: 64,
+      }) +
+      field("powerDrawWatts", "Power draw (W)", obj.powerDrawWatts || 0, {
+        type: "number",
+        min: 0,
+      }) +
+      selectField("vlanId", "VLAN", obj.vlanId || "", [
+        ["", "Unassigned"],
+        ...state.data.vlans.map((v) => [v.id, `${v.number} · ${v.name}`]),
+      ]) +
+      field("notes", "Notes", obj.notes, { type: "textarea", full: true });
+  if (kind === "cable")
+    fields =
+      field(
+        "label",
+        "Cable label",
+        obj.label ||
+          `C-${String(state.data.cables.length + 1).padStart(3, "0")}`,
+        { placeholder: "C-001" },
+      ) +
+      selectField("type", "Media", obj.type || "Cat6A", [
+        ["Cat6A", "Cat6A"],
+        ["Cat6", "Cat6"],
+        ["Fiber", "Fiber"],
+        ["DAC", "DAC"],
+        ["Power", "Power"],
+        ["Other", "Other"],
+      ]) +
+      selectField("fromDeviceId", "From device", obj.fromDeviceId || "", [
+        ["", "Choose a device"],
+        ...state.data.devices.map((d) => [d.id, deviceName(d)]),
+      ]) +
+      field("fromPort", "From port", obj.fromPort, {
+        required: true,
+        placeholder: "Port 1",
+      }) +
+      selectField("toDeviceId", "To device", obj.toDeviceId || "", [
+        ["", "Choose a device"],
+        ...state.data.devices.map((d) => [d.id, deviceName(d)]),
+      ]) +
+      field("toPort", "To port", obj.toPort, {
+        required: true,
+        placeholder: "NIC 1",
+      }) +
+      field("color", "Cable color", obj.color, { placeholder: "Blue" }) +
+      field("notes", "Notes", obj.notes, { type: "textarea", full: true });
+  if (kind === "vlan")
+    fields =
+      field("number", "VLAN ID", obj.number, {
+        type: "number",
+        required: true,
+        min: 1,
+        max: 4094,
+      }) +
+      field("name", "Name", obj.name, {
+        required: true,
+        placeholder: "Management",
+      }) +
+      field("subnet", "Subnet (CIDR)", obj.subnet, {
+        placeholder: "192.168.1.0/24",
+      }) +
+      field("gateway", "Gateway", obj.gateway, { placeholder: "192.168.1.1" }) +
+      field("site", "Site", obj.site, { placeholder: "Toronto office" }) +
+      field("notes", "Notes", obj.notes, { type: "textarea", full: true });
+  if (kind === "log")
+    fields =
+      field("title", "What was done?", obj.title, {
+        required: true,
+        full: true,
+        placeholder: "Firmware update",
+      }) +
+      field("performedAt", "Date", new Date().toISOString().slice(0, 10), {
+        type: "date",
+        required: true,
+      }) +
+      field("nextDueAt", "Follow-up due", obj.nextDueAt || "", {
+        type: "date",
+      }) +
+      field("details", "Details", obj.details, {
+        type: "textarea",
+        full: true,
+      });
+  return `<div class="modal-backdrop" data-action="close-modal"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><h2 id="modal-title">${id ? "Edit" : "Add"} ${label.toLowerCase()}</h2><p>${id ? "Update this record in your workspace." : "Add a new record to your workspace."}</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><form id="record-form" data-kind="${kind}" data-id="${esc(id || "")}"><div class="form-grid">${fields}</div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">${id ? "Save changes" : "Add " + label.toLowerCase()}</button></div></form></div></section></div>`;
+}
+function recomputeDemo() {
+  const d = state.data;
+  const used = d.devices
+    .filter((x) => x.rackId)
+    .reduce((s, x) => s + Number(x.rackHeightU || 1), 0);
+  const draw = d.devices
+    .filter((x) => x.rackId)
+    .reduce((s, x) => s + Number(x.powerDrawWatts || 0), 0);
+  d.summary = {
+    devices: {
+      total: d.devices.length,
+      online: d.devices.filter((x) => x.status === "online").length,
+      offline: d.devices.filter((x) => x.status === "offline").length,
+      unknown: d.devices.filter((x) => x.status === "unknown").length,
+    },
+    agents: {
+      total: d.agents.length,
+      online: d.agents.filter((x) => x.status === "online").length,
+    },
+    racks: {
+      total: d.racks.length,
+      occupiedUnits: used,
+      totalUnits: d.racks.reduce((s, x) => s + Number(x.heightU || 0), 0),
+    },
+    cables: { total: d.cables.length },
+    vlans: { total: d.vlans.length },
+    power: {
+      drawWatts: draw,
+      capacityWatts: d.racks.reduce(
+        (s, x) => s + Number(x.powerCapacityWatts || 0),
+        0,
+      ),
+    },
+  };
+}
+function notify(message, error = false) {
+  state.toast = { message, error };
+  render();
+  clearTimeout(notify.timer);
+  notify.timer = setTimeout(() => {
+    state.toast = null;
+    render();
+  }, 4000);
+}
+async function submitRecord(form) {
+  const kind = form.dataset.kind;
+  const id = form.dataset.id;
+  const values = Object.fromEntries(new FormData(form).entries());
+  const numberFields =
+    {
+      rack: ["heightU", "powerCapacityWatts"],
+      device: ["rackUnit", "rackHeightU", "powerDrawWatts"],
+      vlan: ["number"],
+    }[kind] || [];
+  for (const key of numberFields) {
+    values[key] =
+      values[key] === ""
+        ? key === "rackUnit"
+          ? null
+          : 0
+        : Number(values[key]);
+  }
+  if (kind === "device") {
+    values.rackId = values.rackId || null;
+    values.vlanId = values.vlanId || null;
+  }
+  if (kind === "log") {
+    values.deviceId = state.modal.prefill.deviceId;
+    values.performedAt = new Date(
+      `${values.performedAt}T12:00:00`,
+    ).toISOString();
+    values.nextDueAt = values.nextDueAt
+      ? new Date(`${values.nextDueAt}T12:00:00`).toISOString()
+      : null;
+  }
+  const key = {
+    rack: "racks",
+    device: "devices",
+    cable: "cables",
+    vlan: "vlans",
+    log: "serviceLogs",
+  }[kind];
+  const route = kind === "log" ? "service-logs" : key;
+  try {
+    if (state.demo) {
+      if (id) {
+        const existing = byId(id, state.data[key]);
+        Object.assign(existing, values);
+      } else {
+        state.data[key].push({
+          id: crypto.randomUUID(),
+          ...values,
+          source: "demo",
+          createdAt: new Date().toISOString(),
+        });
+      }
+      recomputeDemo();
+      state.modal = null;
+      notify("Preview updated. Start the API to save permanent changes.");
+    } else {
+      await api(`/api/${route}${id ? `/${encodeURIComponent(id)}` : ""}`, {
+        method: id ? "PATCH" : "POST",
+        body: JSON.stringify(values),
+      });
+      state.modal = null;
+      await loadAll(true);
+      notify(
+        id
+          ? "Changes saved."
+          : `${kind === "log" ? "Service note" : kind.charAt(0).toUpperCase() + kind.slice(1)} added.`,
+      );
+    }
+  } catch (err) {
+    notify(err.message, true);
+  }
+}
+async function deleteRecord(kind, id) {
+  const route = {
+    rack: "racks",
+    device: "devices",
+    cable: "cables",
+    vlan: "vlans",
+  }[kind];
+  if (!confirm(`Delete this ${kind}? This cannot be undone.`)) return;
+  try {
+    if (state.demo) {
+      state.data[route] = state.data[route].filter((x) => x.id !== id);
+      recomputeDemo();
+    } else {
+      await api(`/api/${route}/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      await loadAll(true);
+    }
+    notify(`${kind.charAt(0).toUpperCase() + kind.slice(1)} deleted.`);
+  } catch (err) {
+    notify(err.message, true);
+  }
+}
+function exportData() {
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    preview: state.demo,
+    version: 1,
+    ...state.data,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], {
+    type: "application/json",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `patchnest-export-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  notify("Workspace exported as JSON.");
+}
+document.addEventListener("click", async (event) => {
+  const pageEl = event.target.closest("[data-page]");
+  if (pageEl) {
+    event.preventDefault();
+    state.page = pageEl.dataset.page;
+    state.mobileOpen = false;
+    state.search = "";
+    state.filter = "all";
+    location.hash = state.page;
+    render();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    return;
+  }
+  const rackEl = event.target.closest("[data-rack]");
+  if (rackEl) {
+    state.selectedRackId = rackEl.dataset.rack;
+    render();
+    return;
+  }
+  const deviceEl = event.target.closest("[data-device]");
+  if (deviceEl) {
+    state.selectedDeviceId = deviceEl.dataset.device;
+    state.page = "devices";
+    location.hash = "devices";
+    render();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    return;
+  }
+  const actionEl = event.target.closest(
+    "button[data-action],.mobile-overlay[data-action],.modal-backdrop[data-action]",
+  );
+  if (!actionEl) return;
+  const action = actionEl.dataset.action;
+  if (
+    actionEl.classList.contains("modal-backdrop") &&
+    event.target !== actionEl
+  )
+    return;
+  if (action === "close-mobile") {
+    state.mobileOpen = false;
+    render();
+    return;
+  }
+  if (action === "open-mobile") {
+    state.mobileOpen = true;
+    render();
+    return;
+  }
+  if (action === "close-modal") {
+    state.modal = null;
+    render();
+    return;
+  }
+  if (action === "refresh") {
+    await loadAll();
+    return;
+  }
+  if (action === "export") {
+    exportData();
+    return;
+  }
+  if (action === "show-install") {
+    state.modal = { kind: "install" };
+    render();
+    return;
+  }
+  const match = action.match(
+    /^(new|edit|delete)-(rack|device|cable|vlan|log)$/,
+  );
+  if (!match) return;
+  const [, verb, kind] = match;
+  const id = actionEl.dataset.id;
+  if (verb === "delete") {
+    await deleteRecord(kind, id);
+    return;
+  }
+  if (verb === "new") {
+    const prefill = {};
+    if (kind === "device" && actionEl.dataset.rackId) {
+      prefill.rackId = actionEl.dataset.rackId;
+      prefill.rackUnit = Number(actionEl.dataset.rackUnit);
+    }
+    if (kind === "log") prefill.deviceId = id;
+    state.modal = { kind, prefill };
+    render();
+    return;
+  }
+  state.modal = { kind, id };
+  render();
+});
+document.addEventListener("submit", async (event) => {
+  if (event.target.id === "record-form") {
+    event.preventDefault();
+    await submitRecord(event.target);
+    return;
+  }
+  if (event.target.id === "login-form") {
+    event.preventDefault();
+    const token = new FormData(event.target).get("token");
+    state.adminToken = String(token || "");
+    try {
+      await api("/api/auth/check");
+      sessionStorage.setItem("patchnest_admin_token", state.adminToken);
+      state.needsAuth = false;
+      await loadAll();
+    } catch (err) {
+      state.adminToken = "";
+      sessionStorage.removeItem("patchnest_admin_token");
+      notify("That administrator token was not accepted.", true);
+    }
+    return;
+  }
+});
+document.addEventListener("input", (event) => {
+  if (event.target.id === "device-search") {
+    const cursor = event.target.selectionStart;
+    state.search = event.target.value;
+    render();
+    const el = document.getElementById("device-search");
+    el?.focus();
+    el?.setSelectionRange(cursor, cursor);
+  }
+});
+document.addEventListener("change", (event) => {
+  if (event.target.id === "device-filter") {
+    state.filter = event.target.value;
+    render();
+  }
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && state.modal) {
+    state.modal = null;
+    render();
+  }
+});
+const initialPage = location.hash.replace("#", "");
+if ([...navPrimary.map((x) => x[0]), "settings"].includes(initialPage))
+  state.page = initialPage;
+loadAll();

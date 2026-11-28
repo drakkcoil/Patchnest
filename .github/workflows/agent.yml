@@ -1,0 +1,88 @@
+name: Agent
+
+on:
+  push:
+    branches:
+      - '**'
+    tags:
+      - 'v*'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: agent
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - name: Run tests
+        run: go test ./...
+      - name: Run race detector
+        if: runner.os == 'Linux'
+        run: go test -race ./...
+
+  build:
+    name: Build binaries
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - name: Cross compile and checksum
+        working-directory: agent
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            export PATCHNEST_AGENT_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            export PATCHNEST_AGENT_VERSION="0.1.0-dev.${GITHUB_SHA::7}"
+          fi
+          ./build.sh
+          (cd dist && sha256sum patchnest-agent-* > SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: patchnest-agent-binaries
+          path: agent/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish release assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: patchnest-agent-binaries
+          path: dist
+      - name: Verify downloaded binaries
+        run: cd dist && sha256sum -c SHA256SUMS
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes

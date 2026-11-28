@@ -1,0 +1,24 @@
+[Unit]
+Description=Patchnest local network inventory agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=patchnest-agent
+Group=patchnest-agent
+ExecStart=/usr/local/bin/patchnest-agent -config /etc/patchnest-agent/config.json
+Restart=on-failure
+RestartSec=30s
+StateDirectory=patchnest-agent
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/patchnest-agent
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
