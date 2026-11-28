@@ -68,7 +68,14 @@ func run(ctx context.Context, c config, once bool) error {
 		log.Printf("scanning %d configured addresses", len(c.targets))
 		hosts, err := scanHosts(ctx, c)
 		if err == nil {
-			err = api.submit(ctx, saved, hosts)
+			var switches []switchObservation
+			remote, configErr := api.fetchConfig(ctx, saved)
+			if configErr != nil {
+				log.Printf("remote discovery config unavailable: %v", configErr)
+			} else if remote.SNMP.Enabled {
+				switches = scanSwitches(ctx, c, remote.SNMP)
+			}
+			err = api.submit(ctx, saved, hosts, switches)
 		}
 		if err != nil {
 			if once {

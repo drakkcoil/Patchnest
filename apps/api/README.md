@@ -20,6 +20,7 @@ The API listens on `127.0.0.1:4100` by default. Set `HOST=0.0.0.0` to accept con
 | `PATCHNEST_DB_PATH` | SQLite file; default `<repo>/data/patchnest.sqlite`, independent of working directory |
 | `PATCHNEST_BOOTSTRAP_KEY` | Required to enroll agents; enrollment is disabled when unset |
 | `PATCHNEST_ADMIN_TOKEN` | When set, read and inventory mutation APIs require `Authorization: Bearer <token>` |
+| `PATCHNEST_CREDENTIAL_KEY` | At least 32 random characters; encrypts SNMP credentials in SQLite. Keep it stable and back it up separately. Required before saving discovery settings. |
 | `PATCHNEST_DEMO=1` | Add labeled demo records at startup |
 
 Agent tokens are random and only their SHA-256 hashes are stored in SQLite. Remove an agent with `DELETE /api/agents/:id` to revoke its token.
@@ -54,7 +55,7 @@ Rack positions are one based; a device occupies `rackUnit` through `rackUnit + r
 Register once with `POST /api/agents/register`, an `X-Bootstrap-Key` header, and a body such as:
 
 ```json
-{ "name": "Closet probe", "hostname": "probe-01", "platform": "linux", "version": "0.1.0" }
+{ "name": "Closet probe", "hostname": "probe-01", "platform": "linux", "version": "0.2.0" }
 ```
 
 The response is `{ "agentId": "...", "token": "..." }`. Store the token securely on the agent host. Send observations to `POST /api/agents/:agentId/observations` with `Authorization: Bearer <token>`:
@@ -68,7 +69,34 @@ The response is `{ "agentId": "...", "token": "..." }`. Store the token securely
 }
 ```
 
-The response is `{ "accepted": true, "count": 1, "observedAt": "..." }`. Empty `hosts` arrays are accepted. The API allows 10,000 hosts per request and a 5 MiB body. It matches devices by MAC address first, then by agent and IP address. For a manual device, discovery writes to `observed*` fields and keeps documented name, hostname, IP, MAC, OS, rack placement, model, and notes intact. Editing an agent-created device makes it a manual record with continued observations. Devices last observed more than 30 minutes ago show as offline. `GET /api/agents/:id/runs` returns recent scan history.
+The response is `{ "accepted": true, "count": 1, "switchCount": 0, "observedAt": "..." }`. Empty `hosts` arrays are accepted. The API allows 10,000 hosts per request and a 5 MiB body. It matches devices by MAC address first, then by agent and IP address. For a manual device, discovery writes to `observed*` fields and keeps documented name, hostname, IP, MAC, OS, rack placement, model, and notes intact. Editing an agent-created device makes it a manual record with continued observations. Devices last observed more than 30 minutes ago show as offline. `GET /api/agents/:id/runs` returns recent scan history, including switch counts.
+
+## SNMP discovery settings and switch topology
+
+An administrator can configure each agent in the Agents page or with `GET` and `PATCH /api/agents/:id/config`. `PATCH` accepts a full `snmp` object and optional `revision`; a stale revision returns 409. Each target has a stable `id` assigned on first save. For example:
+
+```json
+{
+  "revision": 0,
+  "snmp": {
+    "enabled": true,
+    "targets": [{
+      "host": "192.168.1.2", "port": 161, "version": "3",
+      "username": "readonly", "securityLevel": "authPriv",
+      "authProtocol": "SHA256", "authPassword": "replace-with-passphrase",
+      "privProtocol": "AES", "privPassword": "replace-with-passphrase",
+      "timeoutMs": 1000, "retries": 1,
+      "collect": { "system": true, "interfaces": true, "lldp": true, "cdp": true, "fdb": true }
+    }]
+  }
+}
+```
+
+Versions `1`, `2c`, and `3` are accepted. Versions 1 and 2c require `community`; version 3 supports `noAuthNoPriv`, `authNoPriv`, and `authPriv`. Authentication protocols are `MD5`, `SHA`, `SHA224`, `SHA256`, `SHA384`, and `SHA512`; privacy protocols are `DES`, `AES`, `AES192`, `AES256`, `AES192C`, and `AES256C`. MD5, DES, and SNMP v1/v2c are for legacy equipment; prefer SNMPv3 with authentication and privacy where available. Target addresses must be IPv4. The agent additionally limits targets to its locally approved CIDRs. A configuration can contain at most 32 targets.
+
+The administrator's `GET` response omits `community`, `authPassword`, and `privPassword`, returning `hasCommunity`, `hasAuthPassword`, and `hasPrivPassword` flags instead. Omitting a secret, or sending an empty string, during a `PATCH` preserves its existing value for the same target `id` and version. The matching agent uses its own bearer token on `GET /api/agents/:id/config` to receive the full configuration over HTTPS. An agent token cannot modify settings or read another agent's settings. Credentials are encrypted with AES-256-GCM in SQLite using `PATCHNEST_CREDENTIAL_KEY`; losing this key makes stored settings unreadable.
+
+Agents can include a `switches` array in observations. Each switch contains `ip`, optional `systemName` and `systemDescription`, interface rows (`ifIndex`, name, alias, status, speed), LLDP/CDP neighbors (local and remote port identity), and MAC forwarding table entries (`mac`, `bridgePort`, optional `ifIndex` and `vlan`). A failed poll can include `error`; partial data can include `warnings`. The API bounds array sizes and redacts configured credentials from diagnostics. `GET /api/agents/:id/topology` returns the latest switch snapshots with their `observedAt` timestamp and poll diagnostics. Removing a configured target also removes its latest snapshot.
 
 ## Demo data
 

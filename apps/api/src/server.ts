@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import cors from '@fastify/cors';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { openDatabase, type PatchnestDatabase } from './db.js';
+import { listSwitches, parseSwitches, readAgentConfig, redactAgentConfig, sanitizeSwitchDiagnostics, saveSwitches, writeAgentConfig } from './discovery.js';
 
 type Row = Record<string, unknown>;
 type JsonObject = Record<string, unknown>;
@@ -17,6 +18,7 @@ export interface ServerOptions {
   dbPath?: string;
   bootstrapKey?: string;
   adminToken?: string;
+  credentialKey?: string;
   serveWeb?: boolean;
   webDist?: string;
   logger?: boolean;
@@ -454,10 +456,12 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     },
   });
   const adminToken = options.adminToken ?? process.env.PATCHNEST_ADMIN_TOKEN;
+  const credentialKey = options.credentialKey ?? process.env.PATCHNEST_CREDENTIAL_KEY;
   if (adminToken) app.addHook('onRequest', async (request) => {
     const path = request.url.split('?', 1)[0];
     if (!path.startsWith('/api/') || path === '/api/health' || path === '/api/auth/check' || path === '/api/agents/register' ||
-      /^\/api\/agents\/[^/]+\/observations$/.test(path)) return;
+      /^\/api\/agents\/[^/]+\/observations$/.test(path) ||
+      (request.method === 'GET' && /^\/api\/agents\/[^/]+\/config$/.test(path))) return;
     const header = request.headers.authorization;
     const supplied = header?.startsWith('Bearer ') ? header.slice(7) : request.headers['x-admin-token'];
     if (typeof supplied !== 'string' || !equalSecrets(supplied, adminToken)) fail('Invalid admin token', 401);
@@ -481,6 +485,30 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     const row = get(db, `SELECT a.*, COUNT(d.id) AS device_count FROM agents a
       LEFT JOIN devices d ON d.agent_id = a.id WHERE a.id = ? GROUP BY a.id`, id);
     return row ? mapAgent(row) : fail('Not found', 404);
+  });
+  app.get('/api/agents/:id/config', async (request) => {
+    const { id } = request.params as { id: string };
+    const agent = get(db, 'SELECT token_hash FROM agents WHERE id = ?', id);
+    if (!agent) fail('Agent not found', 404);
+    const header = request.headers.authorization;
+    const bearer = header?.startsWith('Bearer ') ? header.slice(7) : '';
+    const agentAuthenticated = Boolean(bearer && equalSecrets(hashToken(bearer), String(agent.token_hash)));
+    if (!agentAuthenticated && adminToken) {
+      const supplied = bearer || request.headers['x-admin-token'];
+      if (typeof supplied !== 'string' || !equalSecrets(supplied, adminToken)) fail('Invalid token', 401);
+    }
+    const config = readAgentConfig(db, id, credentialKey);
+    return agentAuthenticated ? config : redactAgentConfig(config);
+  });
+  app.patch('/api/agents/:id/config', async (request) => {
+    const { id } = request.params as { id: string };
+    if (!get(db, 'SELECT id FROM agents WHERE id = ?', id)) fail('Agent not found', 404);
+    return redactAgentConfig(writeAgentConfig(db, id, request.body, credentialKey));
+  });
+  app.get('/api/agents/:id/topology', async (request) => {
+    const { id } = request.params as { id: string };
+    if (!get(db, 'SELECT id FROM agents WHERE id = ?', id)) fail('Agent not found', 404);
+    return listSwitches(db, id);
   });
   app.delete('/api/agents/:id', async (request, reply) => {
     const { id } = request.params as { id: string };
@@ -519,6 +547,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     const observedAt = optionalDate(body.observedAt, 'observedAt');
     if (!observedAt) fail('observedAt is required');
     if (!Array.isArray(body.hosts) || body.hosts.length > 10_000) fail('hosts must be an array with at most 10,000 items');
+    const switches = sanitizeSwitchDiagnostics(db, id, credentialKey, parseSwitches(body.switches));
     const hosts = body.hosts.map((item, index) => {
       const host = bodyObject(item);
       const ip = stringValue(host.ip, `hosts[${index}].ip`, 45);
@@ -575,20 +604,23 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
             receivedAt, receivedAt, receivedAt, receivedAt);
         }
       }
+      saveSwitches(db, id, observedAt, receivedAt, switches);
       run(db, 'UPDATE agents SET last_seen_at = ? WHERE id = ?', receivedAt, id);
-      run(db, 'INSERT INTO agent_runs (id,agent_id,observed_at,received_at,host_count) VALUES (?,?,?,?,?)', randomUUID(), id, observedAt, receivedAt, hosts.length);
+      run(db, 'INSERT INTO agent_runs (id,agent_id,observed_at,received_at,host_count,switch_count) VALUES (?,?,?,?,?,?)',
+        randomUUID(), id, observedAt, receivedAt, hosts.length, switches.length);
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
       throw error;
     }
-    return { accepted: true, count: hosts.length, observedAt };
+    return { accepted: true, count: hosts.length, switchCount: switches.length, observedAt };
   });
   app.get('/api/agents/:id/runs', async (request) => {
     const { id } = request.params as { id: string };
     if (!get(db, 'SELECT id FROM agents WHERE id = ?', id)) fail('Agent not found', 404);
-    const rows = all(db, 'SELECT id, observed_at, received_at, host_count FROM agent_runs WHERE agent_id = ? ORDER BY received_at DESC LIMIT 100', id);
-    return { items: rows.map((r) => ({ id: r.id, observedAt: r.observed_at, receivedAt: r.received_at, hostCount: r.host_count })), total: rows.length };
+    const rows = all(db, 'SELECT id, observed_at, received_at, host_count, switch_count FROM agent_runs WHERE agent_id = ? ORDER BY received_at DESC LIMIT 100', id);
+    return { items: rows.map((r) => ({ id: r.id, observedAt: r.observed_at, receivedAt: r.received_at,
+      hostCount: r.host_count, switchCount: r.switch_count })), total: rows.length };
   });
   if (options.serveWeb ?? true) serveBuiltWeb(app, options.webDist ?? resolve(fileURLToPath(new URL('.', import.meta.url)), '../../web'));
   return app;

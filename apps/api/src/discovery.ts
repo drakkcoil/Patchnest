@@ -1,0 +1,336 @@
+import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
+import type { PatchnestDatabase } from './db.js';
+
+type JsonObject = Record<string, unknown>;
+type SnmpVersion = '1' | '2c' | '3';
+type SecurityLevel = 'noAuthNoPriv' | 'authNoPriv' | 'authPriv';
+type AuthProtocol = 'MD5' | 'SHA' | 'SHA224' | 'SHA256' | 'SHA384' | 'SHA512';
+type PrivProtocol = 'DES' | 'AES' | 'AES192' | 'AES256' | 'AES192C' | 'AES256C';
+
+interface CollectOptions {
+  system: boolean;
+  interfaces: boolean;
+  lldp: boolean;
+  cdp: boolean;
+  fdb: boolean;
+}
+
+interface SnmpTarget {
+  id: string;
+  host: string;
+  port: number;
+  version: SnmpVersion;
+  community?: string;
+  username?: string;
+  securityLevel?: SecurityLevel;
+  authProtocol?: AuthProtocol;
+  authPassword?: string;
+  privProtocol?: PrivProtocol;
+  privPassword?: string;
+  contextName?: string;
+  timeoutMs: number;
+  retries: number;
+  collect: CollectOptions;
+}
+
+export interface AgentDiscoveryConfig {
+  revision: number;
+  snmp: { enabled: boolean; targets: SnmpTarget[] };
+}
+
+export class DiscoveryError extends Error {
+  constructor(message: string, public statusCode = 400) { super(message); }
+}
+
+function fail(message: string, statusCode = 400): never { throw new DiscoveryError(message, statusCode); }
+function object(value: unknown, name: string): JsonObject {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return fail(`${name} must be an object`);
+  return value as JsonObject;
+}
+function str(value: unknown, name: string, max: number, required = false): string {
+  if (typeof value !== 'string') return fail(`${name} must be a string`);
+  const trimmed = value.trim();
+  if (trimmed.length > max || (required && !trimmed)) return fail(`${name} must contain 1 to ${max} characters`);
+  return trimmed;
+}
+function int(value: unknown, name: string, min: number, max: number): number {
+  if (!Number.isInteger(value) || (value as number) < min || (value as number) > max) {
+    return fail(`${name} must be an integer from ${min} to ${max}`);
+  }
+  return value as number;
+}
+function bool(value: unknown, name: string): boolean {
+  if (typeof value !== 'boolean') return fail(`${name} must be a boolean`);
+  return value;
+}
+function choice<T extends string>(value: unknown, name: string, options: readonly T[]): T {
+  if (typeof value !== 'string' || !options.includes(value as T)) return fail(`${name} must be one of ${options.join(', ')}`);
+  return value as T;
+}
+
+const authProtocols = ['MD5', 'SHA', 'SHA224', 'SHA256', 'SHA384', 'SHA512'] as const;
+const privProtocols = ['DES', 'AES', 'AES192', 'AES256', 'AES192C', 'AES256C'] as const;
+const collectKeys = ['system', 'interfaces', 'lldp', 'cdp', 'fdb'] as const;
+
+export function emptyAgentConfig(): AgentDiscoveryConfig {
+  return { revision: 0, snmp: { enabled: false, targets: [] } };
+}
+
+function encryptionKey(secret: string | undefined): Buffer {
+  if (!secret || secret.length < 32) {
+    return fail('PATCHNEST_CREDENTIAL_KEY must be set to at least 32 characters to save or read discovery credentials', 503);
+  }
+  return createHash('sha256').update(secret).digest();
+}
+
+function encrypt(value: AgentDiscoveryConfig, secret: string | undefined): string {
+  const key = encryptionKey(secret);
+  const nonce = randomBytes(12);
+  const cipher = createCipheriv('aes-256-gcm', key, nonce);
+  const payload = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()]);
+  return ['v1', nonce.toString('base64url'), cipher.getAuthTag().toString('base64url'), payload.toString('base64url')].join('.');
+}
+
+function decrypt(value: string, secret: string | undefined): AgentDiscoveryConfig {
+  const key = encryptionKey(secret);
+  const [format, nonceText, tagText, payloadText, extra] = value.split('.');
+  if (format !== 'v1' || !nonceText || !tagText || !payloadText || extra) return fail('Stored discovery configuration has an unsupported format', 503);
+  try {
+    const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(nonceText, 'base64url'));
+    decipher.setAuthTag(Buffer.from(tagText, 'base64url'));
+    return JSON.parse(Buffer.concat([decipher.update(Buffer.from(payloadText, 'base64url')), decipher.final()]).toString('utf8')) as AgentDiscoveryConfig;
+  } catch {
+    return fail('Unable to decrypt discovery configuration; check PATCHNEST_CREDENTIAL_KEY', 503);
+  }
+}
+
+export function readAgentConfig(db: PatchnestDatabase, agentId: string, secret: string | undefined): AgentDiscoveryConfig {
+  const row = db.prepare('SELECT ciphertext FROM agent_configs WHERE agent_id = ?').get(agentId) as { ciphertext: string } | undefined;
+  return row ? decrypt(row.ciphertext, secret) : emptyAgentConfig();
+}
+
+function preservedSecret(input: JsonObject, key: 'community' | 'authPassword' | 'privPassword', previous: SnmpTarget | undefined, name: string): string {
+  if (input[key] === undefined || input[key] === '') return previous?.[key] ?? '';
+  // SNMP secrets are byte strings. Whitespace can be intentional and must survive a round trip.
+  if (typeof input[key] !== 'string' || input[key].length > 255) return fail(`${name} must contain 1 to 255 characters`);
+  return input[key];
+}
+
+function parseTarget(value: unknown, index: number, prior: SnmpTarget[]): SnmpTarget {
+  const input = object(value, `targets[${index}]`);
+  const id = input.id === undefined || input.id === '' ? randomUUID() : str(input.id, `targets[${index}].id`, 100, true);
+  if (!/^[a-zA-Z0-9-]{1,100}$/.test(id)) fail(`targets[${index}].id contains invalid characters`);
+  const host = str(input.host, `targets[${index}].host`, 45, true);
+  if (isIP(host) !== 4) fail(`targets[${index}].host must be an IPv4 address`);
+  const port = input.port === undefined ? 161 : int(input.port, `targets[${index}].port`, 1, 65535);
+  const version = choice(input.version, `targets[${index}].version`, ['1', '2c', '3'] as const);
+  const previous = prior.find((target) => target.id === id && target.version === version);
+  const collectInput = input.collect === undefined ? {} : object(input.collect, `targets[${index}].collect`);
+  const collect = {} as CollectOptions;
+  for (const key of collectKeys) collect[key] = collectInput[key] === undefined ? (previous?.collect[key] ?? true) : bool(collectInput[key], `targets[${index}].collect.${key}`);
+  if (!Object.values(collect).some(Boolean)) fail(`targets[${index}].collect must enable at least one source`);
+  const target: SnmpTarget = {
+    id, host, port, version,
+    timeoutMs: input.timeoutMs === undefined ? (previous?.timeoutMs ?? 1000) : int(input.timeoutMs, `targets[${index}].timeoutMs`, 100, 5000),
+    retries: input.retries === undefined ? (previous?.retries ?? 1) : int(input.retries, `targets[${index}].retries`, 0, 2),
+    collect,
+  };
+  if (version === '3') {
+    target.username = str(input.username ?? previous?.username, `targets[${index}].username`, 100, true);
+    target.securityLevel = input.securityLevel === undefined ? (previous?.securityLevel ?? 'noAuthNoPriv') : choice(input.securityLevel, `targets[${index}].securityLevel`, ['noAuthNoPriv', 'authNoPriv', 'authPriv'] as const);
+    target.contextName = input.contextName === undefined ? (previous?.contextName ?? '') : str(input.contextName, `targets[${index}].contextName`, 100);
+    if (target.securityLevel !== 'noAuthNoPriv') {
+      target.authProtocol = input.authProtocol === undefined ? (previous?.authProtocol ?? 'SHA') : choice(input.authProtocol, `targets[${index}].authProtocol`, authProtocols);
+      target.authPassword = preservedSecret(input, 'authPassword', previous, `targets[${index}].authPassword`);
+      if (target.authPassword.length < 8) fail(`targets[${index}].authPassword must contain at least 8 characters`);
+    }
+    if (target.securityLevel === 'authPriv') {
+      target.privProtocol = input.privProtocol === undefined ? (previous?.privProtocol ?? 'AES') : choice(input.privProtocol, `targets[${index}].privProtocol`, privProtocols);
+      target.privPassword = preservedSecret(input, 'privPassword', previous, `targets[${index}].privPassword`);
+      if (target.privPassword.length < 8) fail(`targets[${index}].privPassword must contain at least 8 characters`);
+    }
+  } else {
+    target.community = preservedSecret(input, 'community', previous, `targets[${index}].community`);
+    if (!target.community) fail(`targets[${index}].community is required`);
+  }
+  return target;
+}
+
+export function writeAgentConfig(db: PatchnestDatabase, agentId: string, body: unknown, secret: string | undefined): AgentDiscoveryConfig {
+  const input = object(body, 'config');
+  const current = readAgentConfig(db, agentId, secret);
+  if (input.revision !== undefined && int(input.revision, 'revision', 0, 2_147_483_647) !== current.revision) {
+    fail('Discovery configuration changed; reload before saving', 409);
+  }
+  const snmp = object(input.snmp, 'snmp');
+  const enabled = bool(snmp.enabled, 'snmp.enabled');
+  const values = snmp.targets;
+  if (!Array.isArray(values) || values.length > 32) fail('snmp.targets must be an array of at most 32 targets');
+  const targets = values.map((target, index) => parseTarget(target, index, current.snmp.targets));
+  const ids = new Set(targets.map((target) => target.id));
+  const addresses = new Set(targets.map((target) => `${target.host}:${target.port}`));
+  if (ids.size !== targets.length || addresses.size !== targets.length) fail('SNMP targets must have unique IDs and host/port pairs');
+  const config: AgentDiscoveryConfig = { revision: current.revision + 1, snmp: { enabled, targets } };
+  const ciphertext = encrypt(config, secret);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`INSERT INTO agent_configs (agent_id,revision,ciphertext,updated_at) VALUES (?,?,?,?)
+      ON CONFLICT(agent_id) DO UPDATE SET revision=excluded.revision,ciphertext=excluded.ciphertext,updated_at=excluded.updated_at`)
+      .run(agentId, config.revision, ciphertext, new Date().toISOString());
+    const activeHosts = enabled ? targets.map((target) => target.host) : [];
+    if (activeHosts.length) {
+      db.prepare(`DELETE FROM switch_snapshots WHERE agent_id = ? AND ip NOT IN (${activeHosts.map(() => '?').join(',')})`)
+        .run(agentId, ...activeHosts);
+    } else {
+      db.prepare('DELETE FROM switch_snapshots WHERE agent_id = ?').run(agentId);
+    }
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  return config;
+}
+
+export function redactAgentConfig(config: AgentDiscoveryConfig): JsonObject {
+  return {
+    revision: config.revision,
+    snmp: {
+      enabled: config.snmp.enabled,
+      targets: config.snmp.targets.map(({ community, authPassword, privPassword, ...target }) => ({
+        ...target,
+        hasCommunity: Boolean(community),
+        hasAuthPassword: Boolean(authPassword),
+        hasPrivPassword: Boolean(privPassword),
+      })),
+    },
+  };
+}
+
+type SwitchSnapshot = {
+  ip: string;
+  systemName: string;
+  systemDescription: string;
+  error: string;
+  warnings: string[];
+  interfaces: JsonObject[];
+  neighbors: JsonObject[];
+  fdb: JsonObject[];
+};
+
+function optionalText(value: unknown, name: string, max: number): string {
+  return value === undefined || value === null ? '' : str(value, name, max);
+}
+function optionalIndex(value: unknown, name: string): number | undefined {
+  return value === undefined || value === null ? undefined : int(value, name, 0, 2_147_483_647);
+}
+function validateList(value: unknown, name: string, max: number): unknown[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || value.length > max) return fail(`${name} must be an array of at most ${max} items`);
+  return value;
+}
+
+export function parseSwitches(value: unknown): SwitchSnapshot[] {
+  const raw = validateList(value, 'switches', 32);
+  const switches = raw.map((entry, switchIndex) => {
+    const prefix = `switches[${switchIndex}]`;
+    const row = object(entry, prefix);
+    const ip = str(row.ip, `${prefix}.ip`, 45, true);
+    if (isIP(ip) !== 4) fail(`${prefix}.ip must be an IPv4 address`);
+    const interfaces = validateList(row.interfaces, `${prefix}.interfaces`, 4096).map((entry, index) => {
+      const item = object(entry, `${prefix}.interfaces[${index}]`);
+      const at = `${prefix}.interfaces[${index}]`;
+      return {
+        ifIndex: int(item.ifIndex, `${at}.ifIndex`, 1, 2_147_483_647),
+        name: optionalText(item.name, `${at}.name`, 255),
+        alias: optionalText(item.alias, `${at}.alias`, 255),
+        description: optionalText(item.description, `${at}.description`, 255),
+        mac: optionalText(item.mac, `${at}.mac`, 64),
+        adminStatus: optionalText(item.adminStatus, `${at}.adminStatus`, 32),
+        operStatus: optionalText(item.operStatus, `${at}.operStatus`, 32),
+        speedBps: item.speedBps === undefined || item.speedBps === null ? undefined : int(item.speedBps, `${at}.speedBps`, 0, Number.MAX_SAFE_INTEGER),
+      };
+    });
+    const neighbors = validateList(row.neighbors, `${prefix}.neighbors`, 4096).map((entry, index) => {
+      const item = object(entry, `${prefix}.neighbors[${index}]`);
+      const at = `${prefix}.neighbors[${index}]`;
+      return {
+        protocol: choice(item.protocol, `${at}.protocol`, ['lldp', 'cdp'] as const),
+        localIfIndex: optionalIndex(item.localIfIndex, `${at}.localIfIndex`),
+        localPort: optionalText(item.localPort, `${at}.localPort`, 255),
+        remoteChassisId: optionalText(item.remoteChassisId, `${at}.remoteChassisId`, 255),
+        remoteSystemName: optionalText(item.remoteSystemName, `${at}.remoteSystemName`, 255),
+        remotePortId: optionalText(item.remotePortId, `${at}.remotePortId`, 255),
+        remoteMgmtIp: optionalText(item.remoteMgmtIp, `${at}.remoteMgmtIp`, 45),
+      };
+    });
+    const fdb = validateList(row.fdb, `${prefix}.fdb`, 10_000).map((entry, index) => {
+      const item = object(entry, `${prefix}.fdb[${index}]`);
+      const at = `${prefix}.fdb[${index}]`;
+      return {
+        mac: str(item.mac, `${at}.mac`, 64, true),
+        bridgePort: int(item.bridgePort, `${at}.bridgePort`, 0, 2_147_483_647),
+        ifIndex: optionalIndex(item.ifIndex, `${at}.ifIndex`),
+        vlan: optionalIndex(item.vlan, `${at}.vlan`),
+      };
+    });
+    const warnings = validateList(row.warnings, `${prefix}.warnings`, 16).map((warning, index) => str(warning, `${prefix}.warnings[${index}]`, 200));
+    return {
+      ip,
+      systemName: optionalText(row.systemName, `${prefix}.systemName`, 255),
+      systemDescription: optionalText(row.systemDescription, `${prefix}.systemDescription`, 1024),
+      error: optionalText(row.error, `${prefix}.error`, 500),
+      warnings,
+      interfaces, neighbors, fdb,
+    };
+  });
+  if (new Set(switches.map((item) => item.ip)).size !== switches.length) fail('switches must have unique IP addresses');
+  return switches;
+}
+
+export function sanitizeSwitchDiagnostics(db: PatchnestDatabase, agentId: string, secret: string | undefined,
+  switches: SwitchSnapshot[]): SwitchSnapshot[] {
+  let sensitive: string[] = [];
+  try {
+    const config = readAgentConfig(db, agentId, secret);
+    sensitive = config.snmp.targets.flatMap((target) => [target.community, target.authPassword, target.privPassword])
+      .filter((value): value is string => Boolean(value));
+  } catch {
+    // Continue accepting observations if a server operator is repairing the encryption key.
+  }
+  function clean(value: string): string {
+    let result = value.replace(/((?:community|auth(?:entication)?password|priv(?:acy)?password|passphrase|password|secret|token)\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]');
+    for (const credential of sensitive) result = result.replaceAll(credential, '[redacted]');
+    return result.replace(/[\u0000-\u001f\u007f]/g, ' ');
+  }
+  return switches.map((item) => ({ ...item, error: clean(item.error), warnings: item.warnings.map(clean) }));
+}
+
+export function saveSwitches(db: PatchnestDatabase, agentId: string, observedAt: string, receivedAt: string, switches: SwitchSnapshot[]): void {
+  const statement = db.prepare(`INSERT INTO switch_snapshots
+    (agent_id,ip,system_name,system_description,error,warnings_json,interfaces_json,neighbors_json,fdb_json,observed_at,received_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agent_id,ip) DO UPDATE SET
+    system_name=excluded.system_name,system_description=excluded.system_description,error=excluded.error,
+    warnings_json=excluded.warnings_json,interfaces_json=excluded.interfaces_json,neighbors_json=excluded.neighbors_json,
+    fdb_json=excluded.fdb_json,observed_at=excluded.observed_at,received_at=excluded.received_at`);
+  for (const item of switches) {
+    statement.run(agentId, item.ip, item.systemName, item.systemDescription, item.error,
+      JSON.stringify(item.warnings), JSON.stringify(item.interfaces), JSON.stringify(item.neighbors), JSON.stringify(item.fdb), observedAt, receivedAt);
+  }
+}
+
+export function listSwitches(db: PatchnestDatabase, agentId: string): { switches: JsonObject[]; total: number } {
+  const rows = db.prepare(`SELECT s.*, a.name AS agent_name FROM switch_snapshots s
+    JOIN agents a ON a.id = s.agent_id WHERE s.agent_id = ? ORDER BY s.ip`).all(agentId) as Array<Record<string, unknown>>;
+  return {
+    switches: rows.map((row) => ({
+      agentId: row.agent_id, agentName: row.agent_name, ip: row.ip,
+      systemName: row.system_name, systemDescription: row.system_description,
+      error: row.error || null, warnings: JSON.parse(String(row.warnings_json)),
+      interfaces: JSON.parse(String(row.interfaces_json)), neighbors: JSON.parse(String(row.neighbors_json)),
+      fdb: JSON.parse(String(row.fdb_json)), observedAt: row.observed_at, receivedAt: row.received_at,
+    })),
+    total: rows.length,
+  };
+}

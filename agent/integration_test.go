@@ -101,3 +101,27 @@ func TestRegistrationObservationAndSavedToken(t *testing.T) {
 		t.Fatalf("registration count %d, observation count %d", registrations, observations)
 	}
 }
+
+func TestFetchWebManagedSNMPConfig(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/agents/agent-1/config" {
+			t.Errorf("unexpected config request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer agent-token" {
+			t.Error("config request did not use the agent token")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"revision":4,"snmp":{"enabled":true,"targets":[{"id":"switch-1","host":"192.168.1.2","port":161,"version":"3","username":"operator","securityLevel":"authPriv","authProtocol":"SHA256","authPassword":"auth-secret","privProtocol":"AES","privPassword":"priv-secret","timeoutMs":1000,"retries":1,"collect":{"system":true,"interfaces":true,"lldp":true,"cdp":true,"fdb":true}}]}}`))
+	}))
+	defer server.Close()
+	client := newAPIClient(server.URL)
+	config, err := client.fetchConfig(context.Background(), registration{AgentID: "agent-1", Token: "agent-token"})
+	if err != nil { t.Fatal(err) }
+	if config.Revision != 4 || !config.SNMP.Enabled || len(config.SNMP.Targets) != 1 || config.SNMP.Targets[0].AuthProtocol != "SHA256" {
+		t.Fatalf("unexpected remote config: %+v", config)
+	}
+}

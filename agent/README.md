@@ -1,12 +1,14 @@
 # Patchnest network agent
 
-The agent discovers responding devices on explicitly configured IPv4 networks and sends observations to a Patchnest API. It runs on Windows and Linux, uses only the Go standard library, and needs no inbound port or administrator privileges during normal operation.
+The agent discovers responding devices on explicitly configured IPv4 networks and sends observations to a Patchnest API. It runs on Windows and Linux and needs no inbound port or administrator privileges during normal operation. SNMP support uses [GoSNMP](https://github.com/gosnmp/gosnmp) v1.47.0.
 
 It attempts TCP connections to a small configured port list. A successful connection or refusal marks an address as responsive. It also reads the local ARP/neighbor table for MAC addresses; this can identify devices whose TCP ports are filtered. Reverse DNS supplies a hostname when available. Service labels are guesses based on open port numbers, not banner or credential checks. Devices that block all probes and do not appear in the neighbor table may be absent from a scan.
 
+When enabled in the web app, the agent also polls explicitly listed switches over SNMP. It reads the system and interface MIBs, LLDP and Cisco CDP neighbor tables, and standard bridge forwarding tables. SNMP polling uses read requests only.
+
 ## Build
 
-Install Go 1.22 or later. From this directory:
+Install Go 1.24 or later. From this directory:
 
 ```sh
 go test ./...
@@ -36,16 +38,30 @@ unset PATCHNEST_BOOTSTRAP_KEY
 
 To keep scanning, omit `-once`. The default interval is 15 minutes. Set `scan_interval`, `dial_timeout`, `concurrency`, `max_hosts`, and `ports` in the JSON config as needed. The bootstrap key may instead be stored as `bootstrap_key` in the config, but on Linux its mode must be 0600 or 0640 with a dedicated agent group. Environment variable `PATCHNEST_BOOTSTRAP_KEY` takes precedence.
 
+## Configure switch discovery in the web app
+
+After the agent registers, open **Agents**, select it, and enable SNMP discovery. Add each switch by its management IPv4 address. Each target can use SNMPv1, v2c, or v3, an alternate UDP port, a request timeout, retries, and an SNMPv3 context name. For v1/v2c, supply a community string. For v3, choose `noAuthNoPriv`, `authNoPriv`, or `authPriv` with the matching username, authentication password, and privacy password. Supported authentication algorithms are MD5, SHA, SHA224, SHA256, SHA384, and SHA512. Privacy options are DES, AES, AES192, AES256, AES192C, and AES256C. Prefer v3 with authentication and privacy where the switch supports it; older versions and algorithms are available for legacy equipment.
+
+The System, Interfaces, LLDP, CDP, and Forwarding table switches are independent for each target. LLDP/CDP are read from the switch's SNMP MIBs; the agent does not sniff link-layer packets. Interface and bridge port indices are joined to place neighbors and learned MAC addresses on switch ports. If a switch has no Q-BRIDGE forwarding table, the agent tries BRIDGE-MIB. A shared filtering database may prevent assigning a unique VLAN to a learned MAC, so such entries omit the VLAN.
+
+The agent fetches the latest settings from `GET /api/agents/<agentId>/config` using its own token before each scan. Credentials stay in memory and are never written to the agent's state file. If the API cannot provide settings, TCP host discovery continues. SNMP errors and truncated tables are included as target diagnostics in the web app.
+
+The web app cannot expand the agent's locally authorized scope: each management IP must lie in a CIDR in `networks` in the local `config.json`. Add a management `/32` there for a switch outside the ordinary discovery subnet. The existing private/local address policy applies unless the local `allow_public_cidrs` option is enabled. SNMP is limited to 32 targets, four concurrent polls, 30 seconds per switch, bounded table walks, and a bounded report size. A switch that does not expose a requested MIB may return partial data.
+
 The API contract is:
 
 ```text
 POST /api/agents/register
 X-Bootstrap-Key: <bootstrap key>
-{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.1.0"}
+{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.2.0"}
+
+GET /api/agents/<agentId>/config
+Authorization: Bearer <agent token>
+{"revision":1,"snmp":{"enabled":true,"targets":[{"id":"...","host":"192.168.1.2","port":161,"version":"3","username":"operator","securityLevel":"authPriv","authProtocol":"SHA256","authPassword":"...","privProtocol":"AES","privPassword":"...","timeoutMs":1000,"retries":1,"collect":{"system":true,"interfaces":true,"lldp":true,"cdp":true,"fdb":true}}]}}
 
 POST /api/agents/<agentId>/observations
 Authorization: Bearer <agent token>
-{"observedAt":"2026-11-28T12:00:00Z","hosts":[{"ip":"192.168.1.10","mac":"aa:bb:cc:dd:ee:ff","hostname":"switch.local","ports":[80,443],"services":["http","https"]}]}
+{"observedAt":"2026-11-28T12:00:00Z","hosts":[{"ip":"192.168.1.10","mac":"aa:bb:cc:dd:ee:ff","hostname":"switch.local","ports":[80,443],"services":["http","https"]}],"switches":[{"ip":"192.168.1.2","systemName":"core-switch","interfaces":[],"neighbors":[],"fdb":[]}]}
 ```
 
 ## Install on Linux (systemd)
@@ -71,4 +87,4 @@ The installer creates a protected config and state directory in `ProgramData`, p
 
 ## Limits and privacy
 
-The agent sends IP addresses, MAC addresses when locally visible, reverse DNS names, and lists of open TCP ports with port-based service guesses. It does not inspect traffic, log into devices, collect files, or run remote commands. A network separated by a router may not expose MAC addresses to this agent. Install one agent on each segment where MAC coverage matters.
+The agent sends IP addresses, MAC addresses when locally visible, reverse DNS names, and lists of open TCP ports with port-based service guesses. When SNMP is enabled, it also sends switch system names and descriptions, interface metadata, LLDP/CDP neighbor identities and addresses, and forwarding-table MAC/port/VLAN mappings. It does not inspect traffic, open interactive device sessions, collect files, or run remote commands. A network separated by a router may not expose MAC addresses to this agent. Install one agent on each segment where MAC coverage matters.

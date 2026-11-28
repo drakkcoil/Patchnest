@@ -111,9 +111,31 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
       agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
       observed_at TEXT NOT NULL,
       received_at TEXT NOT NULL,
-      host_count INTEGER NOT NULL
+      host_count INTEGER NOT NULL,
+      switch_count INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS idx_agent_runs_agent_received ON agent_runs(agent_id, received_at DESC);
+    CREATE TABLE IF NOT EXISTS agent_configs (
+      agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+      revision INTEGER NOT NULL DEFAULT 1,
+      ciphertext TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS switch_snapshots (
+      agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+      ip TEXT NOT NULL,
+      system_name TEXT NOT NULL DEFAULT '',
+      system_description TEXT NOT NULL DEFAULT '',
+      error TEXT NOT NULL DEFAULT '',
+      warnings_json TEXT NOT NULL DEFAULT '[]',
+      interfaces_json TEXT NOT NULL DEFAULT '[]',
+      neighbors_json TEXT NOT NULL DEFAULT '[]',
+      fdb_json TEXT NOT NULL DEFAULT '[]',
+      observed_at TEXT NOT NULL,
+      received_at TEXT NOT NULL,
+      PRIMARY KEY (agent_id, ip)
+    );
+    CREATE INDEX IF NOT EXISTS idx_switch_snapshots_received ON switch_snapshots(received_at DESC);
   `);
   const rackColumns = db.prepare('PRAGMA table_info(racks)').all() as Array<{ name: string }>;
   if (!rackColumns.some((column) => column.name === 'floor')) {
@@ -127,6 +149,10 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
     if (!deviceColumns.some((existing) => existing.name === column)) {
       db.exec(`ALTER TABLE devices ADD COLUMN ${column} TEXT NOT NULL DEFAULT ''`);
     }
+  }
+  const runColumns = db.prepare('PRAGMA table_info(agent_runs)').all() as Array<{ name: string }>;
+  if (!runColumns.some((column) => column.name === 'switch_count')) {
+    db.exec('ALTER TABLE agent_runs ADD COLUMN switch_count INTEGER NOT NULL DEFAULT 0');
   }
   return db;
 }

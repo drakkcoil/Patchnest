@@ -115,6 +115,98 @@ test('admin token protects inventory while health and agent enrollment stay sepa
   assert.equal((await app.inject({ method: 'POST', url: '/api/agents/register', headers: { 'x-bootstrap-key': 'test-bootstrap' }, payload: { name: 'probe', platform: 'linux', hostname: 'probe-1' } })).statusCode, 201);
 });
 
+test('SNMP settings are encrypted, redacted for administrators, and delivered only to the matching agent', async () => {
+  const db = openDatabase(':memory:');
+  const app = await buildServer({ db, bootstrapKey: 'test-bootstrap', adminToken: 'test-admin',
+    credentialKey: 'test-credential-key-with-32-characters', serveWeb: false });
+  open.push({ app, db });
+  const registration = (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' }, payload: { name: 'probe', platform: 'linux', hostname: 'probe-1' } })).json();
+  const agentId = registration.agentId as string;
+  const agentAuth = { authorization: `Bearer ${registration.token}` };
+  const adminAuth = { authorization: 'Bearer test-admin' };
+  const url = `/api/agents/${agentId}/config`;
+  assert.equal((await app.inject({ method: 'GET', url })).statusCode, 401);
+  assert.deepEqual((await app.inject({ method: 'GET', url, headers: adminAuth })).json(),
+    { revision: 0, snmp: { enabled: false, targets: [] } });
+  assert.equal((await app.inject({ method: 'PATCH', url, headers: agentAuth,
+    payload: { snmp: { enabled: true, targets: [] } } })).statusCode, 401);
+  const target = { host: '10.0.0.2', port: 161, version: '3', username: 'readonly',
+    securityLevel: 'authPriv', authProtocol: 'SHA256', authPassword: ' auth-passphrase ',
+    privProtocol: 'AES', privPassword: 'privacy-passphrase', timeoutMs: 1200, retries: 1,
+    collect: { system: true, interfaces: true, lldp: true, cdp: true, fdb: false } };
+  assert.equal((await app.inject({ method: 'PATCH', url, headers: adminAuth,
+    payload: { revision: 0, snmp: { enabled: true, targets: [{ ...target,
+      collect: { system: false, interfaces: false, lldp: false, cdp: false, fdb: false } }] } } })).statusCode, 400);
+  const saved = await app.inject({ method: 'PATCH', url, headers: adminAuth,
+    payload: { revision: 0, snmp: { enabled: true, targets: [target] } } });
+  assert.equal(saved.statusCode, 200, saved.body);
+  const redacted = saved.json();
+  assert.equal(redacted.revision, 1);
+  assert.equal(redacted.snmp.targets[0].hasAuthPassword, true);
+  assert.equal(redacted.snmp.targets[0].hasPrivPassword, true);
+  assert.equal(redacted.snmp.targets[0].authPassword, undefined);
+  assert.equal(redacted.snmp.targets[0].privPassword, undefined);
+  assert.equal(saved.body.includes('auth-passphrase'), false);
+  const ciphertext = (db.prepare('SELECT ciphertext FROM agent_configs WHERE agent_id = ?').get(agentId) as { ciphertext: string }).ciphertext;
+  assert.equal(ciphertext.includes('auth-passphrase'), false);
+  assert.equal(ciphertext.includes('privacy-passphrase'), false);
+  assert.equal((await app.inject({ method: 'GET', url, headers: agentAuth })).json().snmp.targets[0].authPassword, ' auth-passphrase ');
+  const observation = await app.inject({ method: 'POST', url: `/api/agents/${agentId}/observations`, headers: agentAuth,
+    payload: { observedAt: new Date().toISOString(), hosts: [], switches: [{ ip: '10.0.0.2',
+      error: 'poll failed:  auth-passphrase  / privacy-passphrase', warnings: ['community=privacy-passphrase'] }] } });
+  assert.equal(observation.statusCode, 200, observation.body);
+  const topology = (await app.inject({ method: 'GET', url: `/api/agents/${agentId}/topology`, headers: adminAuth })).json();
+  assert.equal(topology.total, 1);
+  assert.equal(JSON.stringify(topology).includes('auth-passphrase'), false);
+  assert.equal(JSON.stringify(topology).includes('privacy-passphrase'), false);
+  const another = (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' }, payload: { name: 'other', platform: 'windows', hostname: 'other' } })).json();
+  assert.equal((await app.inject({ method: 'GET', url, headers: { authorization: `Bearer ${another.token}` } })).statusCode, 401);
+  const update = await app.inject({ method: 'PATCH', url, headers: adminAuth,
+    payload: { revision: 1, snmp: { enabled: true, targets: [{ ...target, id: redacted.snmp.targets[0].id,
+      authPassword: '', privPassword: '', collect: { ...target.collect, fdb: true } }] } } });
+  assert.equal(update.statusCode, 200, update.body);
+  assert.equal((await app.inject({ method: 'GET', url, headers: agentAuth })).json().snmp.targets[0].privPassword, 'privacy-passphrase');
+  assert.equal((await app.inject({ method: 'PATCH', url, headers: adminAuth,
+    payload: { revision: 1, snmp: { enabled: false, targets: [] } } })).statusCode, 409);
+  assert.equal((await app.inject({ method: 'PATCH', url, headers: adminAuth,
+    payload: { revision: 2, snmp: { enabled: false, targets: [] } } })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${agentId}/topology`, headers: adminAuth })).json().total, 0);
+});
+
+test('switch interfaces, LLDP/CDP neighbors, FDB entries, and polling diagnostics survive ingestion', async () => {
+  const db = openDatabase(':memory:');
+  const app = await buildServer({ db, bootstrapKey: 'test-bootstrap', adminToken: 'test-admin', serveWeb: false });
+  open.push({ app, db });
+  const registration = (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' }, payload: { name: 'probe', platform: 'linux', hostname: 'probe-1' } })).json();
+  const agentId = registration.agentId as string;
+  const observedAt = new Date().toISOString();
+  const payload = { observedAt, hosts: [], switches: [{ ip: '10.0.0.2', systemName: 'core-switch', systemDescription: 'Switch OS',
+    interfaces: [{ ifIndex: 7, name: 'Gi1/0/7', alias: 'Uplink', adminStatus: 'up', operStatus: 'up', speedBps: 1000000000 }],
+    neighbors: [{ protocol: 'lldp', localIfIndex: 7, localPort: 'Gi1/0/7', remoteSystemName: 'edge-switch', remotePortId: 'Eth1' },
+      { protocol: 'cdp', localIfIndex: 7, remoteChassisId: 'edge-id' }],
+    fdb: [{ mac: '00:11:22:33:44:55', bridgePort: 7, ifIndex: 7, vlan: 20 }],
+    warnings: ['CDP table unavailable'] }, { ip: '10.0.0.3', error: 'SNMP timeout' }] };
+  assert.equal((await app.inject({ method: 'POST', url: `/api/agents/${agentId}/observations`,
+    headers: { authorization: `Bearer ${registration.token}` }, payload })).json().switchCount, 2);
+  assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${agentId}/topology` })).statusCode, 401);
+  const topology = (await app.inject({ method: 'GET', url: `/api/agents/${agentId}/topology`,
+    headers: { authorization: 'Bearer test-admin' } })).json();
+  assert.equal(topology.total, 2);
+  assert.equal(topology.switches[0].interfaces[0].name, 'Gi1/0/7');
+  assert.equal(topology.switches[0].neighbors.length, 2);
+  assert.equal(topology.switches[0].fdb[0].vlan, 20);
+  assert.deepEqual(topology.switches[0].warnings, ['CDP table unavailable']);
+  assert.equal(topology.switches[1].error, 'SNMP timeout');
+  const runs = (await app.inject({ method: 'GET', url: `/api/agents/${agentId}/runs`,
+    headers: { authorization: 'Bearer test-admin' } })).json();
+  assert.equal(runs.items[0].switchCount, 2);
+  assert.equal((await app.inject({ method: 'POST', url: `/api/agents/${agentId}/observations`,
+    headers: { authorization: `Bearer ${registration.token}` }, payload: { observedAt, hosts: [], switches: [{ ip: 'not-an-ip' }] } })).statusCode, 400);
+});
+
 test('demo data stays labeled and can be cleared without deleting manual records', async () => {
   const { app, db } = await fixture();
   await app.inject({ method: 'POST', url: '/api/racks', payload: { name: 'Real rack' } });

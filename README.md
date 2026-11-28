@@ -13,9 +13,10 @@ It is an early, self-hosted product for homelabs and small infrastructure teams.
 - **Cable paths:** Document the two devices and ports at each end of a labeled cable.
 - **Network plan:** Record VLAN IDs, subnets, gateways, sites, and notes.
 - **Local discovery:** Run a small Windows or Linux collector on chosen private CIDRs. It uses bounded TCP probes, reverse DNS, and the local neighbor table, then sends observations over an authenticated outbound connection. Manually entered names, models, rack placement, and notes survive later observations.
+- **Switch discovery:** Configure each agent's SNMP targets in the web app. SNMP v1/v2c/v3 can collect system identity, interfaces, LLDP/CDP neighbors, and bridge forwarding tables, depending on what the switch exposes. View reported topology and MAC-to-port records without overwriting manually documented cables.
 - **Data portability:** Export the visible workspace as JSON. Sample records are clearly labeled as demo data.
 
-The current collector does **not** query SNMP, LLDP/CDP, or switch port tables. Cable paths and rack placement are documented by people; they are not inferred by the scan. Floor plans, QR labels, multi-tenant access, and automated reconciliation are future work.
+Switch discovery depends on device MIB support and read-only SNMP access. Neighbor reports and learned MAC entries are observations; they do not prove a physical cable path. Floor plans, QR labels, multi-tenant access, and automated reconciliation are future work.
 
 ## Quick start
 
@@ -25,7 +26,7 @@ Requires Node.js **24.12+** and npm. No separate database server or frontend bui
 git clone https://github.com/drakkcoil/Patchnest.git
 cd Patchnest
 cp .env.example .env
-# Edit .env: set separate, long random values for both tokens.
+# Edit .env: set separate, long random values for all three secrets.
 npm install
 npm run dev
 ```
@@ -36,13 +37,13 @@ To explore with clearly labeled sample records, add `PATCHNEST_DEMO=1` to `.env`
 
 ### Connect from another machine
 
-The API binds to `127.0.0.1` by default. For an agent on another machine, set `HOST=0.0.0.0` and keep `PATCHNEST_ADMIN_TOKEN` configured. Put a trusted TLS reverse proxy in front of the API and set the agent's `server_url` to its HTTPS origin. Do not expose port 4100 directly to the internet. The agent uses a separate bootstrap key for first enrollment and a per-agent token afterward.
+The API binds to `127.0.0.1` by default. For an agent on another machine, set `HOST=0.0.0.0` and keep `PATCHNEST_ADMIN_TOKEN` configured. Put a trusted TLS reverse proxy in front of the API and set the agent's `server_url` to its HTTPS origin. Do not expose port 4100 directly to the internet. The agent uses a separate bootstrap key for first enrollment and a per-agent token afterward. Set `PATCHNEST_CREDENTIAL_KEY` to a stable, separate secret to encrypt SNMP credentials stored by the server.
 
 See [API setup](apps/api/README.md) and [agent setup](agent/README.md) for configuration, endpoints, installers, and scan limits.
 
 ## Agent builds
 
-The agent uses only the Go standard library. With Go 1.22+ installed:
+With Go 1.24+ installed:
 
 ```sh
 cd agent
@@ -51,6 +52,8 @@ go test ./...
 ```
 
 The build script creates Windows and Linux binaries for amd64 and arm64 in `agent/dist/`. Linux systemd and Windows Task Scheduler installers live in [`agent/deploy`](agent/deploy). GitHub Actions also tests and builds these binaries on each push; tagged releases attach the platform binaries.
+
+After enrollment, open **Agents → Configure** in the web app. Add a switch management IPv4 address, choose its SNMP version and read-only credentials, then turn on the system, interface, LLDP, CDP, and forwarding-table collectors you need. The management address must be within a CIDR allowed by the agent's local config; add a `/32` there for a separate management subnet. Results and poll errors appear in the agent's topology panel after its next scan.
 
 ## Project layout
 
@@ -72,7 +75,7 @@ The web UI is served directly from `apps/web`, so refresh the browser after chan
 
 ## Security and privacy
 
-The agent scans only configured IPv4 CIDRs, caps the total address count and concurrency, and does not inspect traffic, log into equipment, collect files, or run commands remotely. Public CIDRs require an explicit agent setting. The API stores hashes of agent tokens, and an administrator can revoke a token by deleting the agent. Read and write inventory endpoints require the admin token when it is configured; a non-loopback API bind refuses to start without one.
+The agent scans only configured IPv4 CIDRs, caps the total address count and concurrency, and does not inspect traffic, collect files, or run commands remotely. SNMP polling uses only credentials and targets explicitly configured for that agent. Public CIDRs require an explicit agent setting. The API stores hashes of agent tokens and encrypts SNMP credentials with `PATCHNEST_CREDENTIAL_KEY`; an administrator can revoke a token by deleting the agent. Read and write inventory endpoints require the admin token when it is configured; a non-loopback API bind refuses to start without one.
 
 The browser uses the administrator token for API requests. Keep Patchnest behind HTTPS and restrict who can reach it. Back up the SQLite database and keep `.env`, agent `config.json`, and agent state files private. Review the [agent's limits](agent/README.md#limits-and-privacy) before scanning a network.
 

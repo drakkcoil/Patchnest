@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,7 +14,7 @@ import (
 	"time"
 )
 
-var version = "0.1.0"
+var version = "0.2.0"
 
 type apiClient struct {
 	baseURL string
@@ -28,6 +29,16 @@ type registration struct {
 type observation struct {
 	ObservedAt string `json:"observedAt"`
 	Hosts      []host `json:"hosts"`
+	Switches   []switchObservation `json:"switches,omitempty"`
+}
+
+const maxObservationRequestBytes = 4 * 1024 * 1024
+
+var errObservationTooLarge = errors.New("observation exceeds request size")
+
+type remoteConfig struct {
+	Revision int `json:"revision"`
+	SNMP snmpSettings `json:"snmp"`
 }
 
 func newAPIClient(serverURL string) *apiClient {
@@ -67,10 +78,76 @@ func (a *apiClient) register(ctx context.Context, name, bootstrapKey string) (re
 	return result, nil
 }
 
-func (a *apiClient) submit(ctx context.Context, registration registration, hosts []host) error {
+func (a *apiClient) submit(ctx context.Context, registration registration, hosts []host, switches []switchObservation) error {
 	path := "/api/agents/" + url.PathEscape(registration.AgentID) + "/observations"
-	body := observation{ObservedAt: time.Now().UTC().Format(time.RFC3339), Hosts: hosts}
-	return a.post(ctx, path, map[string]string{"Authorization": "Bearer " + registration.Token}, body, nil)
+	observedAt := time.Now().UTC().Format(time.RFC3339)
+	for start := 0; start < len(hosts) || (start == 0 && len(hosts) == 0); {
+		batchSize := len(hosts) - start
+		for {
+			batchSwitches := []switchObservation(nil)
+			if start == 0 { batchSwitches = switches }
+			body, err := boundedObservation(observedAt, hosts[start:start+batchSize], batchSwitches)
+			if errors.Is(err, errObservationTooLarge) && batchSize > 1 {
+				batchSize /= 2
+				continue
+			}
+			if err != nil { return err }
+			if err := a.post(ctx, path, map[string]string{"Authorization": "Bearer " + registration.Token}, body, nil); err != nil {
+				return err
+			}
+			start += batchSize
+			break
+		}
+		if len(hosts) == 0 { break }
+	}
+	return nil
+}
+
+func boundedObservation(observedAt string, hosts []host, switches []switchObservation) (observation, error) {
+	body := observation{ObservedAt: observedAt, Hosts: hosts}
+	hostOnly, err := json.Marshal(body)
+	if err != nil { return body, err }
+	remaining := maxObservationRequestBytes - len(hostOnly) - 128
+	if remaining < 0 { return body, errObservationTooLarge }
+	if len(switches) > 0 {
+		body.Switches = make([]switchObservation, len(switches))
+		copy(body.Switches, switches)
+		for index := range body.Switches {
+			body.Switches[index].Warnings = append([]string(nil), switches[index].Warnings...)
+		}
+		fitSwitchPayload(body.Switches, remaining)
+	}
+	encoded, err := json.Marshal(body)
+	if err != nil { return body, err }
+	if len(encoded) > maxObservationRequestBytes { return body, errObservationTooLarge }
+	return body, nil
+}
+
+func (a *apiClient) fetchConfig(ctx context.Context, registered registration) (remoteConfig, error) {
+	var result remoteConfig
+	path := "/api/agents/" + url.PathEscape(registered.AgentID) + "/config"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.baseURL+path, nil)
+	if err != nil {
+		return result, fmt.Errorf("create config request: %w", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+registered.Token)
+	req.Header.Set("User-Agent", "patchnest-agent/"+version)
+	res, err := a.client.Do(req)
+	if err != nil {
+		return result, fmt.Errorf("fetch config: %w", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode == http.StatusNotFound {
+		// Allows an older API to continue serving ordinary host discovery.
+		return result, nil
+	}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return result, fmt.Errorf("config server returned %s", res.Status)
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 128*1024)).Decode(&result); err != nil {
+		return result, fmt.Errorf("decode config: %w", err)
+	}
+	return result, nil
 }
 
 func (a *apiClient) post(ctx context.Context, path string, headers map[string]string, body any, response any) error {

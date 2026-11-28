@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 mkdir -p dist
-version="${PATCHNEST_AGENT_VERSION:-0.1.0}"
+version="${PATCHNEST_AGENT_VERSION:-0.2.0}"
 
 for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
   os="${target%/*}"
@@ -17,3 +17,5 @@ for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
     -trimpath -ldflags="-s -w -X main.version=${version}" \
     -o "$output" .
 done
+
+cp THIRD_PARTY_NOTICES.txt dist/THIRD_PARTY_NOTICES.txt

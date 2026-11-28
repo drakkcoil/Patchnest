@@ -333,6 +333,12 @@ const state = {
   filter: "all",
   selectedRackId: null,
   selectedDeviceId: null,
+  selectedAgentId: null,
+  selectedSwitchIp: null,
+  topologyExpanded: { neighbors: false, interfaces: false, fdb: false },
+  agentTopologies: {},
+  topologyLoading: false,
+  demoAgentConfigs: {},
   modal: null,
   mobileOpen: false,
   toast: null,
@@ -366,6 +372,48 @@ async function api(path, options = {}) {
   }
   return response.status === 204 ? null : response.json();
 }
+function sampleAgentTopology() {
+  return {
+    total: 1,
+    switches: [{
+      ip: "192.168.1.2",
+      systemName: "core-switch-01",
+      systemDescription: "Sample managed switch",
+      observedAt: new Date(Date.now() - 120000).toISOString(),
+      interfaces: [
+        { ifIndex: 1, name: "Gi1/0/1", alias: "Gateway uplink", operStatus: "up", speedBps: 1000000000 },
+        { ifIndex: 5, name: "Gi1/0/5", alias: "Compute node", operStatus: "up", speedBps: 1000000000 },
+        { ifIndex: 12, name: "Gi1/0/12", alias: "Storage", operStatus: "up", speedBps: 1000000000 },
+      ],
+      neighbors: [
+        { protocol: "lldp", localIfIndex: 1, localPort: "Gi1/0/1", remoteSystemName: "gateway-01", remotePortId: "LAN 1", remoteMgmtIp: "192.168.1.1" },
+        { protocol: "lldp", localIfIndex: 5, localPort: "Gi1/0/5", remoteSystemName: "compute-node-01", remotePortId: "eno1", remoteMgmtIp: "192.168.1.10" },
+      ],
+      fdb: [
+        { mac: "74:83:C2:8E:22:50", bridgePort: 1, ifIndex: 1, vlan: 10 },
+        { mac: "D8:5E:D3:1A:40:11", bridgePort: 5, ifIndex: 5, vlan: 20 },
+      ],
+    }],
+  };
+}
+async function loadAgentTopology(id) {
+  if (!id) return;
+  if (state.demo) {
+    state.agentTopologies[id] = sampleAgentTopology();
+    if (!state.modal) render();
+    return;
+  }
+  state.topologyLoading = true;
+  if (!state.modal) render();
+  try {
+    state.agentTopologies[id] = await api(`/api/agents/${encodeURIComponent(id)}/topology`);
+  } catch (err) {
+    state.agentTopologies[id] = { switches: [], total: 0, error: err.message };
+  } finally {
+    state.topologyLoading = false;
+    if (!state.modal) render();
+  }
+}
 async function loadAll(silent = false) {
   if (!silent) {
     state.loading = true;
@@ -398,6 +446,8 @@ async function loadAll(silent = false) {
       state.selectedRackId = data.racks[0]?.id || null;
     if (!byId(state.selectedDeviceId, data.devices))
       state.selectedDeviceId = data.devices[0]?.id || null;
+    if (!byId(state.selectedAgentId, data.agents))
+      state.selectedAgentId = data.agents[0]?.id || null;
   } catch (err) {
     if (err.status === 401) {
       state.needsAuth = true;
@@ -410,10 +460,13 @@ async function loadAll(silent = false) {
       state.needsAuth = false;
       if (!state.selectedRackId) state.selectedRackId = "r1";
       if (!state.selectedDeviceId) state.selectedDeviceId = "d1";
+      if (!state.selectedAgentId) state.selectedAgentId = "a1";
     }
   } finally {
     state.loading = false;
     render();
+    if (state.page === "agents" && state.selectedAgentId)
+      void loadAgentTopology(state.selectedAgentId);
   }
 }
 const statusLabel = (s) =>
@@ -622,7 +675,31 @@ function sameSubnet24(ip, cidr) {
 }
 function renderAgents() {
   const agents = state.data.agents;
-  return `${pageHeader("Local discovery", "Agents", "A lightweight collector on your network reports observations securely to Patchnest.", `<button class="btn primary" data-action="show-install">${svg("plus")}Install agent</button>`)}${agents.length ? `<div class="stack" style="margin-bottom:16px">${agents.map((a) => `<section class="panel agent-card"><span class="agent-icon">${svg("agent")}</span><div><h3>${esc(a.name || a.hostname || "Unnamed agent")}</h3><p>${esc([a.hostname, a.platform || a.os].filter(Boolean).join(" · "))}</p></div><div class="agent-meta">${status(a.status)}<small>Last seen ${esc(dateAgo(a.lastSeenAt))}</small></div></section>`).join("")}</div>` : ""}<section class="panel onboarding"><p class="eyebrow">GET CONNECTED</p><h2>Bring your network into view</h2><p>Install the Patchnest agent on one Windows or Linux machine in the network you manage. Choose the exact subnets to scan. Observations appear alongside your manually documented equipment.</p><div class="steps"><div class="step"><span class="step-num">1</span><h3>Install</h3><p>Build or download the small agent for Windows or Linux and run it on a local host.</p></div><div class="step"><span class="step-num">2</span><h3>Configure</h3><p>Set your Patchnest URL, enrollment key and allowed CIDR ranges.</p></div><div class="step"><span class="step-num">3</span><h3>Discover</h3><p>The agent reports observed hosts over HTTPS using its own token.</p></div></div><div class="detail-actions"><button class="btn primary" data-action="show-install">View setup instructions</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Agent source</a></div></section>`;
+  const selected = byId(state.selectedAgentId, agents) || agents[0];
+  return `${pageHeader("Local discovery", "Agents & discovery", "See what is connected, then choose which switch protocols each agent collects.", `<button class="btn primary" data-action="show-install">${svg("plus")}Install agent</button>`)}<section class="discovery-hero"><div><p class="eyebrow">BEYOND AN IP SCAN</p><h2>Follow the signal<br>to the switch port.</h2><p>SNMP gives Patchnest interface and forwarding data. LLDP and CDP reveal announced neighbors, so you can see both ends of a connection when equipment reports them.</p></div><div class="discovery-hero-art" aria-hidden="true"><span>${svg("switch", 29)}</span><i></i><span>${svg("network", 24)}</span><i></i><span>${svg("devices", 24)}</span></div></section><div class="discovery-capabilities"><div><span class="cap-icon">${svg("activity")}</span><strong>SNMP v1, v2c & v3</strong><small>Per-switch credentials and timeouts</small></div><div><span class="cap-icon">${svg("link")}</span><strong>LLDP & CDP</strong><small>Neighbor and local-port evidence</small></div><div><span class="cap-icon">${svg("switch")}</span><strong>Port & MAC tables</strong><small>Interfaces and forwarding entries</small></div></div>${agents.length ? `<div class="section-intro"><div><p class="eyebrow">COLLECTORS</p><h2>Your agents</h2></div><span>${n(agents.length)} enrolled</span></div><div class="agent-grid">${agents.map((a) => `<section class="panel agent-card agent-card-new ${selected?.id === a.id ? "selected" : ""}"><button type="button" class="agent-pick" data-agent="${esc(a.id)}" aria-label="View ${esc(a.name || a.hostname || "agent")}"><span class="agent-icon">${svg("agent")}</span><span class="agent-identity"><strong>${esc(a.name || a.hostname || "Unnamed agent")}</strong><small>${esc([a.hostname, a.platform || a.os].filter(Boolean).join(" · "))}</small></span></button><div class="agent-card-side">${status(a.status)}<small>Last seen ${esc(dateAgo(a.lastSeenAt))}</small><button class="btn small quiet" data-action="configure-agent" data-id="${esc(a.id)}">${svg("settings", 15)}Configure</button></div></section>`).join("")}</div>${renderAgentTopology(selected)}` : ""}<section class="panel onboarding discovery-onboarding"><p class="eyebrow">GET CONNECTED</p><h2>${agents.length ? "Expand your view" : "Bring your network into view"}</h2><p>Install the Patchnest agent on a Windows or Linux machine inside each network you manage. Set allowed scan ranges locally, then add managed switches and SNMP credentials here. The agent connects outbound and applies saved settings on its next poll.</p><div class="steps"><div class="step"><span class="step-num">1</span><h3>Install</h3><p>Run the lightweight collector on a local host.</p></div><div class="step"><span class="step-num">2</span><h3>Configure</h3><p>Add each switch, its SNMP version, and the data to collect.</p></div><div class="step"><span class="step-num">3</span><h3>Explore</h3><p>Inspect neighbors, interfaces, and learned MAC addresses.</p></div></div><div class="detail-actions"><button class="btn primary" data-action="show-install">View setup instructions</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Agent source</a></div></section>`;
+}
+function formatSpeed(speed) {
+  const bps = Number(speed);
+  if (!Number.isFinite(bps) || bps <= 0) return "—";
+  if (bps >= 1e9) return `${Number((bps / 1e9).toFixed(1))} Gb/s`;
+  if (bps >= 1e6) return `${Number((bps / 1e6).toFixed(1))} Mb/s`;
+  return `${n(bps)} b/s`;
+}
+function renderAgentTopology(agent) {
+  if (!agent) return "";
+  const topology = state.agentTopologies[agent.id];
+  const switches = topology?.switches || [];
+  const current = switches.find((s) => s.ip === state.selectedSwitchIp) || switches[0];
+  const neighbors = current?.neighbors || [];
+  const interfaces = current?.interfaces || [];
+  const fdb = current?.fdb || [];
+  const totalNeighbors = switches.reduce((sum, sw) => sum + (sw.neighbors?.length || 0), 0);
+  const totalPorts = switches.reduce((sum, sw) => sum + (sw.interfaces?.length || 0), 0);
+  return `<section class="panel topology-panel"><div class="panel-header"><div><p class="eyebrow">TOPOLOGY EVIDENCE</p><h2 class="panel-title">${esc(agent.name || agent.hostname || "Agent")} discovery</h2><p class="panel-subtitle">Observed switch data from this agent · records stay separate from documented cables.</p></div><button class="btn small quiet" data-action="refresh-topology" data-id="${esc(agent.id)}">${svg("activity", 15)}Refresh</button></div>${state.topologyLoading && state.selectedAgentId === agent.id ? `<div class="topology-empty">Reading switch observations…</div>` : topology?.error ? `<div class="topology-empty">${esc(topology.error)}</div>` : !switches.length ? `<div class="topology-empty"><span class="empty-icon">${svg("switch")}</span><strong>No switch observations yet</strong><p>Configure a switch target and enable its SNMP, LLDP/CDP, or port-table collectors. Results appear after the agent's next scan.</p><button class="btn primary" data-action="configure-agent" data-id="${esc(agent.id)}">Configure discovery</button></div>` : `<div class="topology-stats"><div><strong>${n(switches.length)}</strong><span>switches</span></div><div><strong>${n(totalPorts)}</strong><span>interfaces</span></div><div><strong>${n(totalNeighbors)}</strong><span>neighbors</span></div><div><strong>${n(switches.reduce((sum, sw) => sum + (sw.fdb?.length || 0), 0))}</strong><span>learned MACs</span></div></div><div class="topology-workspace"><div class="switch-list">${switches.map((sw) => `<button class="switch-choice ${sw === current ? "selected" : ""}" data-switch-ip="${esc(sw.ip)}"><span class="switch-choice-icon">${svg("switch", 18)}</span><span><strong>${esc(sw.systemName || sw.ip)}</strong><small>${esc(sw.ip)} · ${esc(dateAgo(sw.observedAt))}</small></span><span class="switch-choice-count">${sw.error ? "Poll failed" : `${n(sw.neighbors?.length || 0)} links`}</span></button>`).join("")}</div><div class="switch-data"><div class="switch-data-head"><div><h3>${esc(current.systemName || current.ip)}</h3><p>${esc(current.systemDescription || current.ip)}</p></div>${current.error ? `<span class="tag amber">Poll failed</span>` : `<span class="tag green">SNMP observed</span>`}</div>${current.error ? `<div class="topology-poll-error" role="status"><strong>Switch poll failed</strong><p>${esc(current.error)}</p><small>Last attempt ${esc(dateAgo(current.observedAt))}. Check the target address, allowed networks, credentials, and enabled MIBs.</small></div>` : ""}${Array.isArray(current.warnings) && current.warnings.length ? `<div class="topology-poll-warning">${current.warnings.map((warning) => `<p>${esc(warning)}</p>`).join("")}</div>` : ""}<p class="topology-mobile-hint">Swipe tables sideways to see every column.</p><div class="switch-data-section"><div class="switch-data-title"><h4>Announced neighbors</h4><span>${n(neighbors.length)} found</span>${neighbors.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="neighbors">${state.topologyExpanded.neighbors ? "Show first 50" : `Show all ${n(neighbors.length)}`}</button>` : ""}</div>${neighbors.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>Local port</th><th>Remote device</th><th>Remote port</th><th>Protocol</th></tr></thead><tbody>${(state.topologyExpanded.neighbors ? neighbors : neighbors.slice(0, 50)).map((link) => `<tr><td class="mono">${esc(link.localPort || interfaceName(interfaces, link.localIfIndex))}</td><td><strong>${esc(link.remoteSystemName || link.remoteMgmtIp || link.remoteChassisId || "Unknown neighbor")}</strong>${link.remoteMgmtIp ? `<small>${esc(link.remoteMgmtIp)}</small>` : ""}</td><td class="mono">${esc(link.remotePortId || "—")}</td><td><span class="tag ${link.protocol === "lldp" ? "green" : "blue"}">${esc(String(link.protocol || "").toUpperCase())}</span></td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No LLDP or CDP neighbors reported.</p>`}</div><div class="switch-data-section"><div class="switch-data-title"><h4>Interfaces</h4><span>${n(interfaces.length)} reported</span>${interfaces.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="interfaces">${state.topologyExpanded.interfaces ? "Show first 50" : `Show all ${n(interfaces.length)}`}</button>` : ""}</div>${interfaces.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>Port</th><th>Alias / description</th><th>State</th><th>Speed</th></tr></thead><tbody>${(state.topologyExpanded.interfaces ? interfaces : interfaces.slice(0, 50)).map((port) => `<tr><td class="mono">${esc(port.name || `ifIndex ${port.ifIndex}`)}</td><td>${esc(port.alias || port.description || "—")}</td><td><span class="port-state ${String(port.operStatus).toLowerCase() === "up" || port.operStatus === 1 ? "up" : ""}"></span>${esc(port.operStatus || "Unknown")}</td><td>${esc(formatSpeed(port.speedBps))}</td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No interface table reported.</p>`}</div><div class="switch-data-section"><div class="switch-data-title"><h4>Forwarding table</h4><span>${n(fdb.length)} learned MACs</span>${fdb.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="fdb">${state.topologyExpanded.fdb ? "Show first 50" : `Show all ${n(fdb.length)}`}</button>` : ""}</div>${fdb.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>MAC address</th><th>Switch port</th><th>VLAN</th></tr></thead><tbody>${(state.topologyExpanded.fdb ? fdb : fdb.slice(0, 50)).map((entry) => `<tr><td class="mono">${esc(entry.mac)}</td><td class="mono">${esc(interfaceName(interfaces, entry.ifIndex) || `Bridge port ${entry.bridgePort}`)}</td><td>${esc(entry.vlan ?? "—")}</td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No forwarding entries reported.</p>`}</div></div></div>`}</section>`;
+}
+function interfaceName(interfaces, index) {
+  const port = interfaces.find((item) => String(item.ifIndex) === String(index));
+  return port?.name || (index != null ? `ifIndex ${index}` : "—");
 }
 function renderSettings() {
   return `${pageHeader("Workspace settings", "Settings", "Export your records and manage this browser’s connection to the API.", `<button class="btn quiet" data-action="refresh">${svg("activity")}Refresh</button>`)}<div class="split"><section class="panel onboarding"><p class="eyebrow">DATA PORTABILITY</p><h2>Your records are yours.</h2><p>Download the visible workspace data as JSON. In preview mode, this exports sample data; with an API connection, it exports your current inventory.</p><button class="btn primary" data-action="export">${svg("download")}Export workspace JSON</button></section><section class="panel onboarding"><p class="eyebrow">CONNECTION</p><h2>${state.demo ? "Preview mode" : "API connected"}</h2><p>${state.demo ? "The API is not currently reachable. Run the API locally and refresh to connect." : "Your inventory is coming from the Patchnest API."}</p><div class="code-block">${esc(API_BASE || location.origin)}</div><div class="detail-actions"><button class="btn" data-action="refresh">Retry connection</button></div></section></div>`;
@@ -641,8 +718,32 @@ const field = (name, label, value = "", opts = {}) => {
 };
 const selectField = (name, label, value, options, full = false) =>
   `<div class="field ${full ? "full" : ""}"><label for="f-${name}">${esc(label)}</label><select id="f-${name}" name="${name}">${options.map(([v, label]) => `<option value="${esc(v)}" ${String(v) === String(value ?? "") ? "selected" : ""}>${esc(label)}</option>`).join("")}</select></div>`;
+function configInput(key, label, value, index, opts = {}) {
+  const { type = "text", placeholder = "", hint = "", min, max, required = false } = opts;
+  return `<div class="field ${opts.full ? "full" : ""}"><label for="snmp-${index}-${key}">${esc(label)}</label><input id="snmp-${index}-${key}" name="${key}" type="${type}" value="${type === "password" ? "" : esc(value ?? "")}" placeholder="${esc(placeholder)}" ${required ? "required" : ""} ${min != null ? `min="${min}"` : ""} ${max != null ? `max="${max}"` : ""} ${type === "password" ? 'autocomplete="new-password" spellcheck="false"' : ""}>${hint ? `<small>${esc(hint)}</small>` : ""}</div>`;
+}
+function configSelect(key, label, value, index, options, opts = {}) {
+  return `<div class="field ${opts.full ? "full" : ""}"><label for="snmp-${index}-${key}">${esc(label)}</label><select id="snmp-${index}-${key}" name="${key}">${options.map(([v, text]) => `<option value="${esc(v)}" ${String(v) === String(value ?? "") ? "selected" : ""}>${esc(text)}</option>`).join("")}</select></div>`;
+}
+function configToggle(key, label, description, checked) {
+  return `<label class="collector-toggle"><span><strong>${esc(label)}</strong><small>${esc(description)}</small></span><input type="checkbox" name="collect-${key}" ${checked ? "checked" : ""}><i aria-hidden="true"></i></label>`;
+}
+function renderSnmpTarget(target, index) {
+  const version = String(target.version || "3");
+  const collect = target.collect || {};
+  const protocols = [["MD5", "MD5"], ["SHA", "SHA-1"], ["SHA224", "SHA-224"], ["SHA256", "SHA-256"], ["SHA384", "SHA-384"], ["SHA512", "SHA-512"]];
+  const privacy = [["DES", "DES"], ["AES", "AES-128"], ["AES192", "AES-192"], ["AES256", "AES-256"], ["AES192C", "AES-192 (Cisco)"], ["AES256C", "AES-256 (Cisco)"]];
+  return `<article class="snmp-target" data-target-id="${esc(target.id || crypto.randomUUID())}" data-original-version="${esc(version)}" data-original-host="${esc(target.host || "")}" data-original-port="${esc(target.port ?? 161)}" data-has-community="${target.hasCommunity ? "true" : "false"}" data-has-auth-password="${target.hasAuthPassword ? "true" : "false"}" data-has-priv-password="${target.hasPrivPassword ? "true" : "false"}"><div class="target-header"><div><span class="target-icon">${svg("switch", 20)}</span><span><strong>Switch ${String(index).padStart(2, "0")}</strong><small>Explicit management address</small></span></div><button type="button" class="icon-button" data-action="remove-snmp-target" aria-label="Remove switch target" title="Remove switch target">${svg("trash", 17)}</button></div><div class="target-body"><div class="form-grid">${configInput("host", "Management IPv4 address", target.host, index, { placeholder: "192.168.1.2", required: true, hint: "Must be inside an allowed network in the agent's local config." })}${configInput("port", "UDP port", target.port ?? 161, index, { type: "number", min: 1, max: 65535, required: true })}${configSelect("version", "SNMP version", version, index, [["3", "SNMP v3 · recommended"], ["2c", "SNMP v2c"], ["1", "SNMP v1"]], { full: true })}</div><div class="target-credential-group legacy-credentials" ${version === "3" ? "hidden" : ""}><div class="config-advisory amber">SNMP v1 and v2c send the community string without encryption on the local network. Use v3 with authentication and privacy where supported.</div><div class="form-grid">${configInput("community", "Community string", "", index, { type: "password", full: true, placeholder: target.hasCommunity ? "Saved credential · leave blank to keep" : "Read-only community", hint: target.hasCommunity ? "A credential is saved. Enter a new value only to replace it." : "Use a read-only community with limited access." })}</div></div><div class="target-credential-group v3-credentials" ${version !== "3" ? "hidden" : ""}><div class="form-grid">${configInput("username", "Username", target.username, index, { placeholder: "snmp-reader" })}${configSelect("securityLevel", "Security level", target.securityLevel || "authPriv", index, [["authPriv", "Auth + privacy · recommended"], ["authNoPriv", "Authentication only"], ["noAuthNoPriv", "No authentication"]])}${configInput("contextName", "Context name", target.contextName, index, { placeholder: "Default context" })}${configSelect("authProtocol", "Authentication", target.authProtocol || "SHA256", index, protocols)}<div class="v3-auth-field target-field-wrap" ${(target.securityLevel || "authPriv") === "noAuthNoPriv" ? "hidden" : ""}>${configInput("authPassword", "Authentication password", "", index, { type: "password", full: true, placeholder: target.hasAuthPassword ? "Saved credential · leave blank to keep" : "Authentication password", hint: target.hasAuthPassword ? "A password is saved. Leave blank to keep it." : "Required for authenticated v3 security levels." })}</div>${configSelect("privProtocol", "Privacy encryption", target.privProtocol || "AES", index, privacy)}<div class="v3-priv-field target-field-wrap" ${(target.securityLevel || "authPriv") !== "authPriv" ? "hidden" : ""}>${configInput("privPassword", "Privacy password", "", index, { type: "password", full: true, placeholder: target.hasPrivPassword ? "Saved credential · leave blank to keep" : "Privacy password", hint: target.hasPrivPassword ? "A password is saved. Leave blank to keep it." : "Required for auth + privacy." })}</div></div></div><div class="target-divider"></div><div class="target-section-heading"><div><strong>Collect from this switch</strong><small>Each source uses SNMP MIBs exposed by the device.</small></div></div><div class="collector-grid">${configToggle("system", "System identity", "Name and description", collect.system !== false)}${configToggle("interfaces", "Port table", "Interface names, state, speed", collect.interfaces !== false)}${configToggle("lldp", "LLDP neighbors", "IEEE neighbor announcements", collect.lldp !== false)}${configToggle("cdp", "CDP neighbors", "Cisco neighbor announcements", collect.cdp !== false)}${configToggle("fdb", "MAC forwarding", "Learned MAC to switch port", collect.fdb !== false)}</div><details class="target-advanced"><summary>Timeouts & retries</summary><div class="form-grid">${configInput("timeoutMs", "Timeout (ms)", target.timeoutMs ?? 1500, index, { type: "number", min: 100, max: 5000, required: true })}${configInput("retries", "Retries", target.retries ?? 1, index, { type: "number", min: 0, max: 2, required: true })}</div></details></div></article>`;
+}
+function renderDiscoveryConfigModal(agent, config) {
+  const snmp = config?.snmp || { enabled: false, targets: [] };
+  const targets = snmp.targets || [];
+  return `<div class="modal-backdrop" data-action="close-modal"><section class="modal discovery-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">DISCOVERY SETTINGS</p><h2 id="modal-title">Configure ${esc(agent?.name || agent?.hostname || "agent")}</h2><p>Choose managed switches and the observations this agent collects.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><form id="discovery-config-form" data-agent-id="${esc(agent?.id || "")}"><div class="config-intro"><span class="config-intro-icon">${svg("network", 25)}</span><div><strong>Switch intelligence</strong><p>Poll explicit switch targets for identity, interfaces, neighbors, and MAC forwarding entries. Targets must fall inside this agent's locally allowed networks; add a management /32 to its local config when needed.</p></div><label class="master-switch" aria-label="Enable SNMP discovery"><input id="snmp-enabled" type="checkbox" ${snmp.enabled ? "checked" : ""}><i></i></label></div><div class="config-advisory">For the broadest secure compatibility, use SNMP v3 with <strong>authPriv</strong> and a read-only account. LLDP and CDP data depends on what each switch exposes through SNMP.</div><div class="target-list" id="snmp-target-list">${targets.map((target, index) => renderSnmpTarget(target, index + 1)).join("")}</div><button type="button" class="add-target" data-action="add-snmp-target">${svg("plus", 18)}Add switch target <span>${n(targets.length)} / 32</span></button><p class="config-footnote">Credentials are write-only in this form. A blank password keeps the saved value. The API needs <code>PATCHNEST_CREDENTIAL_KEY</code> configured to store them securely.</p><div id="config-error" class="config-error" role="alert" hidden></div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">Save discovery settings</button></div></form></div></section></div>`;
+}
 function renderModal() {
   const { kind, id, prefill = {} } = state.modal;
+  if (kind === "discovery-config")
+    return renderDiscoveryConfigModal(byId(id, state.data.agents), state.modal.config);
   if (kind === "install")
     return `<div class="modal-backdrop" data-action="close-modal"><section class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><h2 id="modal-title">Install a local agent</h2><p>Windows and Linux · outbound connection only</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><div class="install-guide"><p>The collector runs on a machine inside your network. It scans only the CIDR ranges you configure and sends observations to Patchnest over HTTPS.</p><h3>1. Set up the server</h3><div class="code-block">cp .env.example .env
 # Set long admin and enrollment tokens; use HOST=0.0.0.0 for LAN access.
@@ -863,6 +964,172 @@ function notify(message, error = false) {
     render();
   }, 4000);
 }
+function validIPv4(value) {
+  const parts = String(value).split(".");
+  return parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255 && String(Number(part)) === part);
+}
+function configError(message) {
+  const element = document.getElementById("config-error");
+  if (!element) return;
+  element.textContent = message;
+  element.hidden = !message;
+}
+function updateSnmpCard(card) {
+  const version = card.querySelector('[name="version"]').value;
+  const level = card.querySelector('[name="securityLevel"]').value;
+  card.querySelector(".legacy-credentials").hidden = version === "3";
+  card.querySelector(".v3-credentials").hidden = version !== "3";
+  card.querySelector(".v3-auth-field").hidden = version !== "3" || level === "noAuthNoPriv";
+  card.querySelector(".v3-priv-field").hidden = version !== "3" || level !== "authPriv";
+}
+async function openDiscoveryConfig(id) {
+  try {
+    const config = state.demo
+      ? state.demoAgentConfigs[id] || {
+          revision: 0,
+          snmp: {
+            enabled: true,
+            targets: [{
+              id: "demo-switch",
+              host: "192.168.1.2",
+              port: 161,
+              version: "3",
+              username: "snmp-reader",
+              securityLevel: "authPriv",
+              authProtocol: "SHA256",
+              privProtocol: "AES",
+              hasAuthPassword: true,
+              hasPrivPassword: true,
+              collect: { system: true, interfaces: true, lldp: true, cdp: true, fdb: true },
+            }],
+          },
+        }
+      : await api(`/api/agents/${encodeURIComponent(id)}/config`);
+    state.modal = { kind: "discovery-config", id, config };
+    render();
+  } catch (err) {
+    notify(err.message, true);
+  }
+}
+async function submitDiscoveryConfig(form) {
+  configError("");
+  if (!form.reportValidity()) return;
+  const cards = [...form.querySelectorAll(".snmp-target")];
+  if (cards.length > 32) {
+    configError("An agent can poll up to 32 explicit switch targets.");
+    return;
+  }
+  const enabled = form.querySelector("#snmp-enabled").checked;
+  if (enabled && !cards.length) {
+    configError("Add at least one switch target, or turn SNMP discovery off.");
+    return;
+  }
+  const targets = [];
+  const seen = new Set();
+  for (const card of cards) {
+    const read = (name) => card.querySelector(`[name="${name}"]`)?.value.trim() || "";
+    const secret = (name) => card.querySelector(`[name="${name}"]`)?.value || "";
+    const checked = (name) => Boolean(card.querySelector(`[name="collect-${name}"]`)?.checked);
+    const host = read("host");
+    if (!validIPv4(host)) {
+      configError(`Enter a valid IPv4 management address for ${host || "each switch"}.`);
+      card.querySelector('[name="host"]').focus();
+      return;
+    }
+    const targetKey = `${host}:${read("port")}`;
+    if (seen.has(targetKey)) {
+      configError(`The switch target ${targetKey} is already in this agent's list.`);
+      return;
+    }
+    seen.add(targetKey);
+    const version = read("version");
+    const sameIdentity = card.dataset.originalVersion === version && card.dataset.originalHost === host && Number(card.dataset.originalPort) === Number(read("port"));
+    const target = {
+      id: card.dataset.targetId,
+      host,
+      port: Number(read("port")),
+      version,
+      timeoutMs: Number(read("timeoutMs")),
+      retries: Number(read("retries")),
+      collect: {
+        system: checked("system"),
+        interfaces: checked("interfaces"),
+        lldp: checked("lldp"),
+        cdp: checked("cdp"),
+        fdb: checked("fdb"),
+      },
+    };
+    if (!Object.values(target.collect).some(Boolean)) {
+      configError(`Choose at least one type of switch data to collect from ${host}.`);
+      return;
+    }
+    if (version === "3") {
+      target.username = read("username");
+      target.securityLevel = read("securityLevel");
+      target.contextName = read("contextName");
+      if (!target.username) {
+        configError(`Enter an SNMP v3 username for ${host}.`);
+        return;
+      }
+      if (target.securityLevel !== "noAuthNoPriv") {
+        target.authProtocol = read("authProtocol");
+        const password = secret("authPassword");
+        if (password) target.authPassword = password;
+        if (!password && !(sameIdentity && card.dataset.hasAuthPassword === "true")) {
+          configError(`Enter an authentication password for ${host}.`);
+          return;
+        }
+        if (password && password.length < 8) {
+          configError(`The authentication password for ${host} needs at least 8 characters.`);
+          return;
+        }
+      }
+      if (target.securityLevel === "authPriv") {
+        target.privProtocol = read("privProtocol");
+        const password = secret("privPassword");
+        if (password) target.privPassword = password;
+        if (!password && !(sameIdentity && card.dataset.hasPrivPassword === "true")) {
+          configError(`Enter a privacy password for ${host}.`);
+          return;
+        }
+        if (password && password.length < 8) {
+          configError(`The privacy password for ${host} needs at least 8 characters.`);
+          return;
+        }
+      }
+    } else {
+      const community = secret("community");
+      if (community) target.community = community;
+      if (!community && !(sameIdentity && card.dataset.hasCommunity === "true")) {
+        configError(`Enter a read-only community string for ${host}.`);
+        return;
+      }
+    }
+    targets.push(target);
+  }
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  button.textContent = "Saving…";
+  try {
+    const payload = { revision: state.modal.config?.revision || 0, snmp: { enabled, targets } };
+    if (state.demo) {
+      state.demoAgentConfigs[form.dataset.agentId] = payload;
+      state.modal = null;
+      notify("Preview updated. Start the API to save discovery settings.");
+    } else {
+      await api(`/api/agents/${encodeURIComponent(form.dataset.agentId)}/config`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+      state.modal = null;
+      notify("Discovery settings saved. The agent applies them on its next poll.");
+    }
+  } catch (err) {
+    button.disabled = false;
+    button.textContent = "Save discovery settings";
+    configError(err.status === 409 ? "This agent's configuration changed in another session. Close and reopen settings before saving." : err.message);
+  }
+}
 async function submitRecord(form) {
   const kind = form.dataset.kind;
   const id = form.dataset.id;
@@ -1004,6 +1271,23 @@ document.addEventListener("click", async (event) => {
     window.scrollTo({ top: 0, behavior: "smooth" });
     return;
   }
+  const agentEl = event.target.closest("[data-agent]");
+  if (agentEl) {
+    state.selectedAgentId = agentEl.dataset.agent;
+    state.selectedSwitchIp = null;
+    state.topologyExpanded = { neighbors: false, interfaces: false, fdb: false };
+    render();
+    if (!state.agentTopologies[state.selectedAgentId])
+      void loadAgentTopology(state.selectedAgentId);
+    return;
+  }
+  const switchEl = event.target.closest("[data-switch-ip]");
+  if (switchEl) {
+    state.selectedSwitchIp = switchEl.dataset.switchIp;
+    state.topologyExpanded = { neighbors: false, interfaces: false, fdb: false };
+    render();
+    return;
+  }
   const actionEl = event.target.closest(
     "button[data-action],.mobile-overlay[data-action],.modal-backdrop[data-action]",
   );
@@ -1042,6 +1326,44 @@ document.addEventListener("click", async (event) => {
     render();
     return;
   }
+  if (action === "configure-agent") {
+    actionEl.disabled = true;
+    await openDiscoveryConfig(actionEl.dataset.id);
+    actionEl.disabled = false;
+    return;
+  }
+  if (action === "refresh-topology") {
+    await loadAgentTopology(actionEl.dataset.id);
+    return;
+  }
+  if (action === "toggle-topology-table") {
+    const table = actionEl.dataset.table;
+    if (Object.hasOwn(state.topologyExpanded, table)) {
+      state.topologyExpanded[table] = !state.topologyExpanded[table];
+      render();
+    }
+    return;
+  }
+  if (action === "add-snmp-target") {
+    const list = document.getElementById("snmp-target-list");
+    if (!list || list.children.length >= 32) {
+      configError("An agent can poll up to 32 explicit switch targets.");
+      return;
+    }
+    const index = list.children.length + 1;
+    list.insertAdjacentHTML("beforeend", renderSnmpTarget({ id: crypto.randomUUID(), version: "3", securityLevel: "authPriv", collect: { system: true, interfaces: true, lldp: true, cdp: true, fdb: true } }, index));
+    list.lastElementChild?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    actionEl.querySelector("span").textContent = `${n(list.children.length)} / 32`;
+    return;
+  }
+  if (action === "remove-snmp-target") {
+    actionEl.closest(".snmp-target")?.remove();
+    const count = document.querySelectorAll(".snmp-target").length;
+    const badge = document.querySelector(".add-target span");
+    if (badge) badge.textContent = `${n(count)} / 32`;
+    configError("");
+    return;
+  }
   const match = action.match(
     /^(new|edit|delete)-(rack|device|cable|vlan|log)$/,
   );
@@ -1067,6 +1389,11 @@ document.addEventListener("click", async (event) => {
   render();
 });
 document.addEventListener("submit", async (event) => {
+  if (event.target.id === "discovery-config-form") {
+    event.preventDefault();
+    await submitDiscoveryConfig(event.target);
+    return;
+  }
   if (event.target.id === "record-form") {
     event.preventDefault();
     await submitRecord(event.target);
@@ -1100,6 +1427,10 @@ document.addEventListener("input", (event) => {
   }
 });
 document.addEventListener("change", (event) => {
+  if (event.target.matches('.snmp-target [name="version"], .snmp-target [name="securityLevel"]')) {
+    updateSnmpCard(event.target.closest(".snmp-target"));
+    return;
+  }
   if (event.target.id === "device-filter") {
     state.filter = event.target.value;
     render();
