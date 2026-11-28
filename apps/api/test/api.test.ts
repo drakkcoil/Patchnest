@@ -5,6 +5,7 @@ import type { FastifyInstance } from 'fastify';
 import { openDatabase, type PatchnestDatabase } from '../dist/db.js';
 import { clearDemo, seedDemo } from '../dist/demo.js';
 import { buildServer } from '../dist/server.js';
+import { parseOfficialAgentReleases } from '../dist/releases.js';
 
 const open: Array<{ app: FastifyInstance; db: PatchnestDatabase }> = [];
 async function fixture() {
@@ -113,6 +114,75 @@ test('admin token protects inventory while health and agent enrollment stay sepa
   assert.equal((await app.inject({ method: 'GET', url: '/api/summary', headers: auth })).statusCode, 200);
   assert.equal((await app.inject({ method: 'POST', url: '/api/racks', payload: { name: 'Blocked' } })).statusCode, 401);
   assert.equal((await app.inject({ method: 'POST', url: '/api/agents/register', headers: { 'x-bootstrap-key': 'test-bootstrap' }, payload: { name: 'probe', platform: 'linux', hostname: 'probe-1' } })).statusCode, 201);
+});
+
+test('agent status and web-managed updates use only complete official releases', async () => {
+  const completeAssets = ['patchnest-agent-linux-amd64', 'patchnest-agent-linux-arm64',
+    'patchnest-agent-windows-amd64.exe', 'patchnest-agent-windows-arm64.exe',
+    'Patchnest-Agent-Setup-amd64.exe', 'Patchnest-Agent-Setup-arm64.exe', 'SHA256SUMS'];
+  const release = (tag: string, assets = completeAssets, prerelease = false) => ({
+    tag_name: tag, draft: false, prerelease, published_at: '2026-11-28T10:00:00Z',
+    assets: assets.map((name) => ({ name, state: 'uploaded' })),
+  });
+  const listed = parseOfficialAgentReleases([
+    release('v0.3.0', completeAssets.slice(0, -1)),
+    release('v0.3.1', completeAssets, true),
+    release('v0.4.0'), release('v0.2.9'), release('v0.4.0-rc.1'),
+  ]);
+  assert.deepEqual(listed.map((item) => item.version), ['0.4.0', '0.2.9']);
+  assert.equal(listed[0].assets['SHA256SUMS'],
+    'https://github.com/drakkcoil/Patchnest/releases/download/v0.4.0/SHA256SUMS');
+
+  const db = openDatabase(':memory:');
+  let lookups = 0;
+  const app = await buildServer({ db, bootstrapKey: 'test-bootstrap', adminToken: 'test-admin', serveWeb: false,
+    releaseProvider: async () => { lookups++; return listed; } });
+  open.push({ app, db });
+  const first = (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' },
+    payload: { name: 'rack agent', platform: 'linux', hostname: 'rack-agent', version: '0.2.0' } })).json();
+  const second = (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' },
+    payload: { name: 'other agent', platform: 'windows', hostname: 'other-agent', version: '0.2.0' } })).json();
+  const admin = { authorization: 'Bearer test-admin' };
+  const agent = { authorization: `Bearer ${first.token}` };
+  const updatePath = `/api/agents/${first.agentId}/update`;
+  const statusPath = `/api/agents/${first.agentId}/status`;
+  assert.equal((await app.inject({ method: 'GET', url: '/api/agent-releases' })).statusCode, 401);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/agent-releases', headers: admin })).json().total, 2);
+  assert.equal((await app.inject({ method: 'GET', url: updatePath })).statusCode, 401);
+  assert.equal((await app.inject({ method: 'GET', url: updatePath, headers: admin })).statusCode, 401);
+  assert.equal((await app.inject({ method: 'GET', url: updatePath,
+    headers: { authorization: `Bearer ${second.token}` } })).statusCode, 401);
+  assert.equal((await app.inject({ method: 'GET', url: updatePath, headers: agent })).json().desiredVersion, null);
+  assert.equal((await app.inject({ method: 'PATCH', url: updatePath, headers: agent,
+    payload: { autoUpdate: false, desiredVersion: '0.4.0' } })).statusCode, 401);
+  assert.equal((await app.inject({ method: 'PATCH', url: updatePath, headers: admin,
+    payload: { autoUpdate: false, desiredVersion: 'https://evil.example/agent' } })).statusCode, 400);
+  assert.equal((await app.inject({ method: 'PATCH', url: updatePath, headers: admin,
+    payload: { autoUpdate: false, desiredVersion: '0.3.0' } })).statusCode, 400);
+  assert.equal((await app.inject({ method: 'PATCH', url: updatePath, headers: admin,
+    payload: { autoUpdate: false, desiredVersion: '0.2.9' } })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'GET', url: updatePath, headers: agent })).json().desiredVersion, '0.2.9');
+  const status = { version: '0.2.0', os: 'linux', arch: 'amd64', hostname: 'rack-agent',
+    installType: 'systemd', networks: ['192.168.1.0/24'], scanInterval: '15m0s', updateCheckInterval: '2m0s',
+    updateEnabled: true, updateState: 'downloading' };
+  assert.equal((await app.inject({ method: 'POST', url: statusPath, headers: admin, payload: status })).statusCode, 401);
+  assert.equal((await app.inject({ method: 'POST', url: statusPath, headers: agent, payload: status })).statusCode, 200);
+  const details = (await app.inject({ method: 'GET', url: `/api/agents/${first.agentId}`, headers: admin })).json();
+  assert.equal(details.arch, 'amd64');
+  assert.equal(details.installType, 'systemd');
+  assert.equal(details.updateCheckInterval, '2m0s');
+  assert.deepEqual(details.networks, ['192.168.1.0/24']);
+  assert.equal(details.updateState, 'downloading');
+  assert.equal(details.updateEnabled, true);
+  assert.equal((await app.inject({ method: 'POST', url: statusPath, headers: agent,
+    payload: { ...status, version: '0.2.9', updateState: 'succeeded' } })).statusCode, 200);
+  assert.ok((await app.inject({ method: 'GET', url: `/api/agents/${first.agentId}`, headers: admin })).json().lastUpdateAt);
+  assert.equal((await app.inject({ method: 'PATCH', url: updatePath, headers: admin,
+    payload: { autoUpdate: true, desiredVersion: null } })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'GET', url: updatePath, headers: agent })).json().desiredVersion, '0.4.0');
+  assert.equal(lookups, 1, 'release catalog should be cached across update checks');
 });
 
 test('SNMP settings are encrypted, redacted for administrators, and delivered only to the matching agent', async () => {

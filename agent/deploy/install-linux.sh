@@ -1,52 +1,192 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ "${EUID}" -ne 0 ]]; then
-  echo "Run this installer with sudo." >&2
-  exit 1
-fi
-if [[ "$#" -ne 2 ]]; then
-  echo "Usage: sudo install-linux.sh /path/to/patchnest-agent /path/to/config.json" >&2
-  exit 1
-fi
+usage() {
+  echo "Usage: sudo ./install-linux.sh [--reconfigure] [agent-binary] [config.json]" >&2
+}
 
-script_dir="$(cd "$(dirname "$0")" && pwd)"
-binary="$1"
-config="$2"
-if [[ ! -f "$binary" || ! -f "$config" ]]; then
-  echo "The binary and config file must already exist." >&2
-  exit 1
-fi
+if (( EUID != 0 )); then echo "Run this installer with sudo." >&2; exit 1; fi
 if ! command -v systemctl >/dev/null || ! command -v runuser >/dev/null; then
   echo "This installer requires systemd and runuser." >&2
   exit 1
 fi
 
-if ! id -u patchnest-agent >/dev/null 2>&1; then
-  useradd --system --home-dir /var/lib/patchnest-agent --no-create-home \
-    --shell /usr/sbin/nologin patchnest-agent
-fi
-install -d -o root -g patchnest-agent -m 0750 /etc/patchnest-agent
-install -d -o patchnest-agent -g patchnest-agent -m 0700 /var/lib/patchnest-agent
-install -o root -g root -m 0755 "$binary" /usr/local/bin/patchnest-agent
-install -o root -g patchnest-agent -m 0640 "$config" /etc/patchnest-agent/config.json
-install -o root -g root -m 0644 "$script_dir/patchnest-agent.service" \
-  /etc/systemd/system/patchnest-agent.service
+reconfigure=false
+arguments=()
+for argument in "$@"; do
+  case "$argument" in
+    --reconfigure) reconfigure=true ;;
+    --help|-h) usage; exit 0 ;;
+    -*) usage; exit 2 ;;
+    *) arguments+=("$argument") ;;
+  esac
+done
+if (( ${#arguments[@]} > 2 )); then usage; exit 2; fi
 
-if [[ ! -f /var/lib/patchnest-agent/state.json ]]; then
+work_dir="$(mktemp -d)"
+candidate_config=""
+candidate_binary=""
+candidate_state=""
+cleanup() {
+  rm -rf "$work_dir"
+  if [[ -n "$candidate_config" ]]; then rm -f "$candidate_config"; fi
+  if [[ -n "$candidate_binary" ]]; then rm -f "$candidate_binary"; fi
+  if [[ -n "$candidate_state" ]]; then rm -f "$candidate_state"; fi
+}
+trap cleanup EXIT
+binary="${arguments[0]:-}"
+supplied_config="${arguments[1]:-}"
+if [[ -n "$binary" && ! -f "$binary" ]]; then echo "Agent binary does not exist: $binary" >&2; exit 1; fi
+if [[ -n "$supplied_config" && ! -f "$supplied_config" ]]; then echo "Configuration does not exist: $supplied_config" >&2; exit 1; fi
+
+if [[ -z "$binary" ]]; then
+  if ! command -v curl >/dev/null || ! command -v sha256sum >/dev/null; then
+    echo "Automatic download requires curl and sha256sum. Supply a local binary for offline installation." >&2
+    exit 1
+  fi
+  case "$(uname -m)" in
+    x86_64) architecture=amd64 ;;
+    aarch64|arm64) architecture=arm64 ;;
+    *) echo "Unsupported architecture. Supply a compatible local agent binary." >&2; exit 1 ;;
+  esac
+  asset="patchnest-agent-linux-${architecture}"
+  release_base="https://github.com/drakkcoil/Patchnest/releases/latest/download"
+  binary="$work_dir/$asset"
+  echo "Downloading the latest official Patchnest agent release..."
+  curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+    "$release_base/SHA256SUMS" --output "$work_dir/SHA256SUMS"
+  curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+    "$release_base/$asset" --output "$binary"
+  checksum="$(awk -v asset="$asset" 'NF == 2 && $2 == asset { print $1 }' "$work_dir/SHA256SUMS")"
+  if [[ ! "$checksum" =~ ^[[:xdigit:]]{64}$ ]]; then
+    echo "Release checksum is missing, duplicated, or invalid for $asset." >&2
+    exit 1
+  fi
+  printf '%s  %s\n' "$checksum" "$binary" | sha256sum --check --status - || {
+    echo "Release binary did not match SHA256SUMS." >&2
+    exit 1
+  }
+  chmod 0750 "$binary"
+fi
+
+# Offline binaries may arrive without execute permission (for example after a
+# browser download). Use a private executable copy for setup and validation.
+install -m 0750 "$binary" "$work_dir/patchnest-agent-setup"
+binary="$work_dir/patchnest-agent-setup"
+
+agent_user=patchnest-agent
+config_dir=/etc/patchnest-agent
+config_path=$config_dir/config.json
+state_dir=/var/lib/patchnest-agent
+state_path=$state_dir/state.json
+bin_dir=$state_dir/bin
+target=$bin_dir/patchnest-agent
+
+if ! id -u "$agent_user" >/dev/null 2>&1; then
+  useradd --system --home-dir "$state_dir" --no-create-home --shell /usr/sbin/nologin "$agent_user"
+fi
+install -d -o root -g "$agent_user" -m 0750 "$config_dir"
+install -d -o "$agent_user" -g "$agent_user" -m 0700 "$state_dir"
+install -d -o "$agent_user" -g "$agent_user" -m 0700 "$bin_dir"
+
+if [[ -n "$supplied_config" ]]; then
+  cp "$supplied_config" "$work_dir/config.json"
+  reconfigure_config=true
+elif [[ -f "$config_path" ]]; then
+  cp "$config_path" "$work_dir/config.json"
+  reconfigure_config=$reconfigure
+  if [[ "$reconfigure_config" == false && -t 0 ]]; then
+    read -r -p "Keep the current agent settings? [Y/n] " answer
+    case "${answer,,}" in n|no) reconfigure_config=true ;; esac
+  fi
+else
+  reconfigure_config=true
+fi
+
+if [[ "$reconfigure_config" == true ]]; then
+  if [[ -n "$supplied_config" && "$reconfigure" == false ]]; then
+    :
+  else
+    if [[ ! -t 0 ]]; then
+      echo "Interactive setup requires a terminal, or supply an existing config.json." >&2
+      exit 1
+    fi
+    "$binary" -configure -config "$work_dir/config.json"
+  fi
+fi
+if [[ ! -f "$work_dir/config.json" ]]; then echo "Agent configuration is missing." >&2; exit 1; fi
+candidate_config="$(mktemp "$config_dir/.patchnest-config.XXXXXX")"
+install -o root -g "$agent_user" -m 0640 "$work_dir/config.json" "$candidate_config"
+"$binary" -config "$candidate_config" -check-config
+new_server="$("$binary" -config "$candidate_config" -show-server-url)"
+old_server=""
+if [[ -f "$config_path" ]]; then
+  old_server="$("$binary" -config "$config_path" -show-server-url)"
+fi
+candidate_binary="$(mktemp "$bin_dir/.patchnest-install.XXXXXX")"
+install -o "$agent_user" -g "$agent_user" -m 0750 "$binary" "$candidate_binary"
+
+# Enroll with a candidate state file before touching a running installation.
+# A server URL change needs a new token; other settings retain the old token.
+if [[ ! -f "$state_path" || "$new_server" != "$old_server" ]]; then
   if [[ -z "${PATCHNEST_BOOTSTRAP_KEY:-}" ]]; then
+    if [[ ! -t 0 ]]; then
+      echo "First enrollment or a server change needs PATCHNEST_BOOTSTRAP_KEY or an interactive terminal." >&2
+      exit 1
+    fi
     read -r -s -p "Patchnest bootstrap key: " PATCHNEST_BOOTSTRAP_KEY
     echo
     export PATCHNEST_BOOTSTRAP_KEY
   fi
-  if [[ -z "$PATCHNEST_BOOTSTRAP_KEY" ]]; then
-    echo "A bootstrap key is required for first registration." >&2
-    exit 1
-  fi
-  runuser -u patchnest-agent -- env PATCHNEST_STATE_FILE=/var/lib/patchnest-agent/state.json /usr/local/bin/patchnest-agent \
-    -config /etc/patchnest-agent/config.json -once
+  if [[ -z "$PATCHNEST_BOOTSTRAP_KEY" ]]; then echo "A bootstrap key is required for enrollment." >&2; exit 1; fi
+  candidate_state="$(mktemp "$state_dir/.patchnest-state.XXXXXX")"
+  rm -f "$candidate_state"
+  runuser -u "$agent_user" -- env \
+    PATCHNEST_STATE_FILE="$candidate_state" PATCHNEST_INSTALL_TYPE=systemd \
+    "$candidate_binary" -config "$candidate_config" -register-only
   unset PATCHNEST_BOOTSTRAP_KEY
 fi
+
+if systemctl is-active --quiet patchnest-agent.service; then systemctl stop patchnest-agent.service; fi
+mv -f "$candidate_binary" "$target"
+candidate_binary=""
+mv -f "$candidate_config" "$config_path"
+candidate_config=""
+if [[ -n "$candidate_state" ]]; then
+  mv -f "$candidate_state" "$state_path"
+  candidate_state=""
+fi
+
+cat > /etc/systemd/system/patchnest-agent.service <<'SERVICE'
+[Unit]
+Description=Patchnest local network inventory agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=patchnest-agent
+Group=patchnest-agent
+Environment=PATCHNEST_STATE_FILE=/var/lib/patchnest-agent/state.json
+Environment=PATCHNEST_INSTALL_TYPE=systemd
+ExecStart=/var/lib/patchnest-agent/bin/patchnest-agent -config /etc/patchnest-agent/config.json
+Restart=always
+RestartSec=5s
+StateDirectory=patchnest-agent
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/patchnest-agent
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target
+SERVICE
+chown root:root /etc/systemd/system/patchnest-agent.service
+chmod 0644 /etc/systemd/system/patchnest-agent.service
 
 systemctl daemon-reload
 systemctl enable --now patchnest-agent.service

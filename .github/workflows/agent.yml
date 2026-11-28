@@ -7,6 +7,8 @@ on:
     tags:
       - 'v*'
   pull_request:
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -56,7 +58,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             export PATCHNEST_AGENT_VERSION="${GITHUB_REF_NAME#v}"
           else
-            export PATCHNEST_AGENT_VERSION="0.2.0-dev.${GITHUB_SHA::7}"
+            export PATCHNEST_AGENT_VERSION="0.3.0-dev.${GITHUB_SHA::7}"
           fi
           ./build.sh
           (cd dist && sha256sum patchnest-agent-* > SHA256SUMS)
@@ -67,22 +69,74 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  release:
-    name: Publish release assets
-    if: startsWith(github.ref, 'refs/tags/v')
+  windows-installer:
+    name: Build Windows installers
     needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    runs-on: windows-latest
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: patchnest-agent-binaries
+          path: agent/dist
+      - uses: nsis-dev/setup-nsis@v1
+      - name: Build interactive installers
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+          } else {
+            $version = '0.3.0'
+          }
+          foreach ($arch in @('amd64', 'arm64')) {
+            makensis "/DARCH=$arch" "/DVERSION=$version" agent/deploy/patchnest-agent.nsi
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: patchnest-agent-windows-installers
+          path: agent/dist/Patchnest-Agent-Setup-*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish release assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, windows-installer]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: agent-release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: patchnest-agent-*
+          merge-multiple: true
           path: dist
-      - name: Verify downloaded binaries
-        run: cd dist && sha256sum -c SHA256SUMS
-      - name: Create GitHub release
+      - name: Verify and checksum release assets
+        shell: bash
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS)
+          cp agent/deploy/install-linux.sh dist/install-linux.sh
+          cp agent/deploy/install-windows.ps1 dist/install-windows.ps1
+          cp agent/deploy/run-windows.ps1 dist/run-windows.ps1
+          cp agent/deploy/uninstall-windows.ps1 dist/uninstall-windows.ps1
+          (cd dist && sha256sum patchnest-agent-* Patchnest-Agent-Setup-*.exe install-linux.sh install-windows.ps1 run-windows.ps1 uninstall-windows.ps1 THIRD_PARTY_NOTICES.txt > SHA256SUMS)
+      - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+        shell: bash
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+          fi

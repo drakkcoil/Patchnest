@@ -16,6 +16,7 @@ import (
 
 const (
 	defaultScanInterval = 15 * time.Minute
+	defaultUpdateCheckInterval = 2 * time.Minute
 	defaultDialTimeout  = 350 * time.Millisecond
 	defaultConcurrency  = 48
 	defaultMaxHosts     = 1024
@@ -36,10 +37,14 @@ type config struct {
 	StateFile        string   `json:"state_file"`
 	BootstrapKey     string   `json:"bootstrap_key"`
 	AllowPublicCIDRs bool     `json:"allow_public_cidrs"`
+	AllowRemoteUpdates bool   `json:"allow_remote_updates"`
+	UpdateCheckInterval string `json:"update_check_interval"`
 
 	interval time.Duration
+	updateInterval time.Duration
 	timeout  time.Duration
 	targets  []net.IP
+	path string
 }
 
 func loadConfig(path string) (config, error) {
@@ -57,6 +62,7 @@ func loadConfig(path string) (config, error) {
 	if err := decoder.Decode(&c); err != nil {
 		return c, fmt.Errorf("parse config: %w", err)
 	}
+	c.path = absPath
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
 		return c, errors.New("config must contain exactly one JSON object")
@@ -148,6 +154,14 @@ func (c *config) validate() error {
 		c.interval, err = time.ParseDuration(c.ScanInterval)
 		if err != nil || c.interval < time.Minute {
 			return errors.New("scan_interval must be a duration of at least 1m")
+		}
+	}
+	if c.UpdateCheckInterval == "" {
+		c.updateInterval = defaultUpdateCheckInterval
+	} else {
+		c.updateInterval, err = time.ParseDuration(c.UpdateCheckInterval)
+		if err != nil || c.updateInterval < 30*time.Second || c.updateInterval > time.Hour {
+			return errors.New("update_check_interval must be between 30s and 1h")
 		}
 	}
 	if c.DialTimeout == "" {

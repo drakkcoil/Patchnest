@@ -31,6 +31,19 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
       hostname TEXT NOT NULL,
       platform TEXT NOT NULL,
       version TEXT NOT NULL DEFAULT '',
+      architecture TEXT NOT NULL DEFAULT '',
+      install_type TEXT NOT NULL DEFAULT '',
+      configured_networks_json TEXT NOT NULL DEFAULT '[]',
+      scan_interval TEXT NOT NULL DEFAULT '',
+      update_check_interval TEXT NOT NULL DEFAULT '',
+      update_enabled INTEGER NOT NULL DEFAULT 0,
+      update_state TEXT NOT NULL DEFAULT 'idle',
+      update_error TEXT NOT NULL DEFAULT '',
+      update_status_at TEXT,
+      last_update_at TEXT,
+      auto_update INTEGER NOT NULL DEFAULT 0,
+      desired_version TEXT NOT NULL DEFAULT '',
+      desired_version_at TEXT,
       token_hash TEXT NOT NULL,
       created_at TEXT NOT NULL,
       last_seen_at TEXT
@@ -138,6 +151,24 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
     CREATE INDEX IF NOT EXISTS idx_switch_snapshots_received ON switch_snapshots(received_at DESC);
   `);
   const rackColumns = db.prepare('PRAGMA table_info(racks)').all() as Array<{ name: string }>;
+  const agentColumns = db.prepare('PRAGMA table_info(agents)').all() as Array<{ name: string }>;
+  for (const [name, definition] of [
+    ['architecture', "TEXT NOT NULL DEFAULT ''"],
+    ['install_type', "TEXT NOT NULL DEFAULT ''"],
+    ['configured_networks_json', "TEXT NOT NULL DEFAULT '[]'"],
+    ['scan_interval', "TEXT NOT NULL DEFAULT ''"],
+    ['update_check_interval', "TEXT NOT NULL DEFAULT ''"],
+    ['update_enabled', 'INTEGER NOT NULL DEFAULT 0'],
+    ['update_state', "TEXT NOT NULL DEFAULT 'idle'"],
+    ['update_error', "TEXT NOT NULL DEFAULT ''"],
+    ['update_status_at', 'TEXT'],
+    ['last_update_at', 'TEXT'],
+    ['auto_update', 'INTEGER NOT NULL DEFAULT 0'],
+    ['desired_version', "TEXT NOT NULL DEFAULT ''"],
+    ['desired_version_at', 'TEXT'],
+  ] as const) {
+    if (!agentColumns.some((column) => column.name === name)) db.exec(`ALTER TABLE agents ADD COLUMN ${name} ${definition}`);
+  }
   if (!rackColumns.some((column) => column.name === 'floor')) {
     db.exec("ALTER TABLE racks ADD COLUMN floor TEXT NOT NULL DEFAULT ''");
   }

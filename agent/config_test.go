@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestStateFileEnvironmentOverride(t *testing.T) {
@@ -21,4 +22,16 @@ func TestStateFileEnvironmentOverride(t *testing.T) {
 	if c.StateFile != statePath {
 		t.Fatalf("state file = %q, want %q", c.StateFile, statePath)
 	}
+}
+
+func TestUpdateCheckIntervalBounds(t *testing.T) {
+	c := config{ServerURL: "https://patchnest.example", Networks: []string{"192.168.1.0/30"}}
+	if err := c.validate(); err != nil { t.Fatal(err) }
+	if c.updateInterval != 2*time.Minute { t.Fatalf("default update interval = %v", c.updateInterval) }
+	for _, interval := range []string{"29s", "61m", "invalid"} {
+		c.UpdateCheckInterval = interval
+		if err := c.validate(); err == nil { t.Errorf("accepted update interval %q", interval) }
+	}
+	c.UpdateCheckInterval = "30s"
+	if err := c.validate(); err != nil { t.Fatalf("rejected minimum update interval: %v", err) }
 }

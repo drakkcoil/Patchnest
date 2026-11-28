@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import cors from '@fastify/cors';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { openDatabase, type PatchnestDatabase } from './db.js';
+import { createReleaseCatalog, isStableVersion, type AgentRelease } from './releases.js';
 import { listSwitches, parseSwitches, readAgentConfig, redactAgentConfig, sanitizeSwitchDiagnostics, saveSwitches, writeAgentConfig } from './discovery.js';
 
 type Row = Record<string, unknown>;
@@ -22,6 +23,7 @@ export interface ServerOptions {
   serveWeb?: boolean;
   webDist?: string;
   logger?: boolean;
+  releaseProvider?: () => Promise<AgentRelease[]>;
 }
 
 const activeWindowMs = 30 * 60 * 1000;
@@ -133,7 +135,27 @@ function mapAgent(row: Row): Row {
     id: row.id, name: row.name, hostname: row.hostname, platform: row.platform,
     version: row.version, status: isFresh(row.last_seen_at) ? 'online' : 'offline',
     lastSeenAt: row.last_seen_at, createdAt: row.created_at, deviceCount: row.device_count ?? 0,
+    arch: row.architecture || null, installType: row.install_type || null,
+    networks: parseJsonList(row.configured_networks_json), scanInterval: row.scan_interval || null,
+    updateCheckInterval: row.update_check_interval || null,
+    updateEnabled: Boolean(row.update_enabled), updateState: row.update_state || 'idle',
+    updateError: row.update_error || null, updateStatusAt: row.update_status_at || null,
+    lastUpdateAt: row.last_update_at || null, autoUpdate: Boolean(row.auto_update),
+    desiredVersion: row.desired_version || null, desiredVersionAt: row.desired_version_at || null,
   };
+}
+
+function authenticatedAgent(db: PatchnestDatabase, id: string, authorization: string | undefined): Row {
+  const agent = get(db, 'SELECT * FROM agents WHERE id = ?', id);
+  if (!agent) fail('Agent not found', 404);
+  const token = authorization?.startsWith('Bearer ') ? authorization.slice(7) : '';
+  if (!token || !equalSecrets(hashToken(token), String(agent.token_hash))) fail('Invalid agent token', 401);
+  return agent;
+}
+
+function safeUpdateError(value: string): string {
+  return value.replace(/((?:token|password|passphrase|secret|community|key)\s*[:=]\s*)[^\s,;]+/gi, '$1[redacted]')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 500);
 }
 
 const deviceSelect = `SELECT d.*, r.name AS rack_name, v.name AS vlan_name, a.name AS agent_name
@@ -457,11 +479,13 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
   });
   const adminToken = options.adminToken ?? process.env.PATCHNEST_ADMIN_TOKEN;
   const credentialKey = options.credentialKey ?? process.env.PATCHNEST_CREDENTIAL_KEY;
+  const releaseCatalog = createReleaseCatalog(options.releaseProvider);
   if (adminToken) app.addHook('onRequest', async (request) => {
     const path = request.url.split('?', 1)[0];
     if (!path.startsWith('/api/') || path === '/api/health' || path === '/api/auth/check' || path === '/api/agents/register' ||
       /^\/api\/agents\/[^/]+\/observations$/.test(path) ||
-      (request.method === 'GET' && /^\/api\/agents\/[^/]+\/config$/.test(path))) return;
+      (request.method === 'GET' && /^\/api\/agents\/[^/]+\/(?:config|update)$/.test(path)) ||
+      (request.method === 'POST' && /^\/api\/agents\/[^/]+\/status$/.test(path))) return;
     const header = request.headers.authorization;
     const supplied = header?.startsWith('Bearer ') ? header.slice(7) : request.headers['x-admin-token'];
     if (typeof supplied !== 'string' || !equalSecrets(supplied, adminToken)) fail('Invalid admin token', 401);
@@ -475,6 +499,14 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
   });
   app.get('/api/summary', async () => summary(db));
   for (const entity of ['racks', 'devices', 'cables', 'vlans', 'service-logs'] as Entity[]) registerCrud(app, db, entity);
+  app.get('/api/agent-releases', async () => {
+    try {
+      const items = await releaseCatalog.list();
+      return { items, total: items.length };
+    } catch {
+      fail('Official Patchnest releases are temporarily unavailable', 503);
+    }
+  });
   app.get('/api/agents', async () => {
     const rows = all(db, `SELECT a.*, COUNT(d.id) AS device_count FROM agents a
       LEFT JOIN devices d ON d.agent_id = a.id GROUP BY a.id ORDER BY a.name COLLATE NOCASE`);
@@ -485,6 +517,80 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     const row = get(db, `SELECT a.*, COUNT(d.id) AS device_count FROM agents a
       LEFT JOIN devices d ON d.agent_id = a.id WHERE a.id = ? GROUP BY a.id`, id);
     return row ? mapAgent(row) : fail('Not found', 404);
+  });
+  app.get('/api/agents/:id/update', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const agent = authenticatedAgent(db, id, request.headers.authorization);
+    let desiredVersion = String(agent.desired_version || '') || null;
+    if (!desiredVersion && agent.auto_update) {
+      try {
+        desiredVersion = (await releaseCatalog.list())[0]?.version ?? null;
+      } catch {
+        fail('Official Patchnest releases are temporarily unavailable', 503);
+      }
+    }
+    reply.header('Cache-Control', 'no-store');
+    return { desiredVersion };
+  });
+  app.patch('/api/agents/:id/update', async (request) => {
+    const { id } = request.params as { id: string };
+    if (!get(db, 'SELECT id FROM agents WHERE id = ?', id)) fail('Agent not found', 404);
+    const body = bodyObject(request.body);
+    for (const key of Object.keys(body)) if (!['autoUpdate', 'desiredVersion'].includes(key)) fail(`Unknown field: ${key}`);
+    if (typeof body.autoUpdate !== 'boolean') fail('autoUpdate must be a boolean');
+    const desiredVersion = body.desiredVersion === null ? '' : stringValue(body.desiredVersion, 'desiredVersion', 40);
+    if (body.autoUpdate && desiredVersion) fail('Choose automatic updates or a specific release');
+    if (desiredVersion) {
+      if (!isStableVersion(desiredVersion)) fail('desiredVersion must be a stable X.Y.Z version');
+      let releases: AgentRelease[];
+      try { releases = await releaseCatalog.list(); }
+      catch { fail('Official Patchnest releases are temporarily unavailable', 503); }
+      if (!releases.some((release) => release.version === desiredVersion)) fail('Release is not available with all agent binaries and checksums');
+    }
+    const timestamp = now();
+    run(db, 'UPDATE agents SET auto_update = ?, desired_version = ?, desired_version_at = ? WHERE id = ?',
+      body.autoUpdate ? 1 : 0, desiredVersion, desiredVersion ? timestamp : null, id);
+    const row = get(db, `SELECT a.*, COUNT(d.id) AS device_count FROM agents a
+      LEFT JOIN devices d ON d.agent_id = a.id WHERE a.id = ? GROUP BY a.id`, id);
+    return mapAgent(row!);
+  });
+  app.post('/api/agents/:id/status', async (request) => {
+    const { id } = request.params as { id: string };
+    const previous = authenticatedAgent(db, id, request.headers.authorization);
+    const body = bodyObject(request.body);
+    for (const key of Object.keys(body)) {
+      if (!['version', 'os', 'arch', 'hostname', 'installType', 'networks', 'scanInterval', 'updateCheckInterval',
+        'updateEnabled', 'updateState', 'updateError'].includes(key)) fail(`Unknown field: ${key}`);
+    }
+    const version = stringValue(body.version, 'version', 50);
+    if (!/^[0-9A-Za-z][0-9A-Za-z.+-]{0,49}$/.test(version)) fail('version is invalid');
+    const os = stringValue(body.os, 'os', 30);
+    const arch = stringValue(body.arch, 'arch', 30);
+    const hostname = stringValue(body.hostname, 'hostname', 255);
+    const installType = stringValue(body.installType, 'installType', 30);
+    if (!['systemd', 'windows-task', 'manual'].includes(installType)) fail('installType is invalid');
+    if (!Array.isArray(body.networks) || body.networks.length > 64) fail('networks must be an array of at most 64 CIDRs');
+    const networks = body.networks.map((network, index) => stringValue(network, `networks[${index}]`, 50));
+    const scanInterval = stringValue(body.scanInterval, 'scanInterval', 50);
+    const updateCheckInterval = body.updateCheckInterval === undefined ? String(previous.update_check_interval || '') :
+      stringValue(body.updateCheckInterval, 'updateCheckInterval', 50);
+    if (updateCheckInterval && !/^(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+$/.test(updateCheckInterval))
+      fail('updateCheckInterval is invalid');
+    if (typeof body.updateEnabled !== 'boolean') fail('updateEnabled must be a boolean');
+    const updateState = stringValue(body.updateState, 'updateState', 20);
+    if (!['idle', 'downloading', 'applying', 'succeeded', 'failed'].includes(updateState)) fail('updateState is invalid');
+    const updateError = body.updateError === undefined || body.updateError === null ? '' :
+      safeUpdateError(stringValue(body.updateError, 'updateError', 500));
+    const timestamp = now();
+    const lastUpdateAt = updateState === 'succeeded' &&
+      (previous.update_state !== 'succeeded' || previous.version !== version) ? timestamp : previous.last_update_at;
+    run(db, `UPDATE agents SET version = ?, hostname = ?, platform = ?, architecture = ?, install_type = ?,
+      configured_networks_json = ?, scan_interval = ?, update_check_interval = ?, update_enabled = ?, update_state = ?, update_error = ?,
+      update_status_at = ?, last_update_at = ?, last_seen_at = ? WHERE id = ?`,
+      version, hostname, os, arch, installType, JSON.stringify(networks), scanInterval, updateCheckInterval,
+      body.updateEnabled ? 1 : 0, updateState, updateError, timestamp,
+      lastUpdateAt ? String(lastUpdateAt) : null, timestamp, id);
+    return { accepted: true, reportedAt: timestamp };
   });
   app.get('/api/agents/:id/config', async (request) => {
     const { id } = request.params as { id: string };

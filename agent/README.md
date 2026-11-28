@@ -36,7 +36,7 @@ go run . -config config.json -once
 unset PATCHNEST_BOOTSTRAP_KEY
 ```
 
-To keep scanning, omit `-once`. The default interval is 15 minutes. Set `scan_interval`, `dial_timeout`, `concurrency`, `max_hosts`, and `ports` in the JSON config as needed. The bootstrap key may instead be stored as `bootstrap_key` in the config, but on Linux its mode must be 0600 or 0640 with a dedicated agent group. Environment variable `PATCHNEST_BOOTSTRAP_KEY` takes precedence.
+To keep scanning, omit `-once`. The default interval is 15 minutes. Set `scan_interval`, `dial_timeout`, `concurrency`, `max_hosts`, and `ports` in the JSON config as needed. Use `-check-config` to validate settings without connecting or scanning. Use `-register-only` to enroll and report agent details without waiting for a scan. The bootstrap key may instead be stored as `bootstrap_key` in the config, but on Linux its mode must be 0600 or 0640 with a dedicated agent group. Environment variable `PATCHNEST_BOOTSTRAP_KEY` takes precedence.
 
 ## Configure switch discovery in the web app
 
@@ -53,7 +53,7 @@ The API contract is:
 ```text
 POST /api/agents/register
 X-Bootstrap-Key: <bootstrap key>
-{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.2.0"}
+{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.3.0"}
 
 GET /api/agents/<agentId>/config
 Authorization: Bearer <agent token>
@@ -62,18 +62,27 @@ Authorization: Bearer <agent token>
 POST /api/agents/<agentId>/observations
 Authorization: Bearer <agent token>
 {"observedAt":"2026-11-28T12:00:00Z","hosts":[{"ip":"192.168.1.10","mac":"aa:bb:cc:dd:ee:ff","hostname":"switch.local","ports":[80,443],"services":["http","https"]}],"switches":[{"ip":"192.168.1.2","systemName":"core-switch","interfaces":[],"neighbors":[],"fdb":[]}]}
+
+POST /api/agents/<agentId>/status
+Authorization: Bearer <agent token>
+{"version":"0.3.0","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","networks":["192.168.1.0/24"],"scanInterval":"15m0s","updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
+
+GET /api/agents/<agentId>/update
+Authorization: Bearer <agent token>
+{"desiredVersion":"0.3.1"}
 ```
 
 ## Install on Linux (systemd)
 
-Create a config from `config.example.json` with `state_file` set to `/var/lib/patchnest-agent/state.json`. Build or download the matching Linux binary. Then run:
+On a systemd host, download `install-linux.sh` from a [Patchnest release](https://github.com/drakkcoil/Patchnest/releases) or use the script in this repository. Run:
 
 ```sh
-sudo ./deploy/install-linux.sh ./dist/patchnest-agent-linux-amd64 ./config.json
+sudo ./deploy/install-linux.sh
 ```
 
-The installer creates an unprivileged `patchnest-agent` user, prompts for the bootstrap key without echoing it, registers and sends the first observation, then enables the systemd service. It places configuration in `/etc/patchnest-agent/config.json` and the token in `/var/lib/patchnest-agent/state.json`.
-The installer and service set `PATCHNEST_STATE_FILE` to that writable state path even if the copied config contains a relative `state_file`.
+The installer downloads the latest official Linux amd64 or arm64 binary and `SHA256SUMS` over HTTPS, verifies the binary, and prompts for the Patchnest URL, agent name, allowed CIDRs, scan interval, maximum addresses, update check interval, and web-managed update opt-in. It prompts for the bootstrap key without echoing it, enrolls and reports status immediately, then starts the service. The first network scan runs in the background. For an offline install, pass a local binary and optionally a config: `sudo ./deploy/install-linux.sh ./dist/patchnest-agent-linux-amd64 ./config.json`. Re-running the installer keeps the existing config and enrollment; use `--reconfigure` to edit settings. If the server URL changes, it enrolls with the new server before stopping the existing service.
+
+The agent runs as the unprivileged `patchnest-agent` user. Its config is `/etc/patchnest-agent/config.json`, its token is `/var/lib/patchnest-agent/state.json`, and its executable is `/var/lib/patchnest-agent/bin/patchnest-agent`. The binary directory is writable only by the dedicated agent account and root so a verified update can atomically replace the executable; systemd restarts it. The service sets `PATCHNEST_STATE_FILE` to its protected state path even if the copied config contains a relative `state_file`.
 
 ## Install on Windows (Task Scheduler)
 
@@ -83,7 +92,13 @@ Build or download the matching `.exe`. In an elevated PowerShell window:
 .\deploy\install-windows.ps1 -BinaryPath .\dist\patchnest-agent-windows-amd64.exe -ServerUrl https://patchnest.example -Networks @('192.168.1.0/24')
 ```
 
-The installer creates a protected config and state directory in `ProgramData`, prompts for the bootstrap key, registers and scans once, then creates a startup task under Local Service. Windows users can inspect its status in Task Scheduler. Re-running the installer keeps an existing config and token; edit the config directly to change scan settings.
+The installer creates protected config, state, and executable directories in `ProgramData`, prompts for the bootstrap key, enrolls and reports status immediately, then creates a startup task under Local Service. The first scan runs in the background. Windows users can inspect its status in Task Scheduler. Re-running the installer keeps an existing config and token; use `-Reconfigure` to edit settings.
+
+## Web-managed updates and agent details
+
+The agent reports its version, OS, architecture, hostname, install type, local CIDRs, scan interval, update check interval, and update state to the web app. The API can select an official Patchnest release version for an agent. The local `allow_remote_updates` setting is the final opt-in: it defaults to `false` in a hand-written config, and the installers offer to enable it during setup. Manual runs cannot be updated remotely. SNMP credentials and scan scope are separate from this option.
+
+When enabled, the agent checks for a requested release every `update_check_interval` (default 2 minutes, allowed 30 seconds to 1 hour), independently of the scan interval. It accepts only a numeric `major.minor.patch` version newer than its own, builds the download URLs for the official `drakkcoil/Patchnest` GitHub Release, downloads the binary and `SHA256SUMS` over HTTPS, verifies the SHA-256 digest and reported executable version, then applies the update. The API cannot provide a download URL. The agent reports downloading, applying, success, or failure back to the web app. Failed attempts pause briefly before retrying. On Linux, systemd restarts the replaced executable; on Windows, the scheduled-task supervisor waits for the updater helper to swap binaries and then restarts it. The previous binary is retained as `.previous` for recovery.
 
 ## Limits and privacy
 

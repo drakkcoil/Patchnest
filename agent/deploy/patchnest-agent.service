@@ -8,9 +8,10 @@ Type=simple
 User=patchnest-agent
 Group=patchnest-agent
 Environment=PATCHNEST_STATE_FILE=/var/lib/patchnest-agent/state.json
-ExecStart=/usr/local/bin/patchnest-agent -config /etc/patchnest-agent/config.json
-Restart=on-failure
-RestartSec=30s
+Environment=PATCHNEST_INSTALL_TYPE=systemd
+ExecStart=/var/lib/patchnest-agent/bin/patchnest-agent -config /etc/patchnest-agent/config.json
+Restart=always
+RestartSec=5s
 StateDirectory=patchnest-agent
 StateDirectoryMode=0700
 NoNewPrivileges=true

@@ -4,6 +4,8 @@
   "networks": ["192.168.1.0/24"],
   "ports": [22, 80, 443, 445, 3389, 8080, 9100],
   "scan_interval": "15m",
+  "update_check_interval": "2m",
+  "allow_remote_updates": false,
   "dial_timeout": "350ms",
   "concurrency": 48,
   "max_hosts": 1024,
