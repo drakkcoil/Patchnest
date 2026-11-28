@@ -74,11 +74,13 @@ Authorization: Bearer <agent token>
 
 ## Install on Linux (systemd)
 
-On a systemd host, download `install-linux.sh` from a [Patchnest release](https://github.com/drakkcoil/Patchnest/releases) or use the script in this repository. Run:
+On a systemd host, download `install-linux.sh` from a [Patchnest release](https://github.com/drakkcoil/Patchnest/releases) and run:
 
 ```sh
-sudo ./deploy/install-linux.sh
+sudo ./install-linux.sh
 ```
+
+From a repository checkout, use `sudo ./deploy/install-linux.sh` instead.
 
 The installer downloads the latest official Linux amd64 or arm64 binary and `SHA256SUMS` over HTTPS, verifies the binary, and prompts for the Patchnest URL, agent name, allowed CIDRs, scan interval, maximum addresses, update check interval, and web-managed update opt-in. It prompts for the bootstrap key without echoing it, enrolls and reports status immediately, then starts the service. The first network scan runs in the background. For an offline install, pass a local binary and optionally a config: `sudo ./deploy/install-linux.sh ./dist/patchnest-agent-linux-amd64 ./config.json`. Re-running the installer keeps the existing config and enrollment; use `--reconfigure` to edit settings. If the server URL changes, it enrolls with the new server before stopping the existing service.
 
@@ -86,13 +88,15 @@ The agent runs as the unprivileged `patchnest-agent` user. Its config is `/etc/p
 
 ## Install on Windows (Task Scheduler)
 
-Build or download the matching `.exe`. In an elevated PowerShell window:
+Download `Patchnest-Agent-Setup-amd64.exe` (x64) or `Patchnest-Agent-Setup-arm64.exe` (Windows on ARM) from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest). Run the setup program as an administrator. Its wizard collects the server URL, allowed CIDRs, agent name, scan interval, and bootstrap key, and lets you enable web-managed updates. It installs a startup task under Local Service, reports status immediately, and starts the first scan in the background. Re-running setup can preserve the existing registration and settings or reconfigure the agent. Windows lists the uninstaller in Installed Apps; it can keep or remove registration data.
+
+For an offline or scripted installation, build or download the matching agent `.exe` and keep `install-windows.ps1` beside `run-windows.ps1`. In an elevated PowerShell window:
 
 ```powershell
 .\deploy\install-windows.ps1 -BinaryPath .\dist\patchnest-agent-windows-amd64.exe -ServerUrl https://patchnest.example -Networks @('192.168.1.0/24')
 ```
 
-The installer creates protected config, state, and executable directories in `ProgramData`, prompts for the bootstrap key, enrolls and reports status immediately, then creates a startup task under Local Service. The first scan runs in the background. Windows users can inspect its status in Task Scheduler. Re-running the installer keeps an existing config and token; use `-Reconfigure` to edit settings.
+The PowerShell installer creates protected config, state, and executable directories in `ProgramData`, prompts for the bootstrap key, and registers the same scheduled task. Windows users can inspect its status in Task Scheduler. Re-running the script keeps an existing config and token; use `-Reconfigure` to edit settings.
 
 ## Web-managed updates and agent details
 

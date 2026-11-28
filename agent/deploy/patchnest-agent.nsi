@@ -13,7 +13,7 @@ Unicode true
 !include "LogicLib.nsh"
 
 Name "Patchnest Agent ${VERSION}"
-OutFile "agent/dist/Patchnest-Agent-Setup-${ARCH}.exe"
+OutFile "${__FILEDIR__}\..\dist\Patchnest-Agent-Setup-${ARCH}.exe"
 InstallDir "$PROGRAMFILES64\Patchnest Agent"
 RequestExecutionLevel admin
 ShowInstDetails show
@@ -85,7 +85,7 @@ Function ConnectionPage
   ${NSD_CreateText} 0 76u 100% 12u "$ScanInterval"
   Pop $ScanIntervalInput
 
-  IfFileExists "$COMMONAPPDATA\Patchnest Agent\config.json" showKeep noKeep
+  IfFileExists "$COMMONPROGRAMDATA\Patchnest Agent\config.json" showKeep noKeep
 showKeep:
     ${NSD_CreateCheckbox} 0 100u 100% 12u "Keep existing settings (recommended when upgrading)"
     Pop $KeepInput
@@ -99,7 +99,7 @@ Function ConnectionLeave
   ${NSD_GetText} $AgentNameInput $AgentName
   ${NSD_GetText} $ScanIntervalInput $ScanInterval
   StrCpy $KeepExisting "0"
-  IfFileExists "$COMMONAPPDATA\Patchnest Agent\config.json" readKeep afterKeep
+  IfFileExists "$COMMONPROGRAMDATA\Patchnest Agent\config.json" readKeep afterKeep
 readKeep:
     ${NSD_GetState} $KeepInput $0
     ${If} $0 == 1
@@ -165,7 +165,7 @@ Function DiscoveryLeave
       Abort
     ${EndIf}
   ${EndIf}
-  IfFileExists "$COMMONAPPDATA\Patchnest Agent\state.json" hasState needsKey
+  IfFileExists "$COMMONPROGRAMDATA\Patchnest Agent\state.json" hasState needsKey
 needsKey:
     ${If} $BootstrapKey == ""
       MessageBox MB_ICONEXCLAMATION "Enter a bootstrap key from the Agents page to enroll this computer."
@@ -179,11 +179,11 @@ Section "Install"
   SetRegView 64
   InitPluginsDir
   SetOutPath "$PLUGINSDIR"
-  File "/oname=patchnest-agent.exe" "agent/dist/patchnest-agent-windows-${ARCH}.exe"
+  File "/oname=patchnest-agent.exe" "${__FILEDIR__}\..\dist\patchnest-agent-windows-${ARCH}.exe"
   SetOutPath "$INSTDIR"
-  File "agent/deploy/install-windows.ps1"
-  File "agent/deploy/run-windows.ps1"
-  File "agent/deploy/uninstall-windows.ps1"
+  File "${__FILEDIR__}\install-windows.ps1"
+  File "${__FILEDIR__}\run-windows.ps1"
+  File "${__FILEDIR__}\uninstall-windows.ps1"
 
   StrCpy $NativePowerShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
   System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_SERVER_URL", "$ServerUrl").r0'
