@@ -949,7 +949,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
       throw error;
     }
     if (agentAuthenticated) recordServerEvents(id, [{ level: 'info', category: 'configuration',
-      code: 'config_delivered', message: `Discovery settings delivered: revision ${config.revision}, SNMP ${config.snmp.enabled ? 'enabled' : 'disabled'}, ${config.snmp.targets.length} switch targets.` }]);
+      code: 'config_delivered', message: `Discovery settings delivered: revision ${config.revision}, SNMP ${config.snmp.enabled ? 'enabled' : 'disabled'}, ${config.snmp.targets.length} switch targets, automatic discovery ${config.snmp.autoDiscover ? 'enabled' : 'disabled'} (${config.snmp.discoveryProfiles.length} profiles).` }]);
     return agentAuthenticated ? config : redactAgentConfig(config);
   });
   app.patch('/api/agents/:id/config', async (request) => {
@@ -958,7 +958,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     if (!get(db, 'SELECT id FROM agents WHERE id = ? AND tenant_id = ?', id, tenant.id)) fail('Agent not found', 404);
     const config = writeAgentConfig(db, id, request.body, credentialKey);
     recordServerEvents(id, [{ level: 'info', category: 'configuration', code: 'config_saved',
-      message: `Discovery settings saved: revision ${config.revision}, SNMP ${config.snmp.enabled ? 'enabled' : 'disabled'}, ${config.snmp.targets.length} switch targets.` }]);
+      message: `Discovery settings saved: revision ${config.revision}, SNMP ${config.snmp.enabled ? 'enabled' : 'disabled'}, ${config.snmp.targets.length} switch targets, automatic discovery ${config.snmp.autoDiscover ? 'enabled' : 'disabled'} (${config.snmp.discoveryProfiles.length} profiles).` }]);
     return redactAgentConfig(config);
   });
   app.get('/api/agents/:id/topology', async (request) => {
@@ -1120,6 +1120,8 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
             AND source = 'manual' AND ip = ? LIMIT 2`, tenantId, siteId, item.ip);
           if (candidates.length === 1) device = candidates[0];
         }
+        const recognizedSwitch = item.deviceType === 'switch' &&
+          (item.discoveryMode === 'explicit' || item.fdb.length > 0);
         if (device) {
           const manual = device.source === 'manual';
           run(db, `UPDATE devices SET name = ?, hostname = ?, type = ?, vendor = ?, model = ?, serial = ?,
@@ -1128,7 +1130,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
             last_seen_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND site_id = ?`,
           manual ? String(device.name) : (discoveredHostname || String(device.name)),
           manual ? String(device.hostname) : (discoveredHostname || String(device.hostname)),
-          device.type === 'other' ? 'switch' : String(device.type),
+          !manual && recognizedSwitch && device.type === 'other' ? 'switch' : String(device.type),
           manual ? String(device.vendor) : (item.vendor || String(device.vendor)),
           manual ? String(device.model) : (item.model || String(device.model)),
           manual ? String(device.serial) : (item.serial || String(device.serial)), item.ip,
@@ -1137,9 +1139,9 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
         } else {
           run(db, `INSERT INTO devices (id,tenant_id,site_id,name,hostname,ip,vendor,model,serial,type,status,source,agent_id,
             observed_ip,observed_hostname,first_seen_at,last_seen_at,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,?,?,?,'switch','online','agent',?,?,?,?,?,?,?)`,
+            VALUES (?,?,?,?,?,?,?,?,?,?,'online','agent',?,?,?,?,?,?,?)`,
           randomUUID(), tenantId, siteId, discoveredHostname || item.ip, discoveredHostname, item.ip,
-          item.vendor, item.model, item.serial,
+          item.vendor, item.model, item.serial, recognizedSwitch ? 'switch' : 'other',
           id, item.ip, discoveredHostname, receivedAt, receivedAt, receivedAt, receivedAt);
         }
       }

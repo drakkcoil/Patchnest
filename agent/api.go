@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-var version = "0.5.5"
+var version = "0.5.6"
 
 type apiClient struct {
 	baseURL string
@@ -32,6 +32,7 @@ type registration struct {
 	SiteName string `json:"siteName,omitempty"`
 	TenantID string `json:"tenantId,omitempty"`
 	ScanCursor uint64 `json:"scanCursor,omitempty"`
+	SNMPCursor uint64 `json:"snmpCursor,omitempty"`
 }
 
 type observation struct {

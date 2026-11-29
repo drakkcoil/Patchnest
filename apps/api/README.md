@@ -148,7 +148,7 @@ An enrolled agent reports details to `POST /api/agents/:id/status` with its own 
 
 ```json
 {
-  "version": "0.5.5", "os": "linux", "arch": "amd64", "hostname": "probe-01",
+  "version": "0.5.6", "os": "linux", "arch": "amd64", "hostname": "probe-01",
   "installType": "systemd", "networks": ["192.168.1.0/24"], "scanInterval": "15m0s",
   "totalAuthorizedHosts": 254, "maxHosts": 1024,
   "updateCheckInterval": "2m0s",
@@ -160,19 +160,28 @@ An enrolled agent reports details to `POST /api/agents/:id/status` with its own 
 
 Signed-in administrators can list official complete stable releases with `GET /api/agent-releases`. A release is listed only after all Linux and Windows agent binaries, both Windows setup installers, the Linux `install-linux.sh` script, and `SHA256SUMS` are uploaded to the official [Patchnest GitHub releases](https://github.com/drakkcoil/Patchnest/releases). The response includes their fixed official download URLs for the web app. The catalog is cached for ten minutes when populated and 30 seconds when empty; failed fetches are cached for 30 seconds. The GitHub request has a six-second timeout.
 
-Use `PATCH /api/agents/:id/update` with an authenticated administrator session to set the policy. `{"autoUpdate":true,"desiredVersion":null}` tracks the newest listed stable release. `{"autoUpdate":false,"desiredVersion":"0.5.5"}` requests and pins a specific listed release. `{"autoUpdate":false,"desiredVersion":null}` turns updates off and clears a pin. Versions are plain `X.Y.Z`, without a leading `v`. Arbitrary download URLs and unlisted releases are rejected.
+Use `PATCH /api/agents/:id/update` with an authenticated administrator session to set the policy. `{"autoUpdate":true,"desiredVersion":null}` tracks the newest listed stable release. `{"autoUpdate":false,"desiredVersion":"0.5.6"}` requests and pins a specific listed release. `{"autoUpdate":false,"desiredVersion":null}` turns updates off and clears a pin. Versions are plain `X.Y.Z`, without a leading `v`. Arbitrary download URLs and unlisted releases are rejected.
 
-The agent polls `GET /api/agents/:id/update` with its own bearer token and receives `{ "desiredVersion": "0.5.5" }` or `null`. It constructs download URLs under the fixed official repository and verifies the matching `SHA256SUMS` entry before replacing its binary. The local `allow_remote_updates` setting must also be enabled; this is a separate control from the server policy. The agent reports its configured update check interval. A long scan can delay a check.
+The agent polls `GET /api/agents/:id/update` with its own bearer token and receives `{ "desiredVersion": "0.5.6" }` or `null`. It constructs download URLs under the fixed official repository and verifies the matching `SHA256SUMS` entry before replacing its binary. The local `allow_remote_updates` setting must also be enabled; this is a separate control from the server policy. The agent reports its configured update check interval. A long scan can delay a check.
 
 ## SNMP discovery settings and switch topology
 
-An authenticated administrator can configure each agent in the Agents page or with `GET` and `PATCH /api/agents/:id/config`. `PATCH` accepts a full `snmp` object and optional `revision`; a stale revision returns 409. Each target has a stable `id` assigned on first save. For example:
+An authenticated administrator can configure each agent in the Agents page or with `GET` and `PATCH /api/agents/:id/config`. `PATCH` accepts a full `snmp` object and optional `revision`; a stale revision returns 409. Automatic discovery uses up to four ordered credential profiles on responsive hosts and authorized LLDP/CDP management addresses. Explicit targets take precedence and are polled every cycle. Profiles and targets receive stable IDs on first save. For example:
 
 ```json
 {
   "revision": 0,
   "snmp": {
     "enabled": true,
+    "autoDiscover": true,
+    "discoveryProfiles": [{
+      "name": "Site switches", "port": 161, "version": "3",
+      "username": "readonly", "securityLevel": "authPriv",
+      "authProtocol": "SHA", "authPassword": "replace-with-passphrase",
+      "privProtocol": "AES", "privPassword": "replace-with-passphrase",
+      "timeoutMs": 1000, "retries": 1,
+      "collect": { "system": true, "interfaces": true, "lldp": true, "cdp": true, "fdb": true }
+    }],
     "targets": [{
       "host": "192.168.1.2", "port": 161, "version": "3",
       "username": "readonly", "securityLevel": "authPriv",
@@ -185,11 +194,11 @@ An authenticated administrator can configure each agent in the Agents page or wi
 }
 ```
 
-Versions `1`, `2c`, and `3` are accepted. Versions 1 and 2c require `community`; version 3 supports `noAuthNoPriv`, `authNoPriv`, and `authPriv`. Authentication protocols are `MD5`, `SHA`, `SHA224`, `SHA256`, `SHA384`, and `SHA512`; privacy protocols are `DES`, `AES`, `AES192`, `AES256`, `AES192C`, and `AES256C`. MD5, DES, and SNMP v1/v2c are for legacy equipment; prefer SNMPv3 with authentication and privacy where available. Target addresses must be IPv4. The agent additionally limits targets to its locally approved CIDRs, explicit ranges, and individual addresses. A configuration can contain at most 32 targets.
+Versions `1`, `2c`, and `3` are accepted. Versions 1 and 2c require `community`; version 3 supports `noAuthNoPriv`, `authNoPriv`, and `authPriv`. Authentication protocols are `MD5`, `SHA`, `SHA224`, `SHA256`, `SHA384`, and `SHA512`; privacy protocols are `DES`, `AES`, `AES192`, `AES256`, `AES192C`, and `AES256C`. MD5, DES, and SNMP v1/v2c are for legacy equipment; prefer SNMPv3 with authentication and privacy where available. `SHA` means SHA-1, while `SHA256` is a separate option. Explicit target addresses must be IPv4. The agent limits all SNMP probes to its locally approved CIDRs, explicit ranges, and individual addresses. A configuration can contain at most 32 explicit targets and four profiles; automatic polling tries up to 32 eligible addresses per cycle and rotates through larger sets.
 
-The administrator's `GET` response omits `community`, `authPassword`, and `privPassword`, returning `hasCommunity`, `hasAuthPassword`, and `hasPrivPassword` flags instead. Omitting a secret, or sending an empty string, during a `PATCH` preserves its existing value for the same target `id` and version. The matching agent uses its own bearer token on `GET /api/agents/:id/config` to receive the full configuration over HTTPS. An agent token cannot modify settings or read another agent's settings. Credentials are encrypted with AES-256-GCM in SQLite using `PATCHNEST_CREDENTIAL_KEY`; losing this key makes stored settings unreadable.
+The administrator's `GET` response omits `community`, `authPassword`, and `privPassword`, returning `hasCommunity`, `hasAuthPassword`, and `hasPrivPassword` flags instead. Omitting a secret, or sending an empty string, during a `PATCH` preserves its existing value for the same profile or target `id` and version. The matching agent uses its own bearer token on `GET /api/agents/:id/config` to receive the full configuration over HTTPS. An agent token cannot modify settings or read another agent's settings. Credentials are encrypted with AES-256-GCM in SQLite using `PATCHNEST_CREDENTIAL_KEY`; losing this key makes stored settings unreadable.
 
-Agents can include a `switches` array in observations. Each switch contains `ip`, optional `systemName` and `systemDescription`, plus vendor, model, serial, sysObjectId, location, contact, and hardware, firmware and software revisions when its MIB supports them. Interface rows include `ifIndex`, name, alias, MAC, admin and operational state, speed, type, and MTU. LLDP/CDP neighbor rows include local and remote port identity and optional remote port/system descriptions; forwarding rows include `mac`, `bridgePort`, optional `ifIndex` and `vlan`. A failed poll can include `error`; partial data can include `warnings`. The API bounds array sizes and redacts configured credentials from diagnostics. `GET /api/agents/:id/topology` returns the latest switch snapshots with raw `systemName`, inventory `displayName` when matched, identity fields, `observedAt`, and poll diagnostics. Removing a configured target also removes its latest snapshot.
+Agents can include a `switches` array of SNMP observations. Each record contains `ip`, optional `systemName` and `systemDescription`, plus vendor, model, serial, sysObjectId, location, contact, and hardware, firmware and software revisions when its MIB supports them. New agents identify automatic records with `discoveryMode: "auto"` and classify devices conservatively; a printer or server with SNMP is not automatically labeled a switch. Interface rows include `ifIndex`, name, alias, MAC, admin and operational state, speed, type, and MTU. LLDP/CDP neighbor rows include local and remote port identity and optional remote port/system descriptions; forwarding rows include `mac`, `bridgePort`, optional `ifIndex` and `vlan`. A failed explicit poll can include `error`; partial data can include `warnings`. The API bounds array sizes and redacts configured credentials from diagnostics. `GET /api/agents/:id/topology` returns the latest SNMP snapshots with raw `systemName`, inventory `displayName` when matched, identity fields, `observedAt`, and poll diagnostics. Automatic snapshots survive credential edits, are retained for at most 30 days, and are capped at 4,096 per agent; disabling automatic discovery removes those without explicit targets.
 
 `GET /api/topology/observed` returns a tenant-scoped, site-filterable `{ switches, links, total, linkTotal, truncated }` view for the Cables page. `?siteId=<id>` restricts it to one site. `switches` contains lightweight identity summaries; `links` contains normalized port-to-neighbor evidence. LLDP/CDP links have `confidence: "neighbor"`. A forwarding-table link is emitted only for a uniquely resolved endpoint on a port and has `confidence: "possible"`; a learned MAC does not establish a direct physical cable. Reciprocal reports are deduplicated, stale observations are flagged, and the response is capped at 2,000 links. This endpoint never creates or changes documented cable records. When both devices are in inventory, the Cables page can prefill a cable record for review.
 
