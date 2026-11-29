@@ -46,17 +46,30 @@ if ($task) {
 
 $dataDir = Join-Path $env:ProgramData 'Patchnest Agent'
 $installBinary = Join-Path $dataDir 'bin\patchnest-agent.exe'
-Get-CimInstance Win32_Process -Filter "Name = 'patchnest-agent.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.ExecutablePath -eq $installBinary } |
-    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop }
+# SCM can report Stopped just before the service process releases its image.
+# Keep polling the exact installed executable before removing the bin directory.
+for ($attempt = 0; $attempt -lt 120; $attempt++) {
+    $agentProcesses = @(Get-CimInstance Win32_Process -Filter "Name = 'patchnest-agent.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -ieq $installBinary })
+    if ($agentProcesses.Count -eq 0) { break }
+    foreach ($agentProcess in $agentProcesses) {
+        Stop-Process -Id $agentProcess.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    Start-Sleep -Milliseconds 250
+}
+if ($agentProcesses.Count -gt 0) { throw 'The Patchnest Agent process did not exit.' }
 $markerPath = Join-Path $dataDir 'bin\.updating'
 for ($attempt = 0; $attempt -lt 480 -and (Test-Path -LiteralPath $markerPath); $attempt++) {
     Start-Sleep -Milliseconds 250
 }
 if (Test-Path -LiteralPath $markerPath) { throw 'An agent update is still in progress. Retry uninstall shortly.' }
-if ($PurgeData) {
-    if (Test-Path -LiteralPath $dataDir) { Remove-Item -LiteralPath $dataDir -Recurse -Force }
-} else {
-    $binDir = Join-Path $dataDir 'bin'
-    if (Test-Path -LiteralPath $binDir) { Remove-Item -LiteralPath $binDir -Recurse -Force }
+$removePath = if ($PurgeData) { $dataDir } else { Join-Path $dataDir 'bin' }
+for ($attempt = 0; $attempt -lt 120 -and (Test-Path -LiteralPath $removePath); $attempt++) {
+    try {
+        Remove-Item -LiteralPath $removePath -Recurse -Force -ErrorAction Stop
+    } catch {
+        if ($attempt -eq 119) { throw }
+        Start-Sleep -Milliseconds 250
+    }
 }
+if (Test-Path -LiteralPath $removePath) { throw "Could not remove '$removePath'." }

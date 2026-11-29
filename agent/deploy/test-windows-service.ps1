@@ -30,7 +30,11 @@ if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
     throw "The Windows smoke test requires a runner without a '$serviceName' service."
 }
 
+$stage = 'prepare configuration'
+$smokeError = $null
+$cleanupError = $null
 try {
+    Write-Host "SMOKE: $stage"
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
     # Existing registration keeps this test independent of an external API.
     [IO.File]::WriteAllText($configPath, (@{
@@ -44,12 +48,19 @@ try {
     [IO.File]::WriteAllText($statePath, '{"agentId":"ci-agent","token":"ci-token"}', [Text.UTF8Encoding]::new($false))
 
     # A harmless task with the old name verifies that upgrades remove it.
+    $stage = 'register legacy scheduled task'
+    Write-Host "SMOKE: $stage"
     $action = New-ScheduledTaskAction -Execute $env:ComSpec -Argument '/c exit 0'
     $trigger = New-ScheduledTaskTrigger -AtStartup
     $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\LOCAL SERVICE' -LogonType ServiceAccount
     Register-ScheduledTask -TaskName $legacyTaskName -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
 
+    $stage = 'install Windows service'
+    Write-Host "SMOKE: $stage"
     & $installScript -BinaryPath $BinaryPath -KeepExisting -NoPrompt
+
+    $stage = 'verify service registration and task migration'
+    Write-Host "SMOKE: $stage"
     if (Get-ScheduledTask -TaskName $legacyTaskName -ErrorAction SilentlyContinue) {
         throw 'The installer left the legacy scheduled task registered.'
     }
@@ -66,18 +77,25 @@ try {
     if ((Get-Service -Name $serviceName).Status -ne 'Running') { throw 'The installed service is not running.' }
     $recovery = Get-RecoveryConfiguration
 
+    $stage = 'stop and restart Windows service'
+    Write-Host "SMOKE: $stage"
     Stop-Service -Name $serviceName -ErrorAction Stop
     (Get-Service -Name $serviceName).WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30))
     Start-Service -Name $serviceName -ErrorAction Stop
     (Get-Service -Name $serviceName).WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(30))
 
     # A failed upgrade must restore the previous executable and running service.
+    $stage = 'attempt invalid binary upgrade'
+    Write-Host "SMOKE: $stage"
     $originalHash = (Get-FileHash -LiteralPath $installedBinary -Algorithm SHA256).Hash
     [IO.File]::WriteAllText($badBinary, 'not a Windows executable')
     $upgradeFailed = $false
     try { & $installScript -BinaryPath $badBinary -KeepExisting -NoPrompt }
     catch { $upgradeFailed = $true }
     if (-not $upgradeFailed) { throw 'The installer accepted an invalid upgrade executable.' }
+
+    $stage = 'verify failed upgrade rollback'
+    Write-Host "SMOKE: $stage"
     if ((Get-FileHash -LiteralPath $installedBinary -Algorithm SHA256).Hash -ne $originalHash) {
         throw 'The installer did not restore the original executable after a failed upgrade.'
     }
@@ -94,9 +112,27 @@ try {
     if ((Get-Service -Name $serviceName).Status -ne 'Running') {
         throw 'The installer did not restart the previous service after a failed upgrade.'
     }
+    Write-Host 'SMOKE: all Windows service checks passed'
+} catch {
+    $smokeError = $_
+    Write-Host "SMOKE FAILED at '$stage': $($_.Exception.Message)"
+    if ($_.ScriptStackTrace) { Write-Host $_.ScriptStackTrace }
 } finally {
-    & $uninstallScript -PurgeData
-    Remove-Item -LiteralPath $badBinary -Force -ErrorAction SilentlyContinue
-    $installDir = Join-Path $env:ProgramFiles 'Patchnest Agent'
-    if (Test-Path -LiteralPath $installDir) { Remove-Item -LiteralPath $installDir -Recurse -Force }
+    Write-Host 'SMOKE: uninstall and clean up'
+    try { & $uninstallScript -PurgeData }
+    catch {
+        $cleanupError = $_
+        Write-Host "SMOKE CLEANUP FAILED: $($_.Exception.Message)"
+        if ($_.ScriptStackTrace) { Write-Host $_.ScriptStackTrace }
+    }
+    try {
+        Remove-Item -LiteralPath $badBinary -Force -ErrorAction SilentlyContinue
+        $installDir = Join-Path $env:ProgramFiles 'Patchnest Agent'
+        if (Test-Path -LiteralPath $installDir) { Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction Stop }
+    } catch {
+        if (-not $cleanupError) { $cleanupError = $_ }
+        Write-Host "SMOKE INSTALLER DIRECTORY CLEANUP FAILED: $($_.Exception.Message)"
+    }
 }
+if ($smokeError) { throw $smokeError }
+if ($cleanupError) { throw $cleanupError }
