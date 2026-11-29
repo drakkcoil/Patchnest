@@ -86,6 +86,11 @@ try {
         throw "Unexpected service account: $($service.StartName)"
     }
     if ($service.StartMode -ne 'Auto') { throw "Unexpected service startup mode: $($service.StartMode)" }
+    foreach ($path in @($installedBinary, $statePath)) {
+        if (-not (Get-Acl -LiteralPath $path).Access.Count) {
+            throw "The installer left '$path' without file access rules."
+        }
+    }
     if ((Get-Service -Name $serviceName).Status -ne 'Running') { throw 'The installed service is not running.' }
     $recovery = Get-RecoveryConfiguration
 

@@ -70,12 +70,59 @@ function Parse-Networks([string]$Value) {
 function Protect-Paths {
     # The agent account can replace the verified binary and write its token.
     # Interactive users cannot modify the executable, configuration, or state.
-    & icacls.exe $dataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)M' /T | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Could not protect the agent data directory.' }
-    & icacls.exe $installDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' '*S-1-5-32-545:(OI)(CI)RX' /T | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Could not protect the installer directory.' }
-    & icacls.exe $configPath /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-19:R' | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Could not protect the agent configuration.' }
+    # Apply plain ACEs to existing files first. OI/CI ACEs on files can leave
+    # them with no effective access after inherited ACEs are removed.
+    $dataFiles = @(Get-ChildItem -LiteralPath $dataDir -File -Recurse -Force)
+    foreach ($file in $dataFiles) {
+        $serviceGrant = if ($file.FullName -ieq $configPath) { '*S-1-5-19:R' } else { '*S-1-5-19:M' }
+        & icacls.exe $file.FullName /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' $serviceGrant | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not protect '$($file.FullName)'." }
+    }
+    $installFiles = @(Get-ChildItem -LiteralPath $installDir -File -Recurse -Force)
+    foreach ($file in $installFiles) {
+        & icacls.exe $file.FullName /inheritance:r /grant:r '*S-1-5-18:F' '*S-1-5-32-544:F' '*S-1-5-19:RX' '*S-1-5-32-545:RX' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not protect '$($file.FullName)'." }
+    }
+    $dataDirectories = @(Get-ChildItem -LiteralPath $dataDir -Directory -Recurse -Force |
+        Select-Object -ExpandProperty FullName)
+    $dataDirectories += $dataDir
+    foreach ($directory in $dataDirectories) {
+        & icacls.exe $directory /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)M' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not protect '$directory'." }
+    }
+    $installDirectories = @(Get-ChildItem -LiteralPath $installDir -Directory -Recurse -Force |
+        Select-Object -ExpandProperty FullName)
+    $installDirectories += $installDir
+    foreach ($directory in $installDirectories) {
+        & icacls.exe $directory /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-19:(OI)(CI)RX' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not protect '$directory'." }
+    }
+    foreach ($file in $dataFiles) {
+        Assert-FileGrant $file.FullName 'S-1-5-18' ([Security.AccessControl.FileSystemRights]::FullControl)
+        Assert-FileGrant $file.FullName 'S-1-5-32-544' ([Security.AccessControl.FileSystemRights]::FullControl)
+        $serviceRights = if ($file.FullName -ieq $configPath) {
+            [Security.AccessControl.FileSystemRights]::Read
+        } else {
+            [Security.AccessControl.FileSystemRights]::Modify
+        }
+        Assert-FileGrant $file.FullName 'S-1-5-19' $serviceRights
+    }
+    foreach ($file in $installFiles) {
+        Assert-FileGrant $file.FullName 'S-1-5-18' ([Security.AccessControl.FileSystemRights]::FullControl)
+        Assert-FileGrant $file.FullName 'S-1-5-32-544' ([Security.AccessControl.FileSystemRights]::FullControl)
+        Assert-FileGrant $file.FullName 'S-1-5-19' ([Security.AccessControl.FileSystemRights]::ReadAndExecute)
+        Assert-FileGrant $file.FullName 'S-1-5-32-545' ([Security.AccessControl.FileSystemRights]::ReadAndExecute)
+    }
+}
+
+function Assert-FileGrant([string]$Path, [string]$Sid, [Security.AccessControl.FileSystemRights]$Rights) {
+    $rules = (Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+    foreach ($rule in $rules) {
+        if ($rule.IdentityReference.Value -eq $Sid -and
+            $rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
+            ($rule.FileSystemRights -band $Rights) -eq $Rights) { return }
+    }
+    throw "The required file permission for $Sid was not applied to '$Path'."
 }
 
 function Wait-ForUpdateMarker {
