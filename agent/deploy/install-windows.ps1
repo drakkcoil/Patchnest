@@ -271,17 +271,28 @@ $configBackup = "$configPath.install-backup"
 $stateBackup = "$statePath.install-backup"
 $binaryBackup = "$installBinary.install-backup"
 $backupsCreated = $false
+$installStage = 'check for an existing installation'
 try {
+    Write-Host "Install: $installStage"
     if ($hadService) { Assert-ExistingAgentService }
     Wait-ForUpdateMarker
+
+    $installStage = 'stop existing agent runners'
+    Write-Host "Install: $installStage"
     Stop-AgentService
     Stop-LegacyTask
     Stop-LeftoverAgentProcess
     Wait-ForUpdateMarker
+
+    $installStage = 'back up agent files'
+    Write-Host "Install: $installStage"
     if (Test-Path $configPath) { Copy-Item -LiteralPath $configPath -Destination $configBackup -Force }
     if (Test-Path $statePath) { Copy-Item -LiteralPath $statePath -Destination $stateBackup -Force }
     if (Test-Path $installBinary) { Copy-Item -LiteralPath $installBinary -Destination $binaryBackup -Force }
     $backupsCreated = $true
+
+    $installStage = 'copy agent executable'
+    Write-Host "Install: $installStage"
     if ($sourceBinary -ne $installBinary) { Copy-Item -LiteralPath $sourceBinary -Destination $installBinary -Force }
     # Keep advanced discovery and scan settings when reinstalling. The Go
     # decoder rejects unknown fields, so only carry forward supported keys.
@@ -300,10 +311,18 @@ try {
     $config['scan_interval'] = $ScanInterval
     $config['state_file'] = $statePath
     $config['allow_remote_updates'] = ($Updates -eq 'enabled')
+
+    $installStage = 'write agent configuration'
+    Write-Host "Install: $installStage"
     [IO.File]::WriteAllText($configPath, ($config | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
     if ($serverChanged -and (Test-Path $statePath)) { Remove-Item -LiteralPath $statePath -Force }
+
+    $installStage = 'protect agent files'
+    Write-Host "Install: $installStage"
     Protect-Paths
     if ($needsRegistration) {
+        $installStage = 'enroll agent with site'
+        Write-Host "Install: $installStage"
         $env:PATCHNEST_BOOTSTRAP_KEY = $bootstrap
         $previousInstallType = $env:PATCHNEST_INSTALL_TYPE
         $env:PATCHNEST_INSTALL_TYPE = 'windows-service'
@@ -316,8 +335,17 @@ try {
             else { Remove-Item Env:PATCHNEST_INSTALL_TYPE -ErrorAction SilentlyContinue }
         }
     }
+
+    $installStage = 'configure Windows service'
+    Write-Host "Install: $installStage"
     Configure-AgentService
+
+    $installStage = 'start Windows service'
+    Write-Host "Install: $installStage"
     Start-AgentService
+
+    $installStage = 'retire legacy scheduled task'
+    Write-Host "Install: $installStage"
     if ($hadTask) { Unregister-ScheduledTask -TaskName $legacyTaskName -Confirm:$false }
     if (Test-Path -LiteralPath $runnerPath) { Remove-Item -LiteralPath $runnerPath -Force -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath $configBackup, $stateBackup, $binaryBackup -Force -ErrorAction SilentlyContinue
@@ -325,17 +353,42 @@ try {
     Write-Host "Configured networks: $($Networks -join ', ')"
     Write-Host "Web updates: $Updates"
 } catch {
-    try { Stop-AgentService } catch { }
-    try { Stop-LeftoverAgentProcess } catch { }
-    if ($serviceCreated) { & sc.exe delete $serviceName | Out-Null }
-    if ($backupsCreated) {
-        if (Test-Path $configBackup) { Copy-Item -LiteralPath $configBackup -Destination $configPath -Force }
-        if (Test-Path $stateBackup) { Copy-Item -LiteralPath $stateBackup -Destination $statePath -Force }
-        if (Test-Path $binaryBackup) { Copy-Item -LiteralPath $binaryBackup -Destination $installBinary -Force }
+    $installError = $_
+    Write-Warning "Installation failed during '$installStage': $($installError.Exception.Message)"
+    if ($installError.ScriptStackTrace) { Write-Warning $installError.ScriptStackTrace }
+    try { Stop-AgentService }
+    catch { Write-Warning "Rollback could not stop the service: $($_.Exception.Message)" }
+    try { Stop-LeftoverAgentProcess }
+    catch { Write-Warning "Rollback could not stop the agent process: $($_.Exception.Message)" }
+    if ($serviceCreated) {
+        try {
+            & sc.exe delete $serviceName | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc.exe delete exited with code $LASTEXITCODE" }
+        } catch { Write-Warning "Rollback could not delete the new service: $($_.Exception.Message)" }
     }
-    if ($hadServiceRunning) { Start-Service -Name $serviceName -ErrorAction SilentlyContinue }
-    if ($hadTaskRunning) { Start-ScheduledTask -TaskName $legacyTaskName -ErrorAction SilentlyContinue }
-    throw
+    if ($backupsCreated) {
+        if (Test-Path $configBackup) {
+            try { Copy-Item -LiteralPath $configBackup -Destination $configPath -Force }
+            catch { Write-Warning "Rollback could not restore configuration: $($_.Exception.Message)" }
+        }
+        if (Test-Path $stateBackup) {
+            try { Copy-Item -LiteralPath $stateBackup -Destination $statePath -Force }
+            catch { Write-Warning "Rollback could not restore registration state: $($_.Exception.Message)" }
+        }
+        if (Test-Path $binaryBackup) {
+            try { Copy-Item -LiteralPath $binaryBackup -Destination $installBinary -Force }
+            catch { Write-Warning "Rollback could not restore executable: $($_.Exception.Message)" }
+        }
+    }
+    if ($hadServiceRunning) {
+        try { Start-Service -Name $serviceName -ErrorAction Stop }
+        catch { Write-Warning "Rollback could not restart the previous service: $($_.Exception.Message)" }
+    }
+    if ($hadTaskRunning) {
+        try { Start-ScheduledTask -TaskName $legacyTaskName -ErrorAction Stop }
+        catch { Write-Warning "Rollback could not restart the previous task: $($_.Exception.Message)" }
+    }
+    throw $installError
 } finally {
     $bootstrap = $null
     Remove-Item Env:PATCHNEST_BOOTSTRAP_KEY -ErrorAction SilentlyContinue

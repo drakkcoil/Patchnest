@@ -26,6 +26,18 @@ function Get-RecoveryConfiguration {
     return @{ Actions = $actions; Flag = $flag }
 }
 
+function Write-PermissionDiagnostics {
+    Write-Host 'SMOKE DIAGNOSTIC: current security groups'
+    & whoami.exe /groups
+    foreach ($path in @($dataDir, $binDir, $installedBinary, $configPath,
+            "$configPath.install-backup", $statePath)) {
+        if (Test-Path -LiteralPath $path) {
+            Write-Host "SMOKE DIAGNOSTIC: ACL for $path"
+            & icacls.exe $path
+        }
+    }
+}
+
 if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
     throw "The Windows smoke test requires a runner without a '$serviceName' service."
 }
@@ -117,6 +129,8 @@ try {
     $smokeError = $_
     Write-Host "SMOKE FAILED at '$stage': $($_.Exception.Message)"
     if ($_.ScriptStackTrace) { Write-Host $_.ScriptStackTrace }
+    try { Write-PermissionDiagnostics }
+    catch { Write-Host "SMOKE DIAGNOSTIC FAILED: $($_.Exception.Message)" }
 } finally {
     Write-Host 'SMOKE: uninstall and clean up'
     try { & $uninstallScript -PurgeData }
