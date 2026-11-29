@@ -20,6 +20,7 @@ export const agentEventCategories: Readonly<Record<string, AgentEventCategory>> 
   scan_started: 'discovery',
   scan_failed: 'discovery',
   discovery_config: 'configuration',
+  auto_snmp: 'discovery',
   switch_poll: 'switch',
   observation_sent: 'discovery',
   observation_failed: 'discovery',

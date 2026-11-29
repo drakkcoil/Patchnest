@@ -141,6 +141,13 @@ test('agent activity records configuration, scans and safe diagnostics with boun
   assert.equal((await app.inject({ method: 'GET', url: `${path}?limit=2&offset=1` })).json().items.length, 2);
   assert.equal((await app.inject({ method: 'GET', url: `${path}?limit=201` })).statusCode, 400);
   assert.equal((db.prepare('SELECT COUNT(*) AS n FROM agent_events WHERE agent_id = ?').get(registration.agentId) as { n: number }).n, 5);
+  const autoEvent = await app.inject({ method: 'POST', url: path, headers: auth,
+    payload: { events: [{ at, level: 'warning', code: 'auto_snmp',
+      message: 'Automatic SNMP: 4 of 9 eligible addresses tried, 0 usable responses.' }] } });
+  assert.equal(autoEvent.statusCode, 200, autoEvent.body);
+  const autoActivity = (await app.inject({ method: 'GET', url: path })).json();
+  assert.equal(autoActivity.items[0].code, 'auto_snmp');
+  assert.equal(autoActivity.items[0].category, 'discovery');
   db.prepare('INSERT INTO agent_configs (agent_id,revision,ciphertext,updated_at) VALUES (?,?,?,?)')
     .run(registration.agentId, 1, 'unreadable', at);
   assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${registration.agentId}/config`, headers: auth })).statusCode, 503);
@@ -324,7 +331,7 @@ test('SNMP settings are encrypted, redacted for administrators, and delivered on
   const url = `/api/agents/${agentId}/config`;
   assert.equal((await app.inject({ method: 'GET', url })).statusCode, 401);
   assert.deepEqual((await app.inject({ method: 'GET', url, headers: adminAuth })).json(),
-    { revision: 0, snmp: { enabled: false, targets: [] } });
+    { revision: 0, snmp: { enabled: false, autoDiscover: false, discoveryProfiles: [], targets: [] } });
   assert.equal((await app.inject({ method: 'PATCH', url, headers: agentAuth,
     payload: { snmp: { enabled: true, targets: [] } } })).statusCode, 401);
   const target = { host: '10.0.0.2', port: 161, version: '3', username: 'readonly',
@@ -369,6 +376,79 @@ test('SNMP settings are encrypted, redacted for administrators, and delivered on
   assert.equal((await app.inject({ method: 'PATCH', url, headers: adminAuth,
     payload: { revision: 2, snmp: { enabled: false, targets: [] } } })).statusCode, 200);
   assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${agentId}/topology`, headers: adminAuth })).json().total, 0);
+});
+
+test('automatic SNMP profiles are secret, accept generic hosts, and preserve topology across credential edits', async () => {
+  const db = openDatabase(':memory:');
+  const app = await buildServer({ db, bootstrapKey: 'test-bootstrap', adminToken: 'test-admin',
+    credentialKey: 'test-credential-key-with-32-characters', serveWeb: false });
+  open.push({ app, db });
+  const registration = (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' },
+    payload: { name: 'probe', platform: 'linux', hostname: 'probe-1' } })).json();
+  const agentId = registration.agentId as string;
+  const agentAuth = { authorization: `Bearer ${registration.token}` };
+  const adminAuth = { authorization: 'Bearer test-admin' };
+  const url = `/api/agents/${agentId}/config`;
+  const profile = { name: 'Site SNMPv3', port: 161, version: '3', username: 'observer',
+    securityLevel: 'authPriv', authProtocol: 'SHA', authPassword: 'discovery-auth-secret',
+    privProtocol: 'AES', privPassword: 'discovery-privacy-secret', timeoutMs: 1200, retries: 1,
+    collect: { system: true, interfaces: true, lldp: true, cdp: true, fdb: true } };
+  assert.equal((await app.inject({ method: 'PATCH', url, headers: adminAuth,
+    payload: { revision: 0, snmp: { enabled: true, autoDiscover: true, discoveryProfiles: [], targets: [] } } })).statusCode, 400);
+  const saved = await app.inject({ method: 'PATCH', url, headers: adminAuth,
+    payload: { revision: 0, snmp: { enabled: true, autoDiscover: true,
+      discoveryProfiles: [profile], targets: [] } } });
+  assert.equal(saved.statusCode, 200, saved.body);
+  const redacted = saved.json();
+  const profileId = redacted.snmp.discoveryProfiles[0].id;
+  assert.equal(redacted.snmp.autoDiscover, true);
+  assert.equal(redacted.snmp.discoveryProfiles[0].hasAuthPassword, true);
+  assert.equal(redacted.snmp.discoveryProfiles[0].hasPrivPassword, true);
+  assert.equal(JSON.stringify(redacted).includes('discovery-auth-secret'), false);
+  const ciphertext = (db.prepare('SELECT ciphertext FROM agent_configs WHERE agent_id = ?')
+    .get(agentId) as { ciphertext: string }).ciphertext;
+  assert.equal(ciphertext.includes('discovery-privacy-secret'), false);
+  assert.equal((await app.inject({ method: 'GET', url, headers: agentAuth })).json()
+    .snmp.discoveryProfiles[0].authPassword, 'discovery-auth-secret');
+
+  const observedAt = new Date().toISOString();
+  const observation = await app.inject({ method: 'POST', url: `/api/agents/${agentId}/observations`,
+    headers: agentAuth, payload: { observedAt, hosts: [], switches: [
+      { ip: '10.0.0.8', discoveryMode: 'auto', deviceType: 'other',
+        systemName: 'print-room', vendor: 'PrinterCo', model: 'P200',
+        warnings: ['authPassword=discovery-auth-secret'],
+        neighbors: [{ protocol: 'lldp', localPort: 'eth0', remoteSystemName: 'core-switch', remotePortId: 'Gi1/0/2' }] },
+      { ip: '10.0.0.2', discoveryMode: 'auto', deviceType: 'switch', systemName: 'core-switch',
+        fdb: [{ mac: '00:11:22:33:44:55', bridgePort: 2, ifIndex: 2 }] },
+    ] } });
+  assert.equal(observation.statusCode, 200, observation.body);
+  const devices = (await app.inject({ method: 'GET', url: '/api/devices', headers: adminAuth })).json().items;
+  assert.equal(devices.find((item: { ip: string }) => item.ip === '10.0.0.8').type, 'other');
+  assert.equal(devices.find((item: { ip: string }) => item.ip === '10.0.0.2').type, 'switch');
+  const topology = (await app.inject({ method: 'GET', url: `/api/agents/${agentId}/topology`,
+    headers: adminAuth })).json();
+  assert.equal(topology.total, 2);
+  assert.equal(topology.switches.find((item: { ip: string }) => item.ip === '10.0.0.8').deviceType, 'other');
+  assert.equal(JSON.stringify(topology).includes('discovery-auth-secret'), false);
+  const cableEvidence = (await app.inject({ method: 'GET', url: '/api/topology/observed',
+    headers: adminAuth })).json();
+  assert.equal(cableEvidence.links.some((link: { sourceIp: string; localPort: string; remoteName: string }) =>
+    link.sourceIp === '10.0.0.8' && link.localPort === 'eth0' && link.remoteName === 'core-switch'), true);
+
+  const updated = await app.inject({ method: 'PATCH', url, headers: adminAuth,
+    payload: { revision: 1, snmp: { enabled: true, autoDiscover: true, targets: [],
+      discoveryProfiles: [{ ...profile, id: profileId, authPassword: '', privPassword: '', timeoutMs: 1600 }] } } });
+  assert.equal(updated.statusCode, 200, updated.body);
+  assert.equal((await app.inject({ method: 'GET', url, headers: agentAuth })).json()
+    .snmp.discoveryProfiles[0].privPassword, 'discovery-privacy-secret');
+  assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${agentId}/topology`,
+    headers: adminAuth })).json().total, 2);
+  assert.equal((await app.inject({ method: 'PATCH', url, headers: adminAuth,
+    payload: { revision: 2, snmp: { enabled: false, autoDiscover: false,
+      discoveryProfiles: [], targets: [] } } })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${agentId}/topology`,
+    headers: adminAuth })).json().total, 0);
 });
 
 test('switch interfaces, LLDP/CDP neighbors, FDB entries, and polling diagnostics survive ingestion', async () => {

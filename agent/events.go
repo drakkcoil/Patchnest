@@ -97,12 +97,29 @@ func configEvent(remote remoteConfig, err error) agentEvent {
 		return newAgentEvent("info", "discovery_config", fmt.Sprintf(
 			"Discovery settings revision %d loaded; SNMP is disabled.", remote.Revision), "")
 	}
-	if len(remote.SNMP.Targets) == 0 {
+	if len(remote.SNMP.Targets) == 0 && (!remote.SNMP.AutoDiscover || len(remote.SNMP.DiscoveryProfiles) == 0) {
 		return newAgentEvent("warning", "discovery_config", fmt.Sprintf(
-			"Discovery settings revision %d loaded; SNMP is enabled but no switch targets are configured.", remote.Revision), "")
+			"Discovery settings revision %d loaded; SNMP is enabled but no targets or automatic discovery profiles are configured.", remote.Revision), "")
+	}
+	if remote.SNMP.AutoDiscover && len(remote.SNMP.DiscoveryProfiles) == 0 {
+		return newAgentEvent("warning", "discovery_config", fmt.Sprintf(
+			"Discovery settings revision %d loaded; automatic SNMP discovery needs a credential profile.", remote.Revision), "")
+	}
+	if remote.SNMP.AutoDiscover {
+		return newAgentEvent("info", "discovery_config", fmt.Sprintf(
+			"Discovery settings revision %d loaded; %d explicit switch targets and %d automatic SNMP profiles.",
+			remote.Revision, len(remote.SNMP.Targets), len(remote.SNMP.DiscoveryProfiles)), "")
 	}
 	return newAgentEvent("info", "discovery_config", fmt.Sprintf(
 		"Discovery settings revision %d loaded; SNMP is enabled for %d switch targets.", remote.Revision, len(remote.SNMP.Targets)), "")
+}
+
+func autoSNMPEvent(result autoSNMPResult) agentEvent {
+	level := "info"
+	if result.invalid > 0 || (result.attempted > 0 && len(result.observations) == 0) { level = "warning" }
+	return newAgentEvent(level, "auto_snmp", fmt.Sprintf(
+		"Automatic SNMP: %d of %d eligible addresses tried, %d usable responses, %d valid profiles, %d invalid profiles.",
+		result.attempted, result.candidates, len(result.observations), result.profiles, result.invalid), "")
 }
 
 func switchPollEvent(result switchObservation) agentEvent {

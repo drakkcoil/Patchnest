@@ -14,12 +14,46 @@ import (
 	"github.com/gosnmp/gosnmp"
 )
 
-// SNMP targets are supplied by the web app on each scan. The local networks in
-// config.json remain the agent's authorization boundary; remote settings can
-// never expand the addresses that this agent is willing to contact.
+// SNMP targets and automatic credential profiles are supplied by the web app
+// on each scan. The local networks in config.json remain the agent's
+// authorization boundary; remote settings cannot expand its contact scope.
 type snmpSettings struct {
-	Enabled bool         `json:"enabled"`
-	Targets []snmpTarget `json:"targets"`
+	Enabled           bool                   `json:"enabled"`
+	Targets           []snmpTarget           `json:"targets"`
+	AutoDiscover      bool                   `json:"autoDiscover"`
+	DiscoveryProfiles []snmpDiscoveryProfile `json:"discoveryProfiles"`
+}
+
+// Discovery profiles carry reusable credentials, while the authorized host
+// sweep and neighbors reported by configured switches supply the addresses.
+// No address from the web app can expand the local network authorization.
+type snmpDiscoveryProfile struct {
+	ID            string      `json:"id"`
+	Name          string      `json:"name"`
+	Port          int         `json:"port"`
+	Version       string      `json:"version"`
+	Community     string      `json:"community,omitempty"`
+	Username      string      `json:"username,omitempty"`
+	SecurityLevel string      `json:"securityLevel,omitempty"`
+	AuthProtocol  string      `json:"authProtocol,omitempty"`
+	AuthPassword  string      `json:"authPassword,omitempty"`
+	PrivProtocol  string      `json:"privProtocol,omitempty"`
+	PrivPassword  string      `json:"privPassword,omitempty"`
+	ContextName   string      `json:"contextName,omitempty"`
+	TimeoutMs     int         `json:"timeoutMs"`
+	Retries       int         `json:"retries"`
+	Collect       snmpCollect `json:"collect"`
+}
+
+func (profile snmpDiscoveryProfile) targetFor(host string) snmpTarget {
+	return snmpTarget{
+		Host: host, Port: profile.Port, Version: profile.Version,
+		Community: profile.Community, Username: profile.Username,
+		SecurityLevel: profile.SecurityLevel, AuthProtocol: profile.AuthProtocol,
+		AuthPassword: profile.AuthPassword, PrivProtocol: profile.PrivProtocol,
+		PrivPassword: profile.PrivPassword, ContextName: profile.ContextName,
+		TimeoutMs: profile.TimeoutMs, Retries: profile.Retries, Collect: profile.Collect,
+	}
 }
 
 type snmpTarget struct {
@@ -50,6 +84,8 @@ type snmpCollect struct {
 
 type switchObservation struct {
 	IP                string          `json:"ip"`
+	DiscoveryMode     string          `json:"discoveryMode,omitempty"`
+	DeviceType        string          `json:"deviceType,omitempty"`
 	SystemName        string          `json:"systemName,omitempty"`
 	SystemDescription string          `json:"systemDescription,omitempty"`
 	Vendor            string          `json:"vendor,omitempty"`
@@ -104,6 +140,11 @@ const (
 	maxSNMPTargets     = 32
 	maxSNMPPollTime    = 30 * time.Second
 	maxSNMPConcurrency = 4
+	maxAutoSNMPCandidates = 32
+	maxAutoSNMPProfiles = 4
+	maxAutoSNMPConcurrency = 4
+	maxAutoSNMPPollTime = 30 * time.Second
+	maxAutoSNMPPhaseTime = 120 * time.Second
 )
 
 func scanSwitches(ctx context.Context, local config, settings snmpSettings) []switchObservation {
@@ -116,7 +157,7 @@ func scanSwitches(ctx context.Context, local config, settings snmpSettings) []sw
 	}
 	result := make([]switchObservation, len(targets))
 	for index, target := range targets {
-		result[index] = switchObservation{IP: target.Host, Error: "SNMP scan was interrupted"}
+		result[index] = switchObservation{IP: target.Host, DiscoveryMode: "explicit", DeviceType: "switch", Error: "SNMP scan was interrupted"}
 	}
 	jobs := make(chan int)
 	var workers sync.WaitGroup
@@ -178,7 +219,7 @@ func fitSwitchPayload(switches []switchObservation, maxBytes int) {
 }
 
 func pollSNMPTarget(parent context.Context, local config, target snmpTarget) switchObservation {
-	result := switchObservation{IP: target.Host}
+	result := switchObservation{IP: target.Host, DiscoveryMode: "explicit", DeviceType: "switch"}
 	if err := validateSNMPTarget(local, target); err != nil {
 		result.Error = err.Error()
 		return result
@@ -206,31 +247,7 @@ func validateSNMPTarget(local config, target snmpTarget) error {
 	if ip == nil || target.Host != ip.String() {
 		return errors.New("SNMP target must be an IPv4 address")
 	}
-	allowed := false
-	address := binary.BigEndian.Uint32(ip)
-	for _, network := range local.Networks {
-		entry := strings.TrimSpace(network)
-		if strings.Contains(entry, "-") {
-			parts := strings.Split(entry, "-")
-			if len(parts) == 2 {
-				start, startOK := parseIPv4Address(strings.TrimSpace(parts[0]))
-				end, endOK := parseIPv4Address(strings.TrimSpace(parts[1]))
-				if startOK && endOK && start <= address && address <= end {
-					allowed = true
-					break
-				}
-			}
-			continue
-		}
-		if strings.Contains(entry, "/") {
-			_, subnet, err := net.ParseCIDR(entry)
-			if err == nil && subnet.Contains(ip) { allowed = true; break }
-		} else if single, ok := parseIPv4Address(entry); ok && single == address {
-			allowed = true
-			break
-		}
-	}
-	if !allowed {
+	if !snmpHostAllowed(local, ip) {
 		return errors.New("SNMP target is outside this agent's configured networks")
 	}
 	if target.Port < 1 || target.Port > 65535 {
@@ -267,6 +284,35 @@ func validateSNMPTarget(local config, target snmpTarget) error {
 		return errors.New("SNMP version must be 1, 2c, or 3")
 	}
 	return nil
+}
+
+func snmpHostAllowed(local config, ip net.IP) bool {
+	if ip == nil || ip.To4() == nil { return false }
+	allowed := false
+	address := binary.BigEndian.Uint32(ip.To4())
+	for _, network := range local.Networks {
+		entry := strings.TrimSpace(network)
+		if strings.Contains(entry, "-") {
+			parts := strings.Split(entry, "-")
+			if len(parts) == 2 {
+				start, startOK := parseIPv4Address(strings.TrimSpace(parts[0]))
+				end, endOK := parseIPv4Address(strings.TrimSpace(parts[1]))
+				if startOK && endOK && start <= address && address <= end {
+					allowed = true
+					break
+				}
+			}
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			_, subnet, err := net.ParseCIDR(entry)
+			if err == nil && subnet.Contains(ip) { allowed = true; break }
+		} else if single, ok := parseIPv4Address(entry); ok && single == address {
+			allowed = true
+			break
+		}
+	}
+	return allowed
 }
 
 func newSNMPClient(ctx context.Context, target snmpTarget) (*gosnmp.GoSNMP, error) {

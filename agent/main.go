@@ -108,6 +108,7 @@ type scanResult struct {
 	hostCount int
 	switchCount int
 	nextCursor uint64
+	nextSNMPCursor uint64
 	err error
 }
 
@@ -147,16 +148,31 @@ func scanAndReport(ctx context.Context, c config, api *apiClient, saved registra
 			api.reportEventsBestEffort(ctx, saved, newAgentEvent("error", "scan_failed",
 				"Host sweep stopped before observations could be sent.", ""))
 		}
-		return scanResult{switchCount: len(switches), err: err}
+		return scanResult{switchCount: len(switches), nextSNMPCursor: saved.SNMPCursor, err: err}
 	}
-	err = api.submit(ctx, saved, hosts, nil)
-	if err != nil {
-		api.reportEventsBestEffort(ctx, saved, observationFailureEvent(err))
+	hostErr := api.submit(ctx, saved, hosts, nil)
+	if hostErr != nil {
+		api.reportEventsBestEffort(ctx, saved, observationFailureEvent(hostErr))
 	} else {
 		api.reportEventsBestEffort(ctx, saved, newAgentEvent("info", "observation_sent", fmt.Sprintf(
 			"Uploaded %d responding hosts to Patchnest.", len(hosts)), ""))
 	}
-	return scanResult{hostCount: len(hosts), switchCount: len(switches), nextCursor: nextCursor, err: err}
+	// Automatic SNMP runs after the host upload: unreachable devices and slow
+	// table walks cannot delay basic inventory. Successful explicit LLDP/CDP
+	// neighbors also contribute management addresses inside the local scope.
+	auto := scanAutoSNMP(ctx, c, remote.SNMP, hosts, switches, saved.SNMPCursor)
+	if configErr == nil && remote.SNMP.Enabled && remote.SNMP.AutoDiscover {
+		api.reportEventsBestEffort(ctx, saved, autoSNMPEvent(auto))
+		if len(auto.observations) > 0 {
+			if submitErr := api.submit(ctx, saved, nil, auto.observations); submitErr != nil {
+				api.reportEventsBestEffort(ctx, saved, observationFailureEvent(submitErr))
+			} else {
+				api.reportEventsBestEffort(ctx, saved, newAgentEvent("info", "observation_sent", fmt.Sprintf(
+					"Uploaded %d automatically discovered SNMP observations to Patchnest.", len(auto.observations)), ""))
+			}
+		}
+	}
+	return scanResult{hostCount: len(hosts), switchCount: len(switches)+len(auto.observations), nextCursor: nextCursor, nextSNMPCursor: auto.nextCursor, err: hostErr}
 }
 
 func run(ctx context.Context, c config, once bool) error {
@@ -178,6 +194,7 @@ func run(ctx context.Context, c config, once bool) error {
 		result := scanAndReport(ctx, c, api, saved)
 		if result.err != nil { return result.err }
 		saved.ScanCursor = result.nextCursor
+		saved.SNMPCursor = result.nextSNMPCursor
 		return saveRegistration(c.StateFile, saved)
 	}
 	var updateState updateRuntime
@@ -221,6 +238,7 @@ func run(ctx context.Context, c config, once bool) error {
 			} else if result.err == nil {
 				next := saved
 				next.ScanCursor = result.nextCursor
+				next.SNMPCursor = result.nextSNMPCursor
 				if err := saveRegistration(c.StateFile, next); err != nil {
 					log.Printf("save scan position: %v", err)
 				} else {
