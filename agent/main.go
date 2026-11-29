@@ -94,8 +94,11 @@ func registerOnlyRun(ctx context.Context, c config) error {
 	if err != nil { return err }
 	saved, err := loadRegistration(c.StateFile)
 	if err != nil { return err }
-	if err := ensureRegistration(ctx, api, &c, &saved); err != nil { return err }
-	return api.reportStatus(ctx, saved, statusFor(c, "idle", ""))
+	if err := ensureRegistration(ctx, api, &c, &saved); err != nil { return fmt.Errorf("agent registration failed: %w", err) }
+	if err := api.reportStatus(ctx, saved, statusFor(c, "idle", "")); err != nil {
+		return fmt.Errorf("agent registration is saved, but initial status report failed: %w", err)
+	}
+	return nil
 }
 
 type scanResult struct {

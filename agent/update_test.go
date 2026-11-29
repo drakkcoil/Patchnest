@@ -115,3 +115,43 @@ func TestRegisterOnlyDoesNotScan(t *testing.T) {
 	}
 	if _, err := os.Stat(c.StateFile); err != nil { t.Fatalf("state was not saved: %v", err) }
 }
+
+func TestRegisterOnlyReportsWhichStepFailed(t *testing.T) {
+	for _, test := range []struct {
+		name, want string
+		registrationStatus, statusStatus int
+		wantSaved bool
+	}{
+		{"invalid site key", "agent registration failed: server returned 401 Unauthorized", http.StatusUnauthorized, 0, false},
+		{"status report failure", "agent registration is saved, but initial status report failed: status server returned 503 Service Unavailable", http.StatusCreated, http.StatusServiceUnavailable, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/agents/register":
+					if r.Header.Get("X-Bootstrap-Key") != "site-secret" { t.Error("missing site key") }
+					w.WriteHeader(test.registrationStatus)
+					if test.registrationStatus == http.StatusCreated {
+						_, _ = w.Write([]byte(`{"agentId":"agent-1","token":"saved-token"}`))
+					} else {
+						_, _ = w.Write([]byte(`{"error":"Invalid bootstrap key"}`))
+					}
+				case "/api/agents/agent-1/status":
+					w.WriteHeader(test.statusStatus)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			c := config{ServerURL: server.URL, CACertFile: testCACertFile(t, server), Name: "Enrollment",
+				Networks: []string{"127.0.0.1/32"}, StateFile: filepath.Join(t.TempDir(), "state.json"), BootstrapKey: "site-secret"}
+			if err := c.validate(); err != nil { t.Fatal(err) }
+			err := registerOnlyRun(context.Background(), c)
+			if err == nil || !strings.Contains(err.Error(), test.want) || strings.Contains(err.Error(), "site-secret") {
+				t.Fatalf("unexpected registration error: %v", err)
+			}
+			_, statErr := os.Stat(c.StateFile)
+			if (statErr == nil) != test.wantSaved { t.Fatalf("registration state exists = %v, want %v", statErr == nil, test.wantSaved) }
+		})
+	}
+}

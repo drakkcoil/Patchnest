@@ -68,6 +68,34 @@ function Parse-Networks([string]$Value) {
     return @($entries | Select-Object -Unique)
 }
 
+function Invoke-AgentForInstall([string[]]$Arguments, [string]$FailureSummary, [string]$Secret) {
+    # Windows PowerShell 5.1 turns redirected native stderr into error records.
+    # Capture it with Continue so the agent's actual HTTP/TLS error survives.
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = @(& $installBinary @Arguments 2>&1)
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    $safeLines = @(
+        foreach ($item in $output) {
+            $line = ([string]$item).Trim()
+            if ($Secret) { $line = $line.Replace($Secret, '[redacted]') }
+            if ($line) { $line }
+        }
+    )
+    if ($exitCode -ne 0) {
+        $agentLines = @($safeLines | Where-Object { $_ -like '*patchnest-agent:*' })
+        $detail = if ($agentLines.Count) { $agentLines[-1] }
+                  elseif ($safeLines.Count) { $safeLines[-1] }
+                  else { "Agent exited with code $exitCode." }
+        throw "$FailureSummary $detail"
+    }
+    foreach ($line in $safeLines) { Write-Host $line }
+}
+
 function Install-LicenseCopy {
     # NSIS embeds LICENSE.txt. A standalone script accepts LICENSE beside it
     # or from the source checkout; neither path requires network access.
@@ -399,8 +427,8 @@ try {
     $installStage = 'protect agent files'
     Write-Host "Install: $installStage"
     Protect-Paths
-    & $installBinary -config $configPath -check-config
-    if ($LASTEXITCODE -ne 0) { throw 'Agent configuration validation failed. Check the HTTPS URL and CA certificate.' }
+    Invoke-AgentForInstall -Arguments @('-config', $configPath, '-check-config') `
+        -FailureSummary 'Agent configuration validation failed:' -Secret $bootstrap
     if ($needsRegistration) {
         $installStage = 'enroll agent with site'
         Write-Host "Install: $installStage"
@@ -408,8 +436,8 @@ try {
         $previousInstallType = $env:PATCHNEST_INSTALL_TYPE
         $env:PATCHNEST_INSTALL_TYPE = 'windows-service'
         try {
-            & $installBinary -config $configPath -register-only
-            if ($LASTEXITCODE -ne 0) { throw 'Agent enrollment failed. Check the server URL, CIDRs, and site enrollment key.' }
+            Invoke-AgentForInstall -Arguments @('-config', $configPath, '-register-only') `
+                -FailureSummary 'Agent setup could not complete:' -Secret $bootstrap
         } finally {
             Remove-Item Env:PATCHNEST_BOOTSTRAP_KEY -ErrorAction SilentlyContinue
             if ($previousInstallType) { $env:PATCHNEST_INSTALL_TYPE = $previousInstallType }
@@ -436,7 +464,6 @@ try {
 } catch {
     $installError = $_
     Write-Warning "Installation failed during '$installStage': $($installError.Exception.Message)"
-    if ($installError.ScriptStackTrace) { Write-Warning $installError.ScriptStackTrace }
     try { Stop-AgentService }
     catch { Write-Warning "Rollback could not stop the service: $($_.Exception.Message)" }
     try { Stop-LeftoverAgentProcess }
@@ -474,6 +501,12 @@ try {
     if ($hadTaskRunning) {
         try { Start-ScheduledTask -TaskName $legacyTaskName -ErrorAction Stop }
         catch { Write-Warning "Rollback could not restart the previous task: $($_.Exception.Message)" }
+    }
+    if ($FromEnvironment) {
+        # NSIS already shows this log. End with one useful line instead of a
+        # PowerShell exception dump that hides the HTTP/TLS diagnosis.
+        Write-Host "Setup failed during '$installStage': $($installError.Exception.Message)"
+        exit 1
     }
     throw $installError
 } finally {

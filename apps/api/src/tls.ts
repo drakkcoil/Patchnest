@@ -14,6 +14,7 @@ type RenewalStatus = 'idle' | 'pending' | 'ready' | 'error';
 
 interface StoredTlsConfig {
   mode: TlsMode;
+  activeMode: TlsMode;
   certFile: string;
   keyFile: string;
   domain?: string;
@@ -35,6 +36,7 @@ export interface CertificateDetails {
 
 export interface TlsStatus {
   mode: TlsMode;
+  activeMode: TlsMode;
   publicOrigin: string;
   certificate: CertificateDetails;
   letsEncrypt: {
@@ -183,7 +185,7 @@ export class TlsManager {
       const certPem = readFileSync(options.certFile, 'utf8');
       const keyPem = readFileSync(options.keyFile, 'utf8');
       validatePair(certPem, keyPem, originHost(options.publicOrigin));
-      config = { mode: 'manual', certFile: `cert-${randomUUID()}.pem`, keyFile: `key-${randomUUID()}.pem` };
+      config = { mode: 'manual', activeMode: 'manual', certFile: `cert-${randomUUID()}.pem`, keyFile: `key-${randomUUID()}.pem` };
       writePrivate(join(dir, config.certFile), certPem);
       writePrivate(join(dir, config.keyFile), keyPem);
       writePrivate(configPath, JSON.stringify(config));
@@ -191,7 +193,7 @@ export class TlsManager {
       const pair = await bootstrapPair(originHost(options.publicOrigin));
       const certPem = pair.cert, keyPem = pair.key;
       validatePair(certPem, keyPem, originHost(options.publicOrigin));
-      config = { mode: 'self-signed', certFile: `cert-${randomUUID()}.pem`, keyFile: `key-${randomUUID()}.pem` };
+      config = { mode: 'self-signed', activeMode: 'self-signed', certFile: `cert-${randomUUID()}.pem`, keyFile: `key-${randomUUID()}.pem` };
       writePrivate(join(dir, config.certFile), certPem);
       writePrivate(join(dir, config.keyFile), keyPem);
       writePrivate(configPath, JSON.stringify(config));
@@ -211,7 +213,7 @@ export class TlsManager {
       const previous = config;
       const pair = await bootstrapPair(originHost(options.publicOrigin));
       certPem = pair.cert; keyPem = pair.key;
-      config = { mode: 'self-signed', certFile: `cert-${randomUUID()}.pem`, keyFile: `key-${randomUUID()}.pem` };
+      config = { mode: 'self-signed', activeMode: 'self-signed', certFile: `cert-${randomUUID()}.pem`, keyFile: `key-${randomUUID()}.pem` };
       writePrivate(join(dir, config.certFile), certPem);
       writePrivate(join(dir, config.keyFile), keyPem);
       writePrivate(configPath, JSON.stringify(config));
@@ -219,14 +221,25 @@ export class TlsManager {
         try { unlinkSync(join(dir, file)); } catch { /* Best effort. */ }
       }
     }
+    if (!['self-signed', 'manual', 'letsencrypt'].includes(config.activeMode)) {
+      config.activeMode = config.mode === 'letsencrypt'
+        ? config.lastSuccessAt ? 'letsencrypt' : new X509Certificate(certPem).subject === new X509Certificate(certPem).issuer ? 'self-signed' : 'manual'
+        : config.mode;
+      writePrivate(configPath, JSON.stringify(config));
+    }
     return new TlsManager(dir, options.publicOrigin, options.acmeHttpHost ?? '0.0.0.0',
       options.acmeHttpPort ?? 80, config, certPem, keyPem);
   }
 
   httpsOptions(): HttpsOptions { return { cert: this.certPem, key: this.keyPem, minVersion: 'TLSv1.2' }; }
   attachServer(server: HttpsServer): void { this.server = server; }
+  publicCertificatePem(): string {
+    const leaf = this.certPem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/);
+    if (!leaf) error('The active server certificate is unavailable', 503);
+    return `${leaf[0]}\n`;
+  }
   hasPublicCertificate(): boolean {
-    return this.config.mode === 'letsencrypt' && Boolean(this.config.lastSuccessAt) &&
+    return this.config.activeMode === 'letsencrypt' && Boolean(this.config.lastSuccessAt) &&
       Date.parse(certificateDetails(this.certPem).validTo) > Date.now();
   }
 
@@ -237,9 +250,11 @@ export class TlsManager {
       status: (this.renewal ? 'pending' : this.config.lastError ? 'error' : this.config.lastSuccessAt ? 'ready' : 'idle') as RenewalStatus,
       lastAttemptAt: this.config.lastAttemptAt ?? null,
       lastError: this.config.lastError ?? null,
-      nextRenewalAt: this.config.lastSuccessAt ? new Date(Date.parse(cert.validTo) - renewalWindowMs).toISOString() : null,
+      nextRenewalAt: this.config.activeMode === 'letsencrypt' && this.config.lastSuccessAt
+        ? new Date(Date.parse(cert.validTo) - renewalWindowMs).toISOString() : null,
     } : null;
-    return { mode: this.config.mode, publicOrigin: this.publicOrigin, certificate: cert, letsEncrypt, canManage: true };
+    return { mode: this.config.mode, activeMode: this.config.activeMode,
+      publicOrigin: this.publicOrigin, certificate: cert, letsEncrypt, canManage: true };
   }
 
   private saveConfig(config: StoredTlsConfig): void {
@@ -277,7 +292,7 @@ export class TlsManager {
 
   installManual(certificatePem: string, privateKeyPem: string): TlsStatus {
     validatePair(certificatePem, privateKeyPem, originHost(this.publicOrigin));
-    this.installCertificate(certificatePem, privateKeyPem, { mode: 'manual', certFile: '', keyFile: '' });
+    this.installCertificate(certificatePem, privateKeyPem, { mode: 'manual', activeMode: 'manual', certFile: '', keyFile: '' });
     void this.stopChallengeServer();
     return this.status();
   }
@@ -335,7 +350,8 @@ export class TlsManager {
     if (this.renewal) error('Certificate issuance is already in progress', 409);
     this.saveConfig({ ...this.config, mode: 'letsencrypt', domain: requestedDomain, email: requestedEmail,
       termsAgreed: true, lastError: undefined,
-      lastSuccessAt: this.config.domain === requestedDomain ? this.config.lastSuccessAt : undefined });
+      lastSuccessAt: this.config.activeMode === 'letsencrypt' && this.config.domain === requestedDomain
+        ? this.config.lastSuccessAt : undefined });
     this.queueRenewal();
     return this.status();
   }
@@ -374,7 +390,7 @@ export class TlsManager {
       });
       if (this.config.mode !== 'letsencrypt' || this.config.domain !== domain) return;
       this.installCertificate(certPem, key.toString(), { ...this.config, mode: 'letsencrypt',
-        lastError: undefined, lastSuccessAt: new Date().toISOString() });
+        activeMode: 'letsencrypt', lastError: undefined, lastSuccessAt: new Date().toISOString() });
     } catch (cause) {
       if (this.config.mode === 'letsencrypt' && this.config.domain === domain) {
         this.saveConfig({ ...this.config, lastError: safeError(cause) });
@@ -382,20 +398,25 @@ export class TlsManager {
     } finally { this.challenges.clear(); }
   }
 
+  private renewalDue(): boolean {
+    if (this.config.mode !== 'letsencrypt' || this.renewal) return false;
+    const due = this.config.activeMode !== 'letsencrypt' ||
+      Date.parse(certificateDetails(this.certPem).validTo) - Date.now() <= renewalWindowMs;
+    const retryReady = !this.config.lastAttemptAt ||
+      Date.now() - Date.parse(this.config.lastAttemptAt) >= 6 * 60 * 60 * 1000;
+    return due && retryReady;
+  }
+
   async startRenewal(): Promise<void> {
     if (this.config.mode === 'letsencrypt') {
       try { await this.ensureChallengeServer(); }
       catch (cause) { this.saveConfig({ ...this.config, lastError: safeError(cause) }); }
-      if (Date.parse(certificateDetails(this.certPem).validTo) - Date.now() <= renewalWindowMs) {
+      if (this.renewalDue()) {
         try { this.queueRenewal(); } catch { /* Status captures the active job. */ }
       }
     }
     this.renewalTimer = setInterval(() => {
-      const shouldRetry = this.config.lastError && this.config.lastAttemptAt &&
-        Date.now() - Date.parse(this.config.lastAttemptAt) >= 6 * 60 * 60 * 1000;
-      if (this.config.mode === 'letsencrypt' && !this.renewal &&
-          (shouldRetry || Date.parse(certificateDetails(this.certPem).validTo) - Date.now() <= renewalWindowMs &&
-            (!this.config.lastAttemptAt || Date.now() - Date.parse(this.config.lastAttemptAt) >= 6 * 60 * 60 * 1000))) {
+      if (this.renewalDue()) {
         try { this.queueRenewal(); } catch { /* The next interval will retry. */ }
       }
     }, 60 * 60 * 1000);

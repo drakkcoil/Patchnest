@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync, X509Certificate } from 'node:crypto';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -55,6 +55,7 @@ test('TLS settings require a platform administrator and reject a mismatched key'
   const port = Number(new URL(address).port);
   assert.equal((await requestWith(https, { hostname: '127.0.0.1', port, path: '/api/health', ca: cert })).status, 200);
   assert.equal((await app.inject({ method: 'GET', url: '/api/server/tls' })).statusCode, 401);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/settings/tls/certificate' })).statusCode, 401);
   const setup = await app.inject({ method: 'POST', url: '/api/auth/local/setup',
     headers: { origin: 'https://127.0.0.1:4100' },
     payload: { username: 'platform-admin', password: 'a very strong password', token: 'test-admin' } });
@@ -65,6 +66,16 @@ test('TLS settings require a platform administrator and reject a mismatched key'
   assert.equal(status.statusCode, 200);
   assert.equal(status.json().mode, 'self-signed');
   assert.equal(JSON.stringify(status.json()).includes(key), false);
+  const trust = await app.inject({ method: 'GET', url: '/api/settings/tls/trust', headers });
+  assert.equal(trust.statusCode, 200);
+  assert.equal(trust.json().downloadUrl, '/api/settings/tls/certificate');
+  const downloaded = await app.inject({ method: 'GET', url: '/api/settings/tls/certificate', headers });
+  assert.equal(downloaded.statusCode, 200);
+  assert.equal(downloaded.headers['cache-control'], 'no-store');
+  assert.match(String(downloaded.headers['content-disposition']), /^attachment; filename="patchnest-server-cert\.pem"$/);
+  assert.match(downloaded.body, /^-----BEGIN CERTIFICATE-----/);
+  assert.doesNotMatch(downloaded.body, /PRIVATE KEY/);
+  assert.equal(new X509Certificate(downloaded.body).fingerprint256, status.json().certificate.fingerprint256);
   const wrongKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
   const rejected = await app.inject({ method: 'PUT', url: '/api/server/tls', headers,
     payload: { mode: 'manual', certificatePem: cert, privateKeyPem: wrongKey } });
@@ -99,6 +110,35 @@ test('Let’s Encrypt requires explicit agreement before starting issuance', asy
   assert.equal(manager.status().mode, 'self-signed');
 });
 
+test('pending Let’s Encrypt issuance preserves the active certificate mode across restart', async () => {
+  const origin = 'https://patchnest.example.com';
+  const { app, manager, dir } = await fixture(origin);
+  let finishIssue!: () => void;
+  const heldIssue = new Promise<void>((resolve) => { finishIssue = resolve; });
+  (manager as any).issueCertificate = () => heldIssue;
+  const pending = await manager.configureLetsEncrypt('patchnest.example.com', 'admin@example.com', true);
+  assert.equal(pending.mode, 'letsencrypt');
+  assert.equal(pending.activeMode, 'self-signed');
+  assert.equal(pending.letsEncrypt.status, 'pending');
+
+  const setup = await app.inject({ method: 'POST', url: '/api/auth/local/setup', headers: { origin },
+    payload: { username: 'platform-admin', password: 'a very strong password', token: 'test-admin' } });
+  assert.equal(setup.statusCode, 201);
+  const headers = { origin, cookie: String(setup.headers['set-cookie']).split(';')[0] };
+  const trust = await app.inject({ method: 'GET', url: '/api/settings/tls/trust', headers });
+  assert.equal(trust.statusCode, 200);
+  assert.equal(trust.json().mode, 'letsencrypt');
+  assert.equal(trust.json().activeMode, 'self-signed');
+
+  const restarted = await TlsManager.create({ publicOrigin: origin, dir, acmeHttpPort: 0 });
+  assert.equal(restarted.status().mode, 'letsencrypt');
+  assert.equal(restarted.status().activeMode, 'self-signed');
+  assert.equal(restarted.status().certificate.fingerprint256, pending.certificate.fingerprint256);
+  await restarted.close();
+  finishIssue();
+  await (manager as any).renewal;
+});
+
 test('a managed workspace member cannot read or change server-wide TLS settings', async () => {
   const origin = 'https://127.0.0.1:4100';
   const { app } = await fixture(origin, 'managed');
@@ -114,6 +154,10 @@ test('a managed workspace member cannot read or change server-wide TLS settings'
   assert.equal(joined.statusCode, 201);
   const memberHeaders = { origin, cookie: String(joined.headers['set-cookie']).split(';')[0] };
   assert.equal((await app.inject({ method: 'GET', url: '/api/server/tls', headers: memberHeaders })).statusCode, 403);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/settings/tls/trust', headers: memberHeaders })).statusCode, 200);
+  const memberDownload = await app.inject({ method: 'GET', url: '/api/settings/tls/certificate', headers: memberHeaders });
+  assert.equal(memberDownload.statusCode, 200);
+  assert.match(memberDownload.body, /^-----BEGIN CERTIFICATE-----/);
   assert.equal((await app.inject({ method: 'PUT', url: '/api/server/tls', headers: memberHeaders,
     payload: { mode: 'letsencrypt', domain: 'example.com', email: 'member@example.com', termsAgreed: true } })).statusCode, 403);
 });

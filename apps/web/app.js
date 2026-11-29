@@ -444,6 +444,8 @@ const state = {
   tlsError: null,
   tlsModeChoice: null,
   tlsPollTimer: null,
+  tlsTrust: null,
+  tlsTrustLoading: false,
   search: "",
   filter: "all",
   selectedRackId: null,
@@ -695,7 +697,9 @@ async function loadAll(silent = false) {
     if (!state.noWorkspaceAccess && state.page === "settings") {
       void loadSecurity();
       void loadTlsSettings();
+      void loadTlsTrust();
     }
+    if (!state.noWorkspaceAccess && state.page === "agents") void loadTlsTrust();
     if (!state.noWorkspaceAccess && state.page === "agents" && state.selectedAgentId)
       void loadAgentTopology(state.selectedAgentId);
     if (!state.noWorkspaceAccess && state.page === "agents") void loadAgentReleases(true);
@@ -1129,6 +1133,22 @@ awk -v binary="patchnest-agent-linux-$patchnest_arch" 'NF == 2 && ($2 == "instal
 sha256sum -c patchnest-selected.sha256 &&
 sudo bash ./install-linux.sh "./patchnest-agent-linux-$patchnest_arch"`;
 }
+function agentTrustDetails() {
+  return state.tlsTrust || (state.authUser?.isPlatformAdmin ? state.tlsSettings : null);
+}
+function renderAgentTrustNotice() {
+  if (state.demo) return "";
+  const trust = agentTrustDetails();
+  const activeMode = trust?.activeMode || trust?.mode;
+  if (activeMode === "self-signed") {
+    const fingerprint = trust.certificate?.fingerprint256;
+    return `<div class="agent-trust-note"><span class="agent-trust-icon">${svg("lock", 21)}</span><div class="agent-trust-copy"><p class="eyebrow">AGENT CERTIFICATE TRUST</p><strong>Give remote agents the local certificate.</strong><p>From the Patchnest server or a verified connection, download its public PEM. Verify the fingerprint on the server, then select the PEM in the Windows installer's <strong>CA certificate</strong> field or enter its path at the Linux installer's CA certificate prompt.</p>${fingerprint ? `<small>SHA-256 fingerprint <code>${esc(fingerprint)}</code></small>` : ""}</div><button type="button" class="btn quiet" data-action="tls-download-cert">${svg("download", 16)}Download agent trust certificate</button></div>`;
+  }
+  if (activeMode === "manual") {
+    return `<div class="agent-trust-note manual"><span class="agent-trust-icon">${svg("lock", 21)}</span><div class="agent-trust-copy"><p class="eyebrow">PRIVATE CA CERTIFICATES</p><strong>Use your issuing CA for agent trust.</strong><p>If your uploaded certificate comes from a private CA, choose that CA's stable PEM in the installer. A downloaded server leaf may change at renewal.</p></div></div>`;
+  }
+  return "";
+}
 function renderAgentDownloads() {
   const release = state.agentReleases[0];
   const command = linuxWgetCommand(release);
@@ -1138,7 +1158,7 @@ function renderAgentDownloads() {
   const windows = `${agentAssetLink(release, "Patchnest-Agent-Setup-amd64.exe", "Download for x64", true)}${agentAssetLink(release, "Patchnest-Agent-Setup-arm64.exe", "Download for ARM64")}`;
   const linux = agentAssetLink(release, "install-linux.sh", "Download installer", true);
   const binaries = `${agentAssetLink(release, "patchnest-agent-linux-amd64", "amd64 binary")}${agentAssetLink(release, "patchnest-agent-linux-arm64", "arm64 binary")}${agentAssetLink(release, "LICENSE", "License")}${agentAssetLink(release, "SHA256SUMS", "SHA256SUMS")}`;
-  return `<section class="panel agent-downloads" aria-label="Agent downloads"><div class="agent-downloads-head"><div><p class="eyebrow">DOWNLOAD THE AGENT</p><h2>Start discovery at a site.</h2><p>Choose the machine that will stay on the local network. Each installer asks for that site’s enrollment key.</p></div><span class="agent-download-version">${svg("check", 15)}${statusText}</span></div>${release ? `<div class="agent-download-grid"><article class="agent-download-card"><span class="agent-download-icon">${svg("devices", 23)}</span><p class="eyebrow">WINDOWS</p><h3>Guided setup</h3><p>Run the installer as an administrator. It configures and starts the agent for you.</p><div class="agent-download-actions">${windows}</div><small>Use x64 for most PCs, or ARM64 for Windows on ARM.</small></article><article class="agent-download-card"><span class="agent-download-icon">${svg("server", 23)}</span><p class="eyebrow">LINUX</p><h3>Installer or terminal</h3><p>Download the script or use <code>wget</code> to get the matching binary and installer together. Setup prompts for site and network settings and creates a systemd service.</p><div class="agent-download-actions">${linux}${command ? `<button class="btn quiet" data-action="copy-linux-wget">${svg("copy", 16)}Copy wget install</button>` : ""}</div><div class="agent-binary-links"><span>Direct downloads</span>${binaries}</div></article></div>` : `<div class="agent-download-unavailable"><span>${svg("info", 22)}</span><div><strong>${state.releaseLoading ? "Loading official packages" : "Packages could not be loaded"}</strong><p>${state.releaseError ? esc(state.releaseError) : state.releaseLoading ? "The latest Windows and Linux downloads will appear here shortly." : "Try again, or open the official release page."}</p></div><button class="btn quiet" data-action="refresh-agent-releases">Retry</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/releases/latest" target="_blank" rel="noopener">Official release</a></div>`}<div class="agent-download-foot"><span>${svg("location", 16)}${context} Use its enrollment key when prompted.</span><button class="btn quiet" data-action="show-install">Site setup & instructions ${svg("chevron", 15)}</button></div></section>`;
+  return `<section class="panel agent-downloads" aria-label="Agent downloads"><div class="agent-downloads-head"><div><p class="eyebrow">DOWNLOAD THE AGENT</p><h2>Start discovery at a site.</h2><p>Choose the machine that will stay on the local network. Each installer asks for that site’s enrollment key.</p></div><span class="agent-download-version">${svg("check", 15)}${statusText}</span></div>${release ? `<div class="agent-download-grid"><article class="agent-download-card"><span class="agent-download-icon">${svg("devices", 23)}</span><p class="eyebrow">WINDOWS</p><h3>Guided setup</h3><p>Run the installer as an administrator. It configures and starts the agent for you.</p><div class="agent-download-actions">${windows}</div><small>Use x64 for most PCs, or ARM64 for Windows on ARM.</small></article><article class="agent-download-card"><span class="agent-download-icon">${svg("server", 23)}</span><p class="eyebrow">LINUX</p><h3>Installer or terminal</h3><p>Download the script or use <code>wget</code> to get the matching binary and installer together. Setup prompts for site and network settings and creates a systemd service.</p><div class="agent-download-actions">${linux}${command ? `<button class="btn quiet" data-action="copy-linux-wget">${svg("copy", 16)}Copy wget install</button>` : ""}</div><div class="agent-binary-links"><span>Direct downloads</span>${binaries}</div></article></div>` : `<div class="agent-download-unavailable"><span>${svg("info", 22)}</span><div><strong>${state.releaseLoading ? "Loading official packages" : "Packages could not be loaded"}</strong><p>${state.releaseError ? esc(state.releaseError) : state.releaseLoading ? "The latest Windows and Linux downloads will appear here shortly." : "Try again, or open the official release page."}</p></div><button class="btn quiet" data-action="refresh-agent-releases">Retry</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/releases/latest" target="_blank" rel="noopener">Official release</a></div>`}${renderAgentTrustNotice()}<div class="agent-download-foot"><span>${svg("location", 16)}${context} Use its enrollment key when prompted.</span><button class="btn quiet" data-action="show-install">Site setup & instructions ${svg("chevron", 15)}</button></div></section>`;
 }
 function renderAgents() {
   const agents = state.data.agents;
@@ -1227,19 +1247,20 @@ function renderTlsSettings() {
     return `<section class="panel tls-panel"><div class="tls-hero"><span class="tls-hero-icon">${svg("lock", 26)}</span><div><p class="eyebrow">HTTPS & CERTIFICATES</p><h2>Protect every connection.</h2><p>${esc(state.tlsError || "Loading certificate status…")}</p></div><button class="btn quiet" data-action="tls-refresh">${svg("activity", 16)}Retry</button></div></section>`;
   }
   const mode = state.tlsModeChoice || (tls.mode === "manual" ? "manual" : "letsencrypt");
+  const activeMode = tls.activeMode || tls.mode;
   const cert = tls.certificate || {};
   const acme = tls.letsEncrypt || {};
   const certValid = Boolean(cert.validTo && Date.parse(cert.validTo) > Date.now());
-  const certLabel = tls.mode === "letsencrypt" ? "Let's Encrypt" : tls.mode === "manual" ? "Uploaded certificate" : "Local certificate";
+  const certLabel = activeMode === "letsencrypt" ? "Let's Encrypt" : activeMode === "manual" ? "Uploaded certificate" : "Local certificate";
   const acmeStatus = String(acme.status || "").toLowerCase();
-  const statusLabel = tls.mode === "self-signed" ? "Local certificate" : tls.mode === "letsencrypt" && acmeStatus === "error" ? "Needs attention" : tls.mode === "letsencrypt" && acmeStatus === "pending" ? "Issuing certificate" : certValid ? "HTTPS active" : "Certificate pending";
+  const statusLabel = tls.mode === "letsencrypt" && acmeStatus === "error" ? "Needs attention" : tls.mode === "letsencrypt" && acmeStatus === "pending" ? "Issuing certificate" : activeMode === "self-signed" ? "Local certificate" : certValid ? "HTTPS active" : "Certificate pending";
   const statusClass = statusLabel === "HTTPS active" ? "good" : statusLabel === "Needs attention" ? "bad" : "pending";
   const currentOrigin = tls.publicOrigin || location.origin;
   let publicHostname = "";
   try { publicHostname = new URL(currentOrigin).hostname; } catch { /* Keep the hostname field blank. */ }
   const certDetails = cert.subject || cert.validTo ? `<div class="tls-cert-details"><div><small>CERTIFICATE</small><strong>${esc(cert.subject || "Unknown subject")}</strong></div><div><small>ISSUER</small><strong>${esc(cert.issuer || "Unknown issuer")}</strong></div><div><small>EXPIRES</small><strong>${esc(tlsDate(cert.validTo))}</strong></div>${cert.dnsNames?.length ? `<div><small>HOSTNAMES</small><strong>${esc(cert.dnsNames.join(", "))}</strong></div>` : ""}</div>` : `<div class="tls-cert-empty">${svg("info", 17)}Certificate details will appear here once issuance completes.</div>`;
   const acmeAlert = tls.mode === "letsencrypt" && acme.lastError ? `<div class="tls-alert" role="status"><strong>Last issuance attempt failed</strong><span>${esc(acme.lastError)}</span></div>` : "";
-  const localCertNotice = tls.mode === "self-signed" ? `<div class="tls-notice">${svg("info", 18)}<span>Complete first certificate setup on the server or a verified local connection. Trust or verify this local certificate before uploading a private key, then choose Let's Encrypt or your own certificate.</span></div>` : "";
+  const localCertNotice = activeMode === "self-signed" ? `<div class="tls-notice">${svg("info", 18)}<span>Complete first certificate setup on the server or a verified local connection. Trust or verify this local certificate before uploading a private key, then choose Let's Encrypt or your own certificate.</span></div>` : "";
   const acmeForm = `<form id="tls-letsencrypt-form" class="tls-config-form"><div class="tls-form-heading"><span class="tls-form-icon">${svg("activity", 19)}</span><div><strong>Automatic certificate</strong><p>Patchnest requests and renews a trusted certificate for your public hostname.</p></div></div><div class="form-grid"><div class="field"><label for="tls-domain">Public hostname</label><input id="tls-domain" name="domain" value="${esc(acme.domain || publicHostname)}" placeholder="patchnest.example.com" autocomplete="url" required><small>This hostname must match the public app address. Point its DNS to this server first.</small></div><div class="field"><label for="tls-email">Renewal email</label><input id="tls-email" name="email" type="email" value="${esc(acme.email || "")}" placeholder="admin@example.com" autocomplete="email" required><small>Used by the certificate authority for important notices.</small></div></div><div class="tls-steps"><span>1 <strong>DNS</strong> points here</span><span>2 <strong>Port 80</strong> allows the ACME challenge</span><span>3 <strong>Port 443</strong> serves Patchnest</span></div><p class="tls-explain">Port 80 serves only certificate challenges and redirects visitors to HTTPS. App, API, and agent traffic uses HTTPS. Let's Encrypt cannot issue for localhost or private IPs; upload a certificate for internal hosts.</p><label class="tls-terms"><input type="checkbox" name="acceptTerms" required><span>I agree to the current <a href="https://letsencrypt.org/repository/" target="_blank" rel="noopener">Let's Encrypt Subscriber Agreement</a>.</span></label><div id="tls-error" class="auth-error" role="alert" hidden></div><div class="form-actions"><button type="submit" class="btn primary">${svg("check", 16)}Save & request certificate</button></div></form>`;
   const manualForm = `<form id="tls-manual-form" class="tls-config-form"><div class="tls-form-heading"><span class="tls-form-icon">${svg("lock", 19)}</span><div><strong>Your certificate</strong><p>Upload a PEM certificate chain and its matching private key.</p></div></div><div class="tls-upload-grid"><label class="tls-upload"><span>${svg("download", 18)}</span><strong>Certificate chain</strong><small>.pem or .crt · include intermediate certificates</small><input type="file" name="certificateFile" accept=".pem,.crt,.cer,text/plain"></label><label class="tls-upload"><span>${svg("lock", 18)}</span><strong>Private key</strong><small>.pem or .key · must match the certificate</small><input type="file" name="privateKeyFile" accept=".pem,.key,text/plain"></label></div><details class="tls-paste"><summary>Paste PEM text instead ${svg("down", 15)}</summary><div class="form-grid"><div class="field full"><label for="tls-cert-pem">Certificate chain PEM</label><textarea id="tls-cert-pem" name="certificatePem" rows="5" spellcheck="false" autocomplete="off" placeholder="-----BEGIN CERTIFICATE-----"></textarea></div><div class="field full"><label for="tls-key-pem">Private key PEM</label><textarea id="tls-key-pem" name="privateKeyPem" rows="5" spellcheck="false" autocomplete="off" placeholder="-----BEGIN PRIVATE KEY-----"></textarea></div></div></details><p class="tls-explain">Use this option for internal hostnames, private PKI, or certificates from another provider. Your private key is submitted to this Patchnest server over HTTPS and is never displayed again.</p><div id="tls-error" class="auth-error" role="alert" hidden></div><div class="form-actions"><button type="submit" class="btn primary">${svg("check", 16)}Save certificate</button></div></form>`;
   return `<section class="panel tls-panel" aria-label="HTTPS and certificates"><div class="tls-hero"><span class="tls-hero-icon">${svg("lock", 26)}</span><div><p class="eyebrow">HTTPS & CERTIFICATES</p><h2>One secure front door.</h2><p>Manage the certificate that protects your web app, API, and agent connections.</p></div><span class="tls-status ${statusClass}"><i></i>${esc(statusLabel)}</span></div><div class="tls-current"><div class="tls-origin"><small>PUBLIC APP ADDRESS</small><div><code>${esc(currentOrigin)}</code><button type="button" class="icon-button" data-action="tls-copy-origin" aria-label="Copy public app address" title="Copy public app address">${svg("copy", 16)}</button></div><span>${esc(certLabel)}${tls.mode === "letsencrypt" && acme.nextRenewalAt ? ` · Next renewal ${esc(tlsDate(acme.nextRenewalAt))}` : ""}</span></div><button type="button" class="btn quiet" data-action="tls-refresh" aria-label="Refresh certificate status">${svg("activity", 16)}Refresh status</button></div>${certDetails}${localCertNotice}${state.tlsError ? `<div class="tls-alert" role="alert"><strong>Could not refresh certificate status</strong><span>${esc(state.tlsError)}</span></div>` : ""}${acmeAlert}<div class="tls-config"><div class="tls-config-head"><div><p class="eyebrow">CERTIFICATE METHOD</p><h3>Choose how to secure Patchnest.</h3></div>${tls.mode === "letsencrypt" ? `<button type="button" class="btn quiet" data-action="tls-renew">${svg("activity", 15)}Renew now</button>` : ""}</div><div class="tls-mode-grid" role="group" aria-label="Certificate method"><button type="button" class="tls-mode ${mode === "letsencrypt" ? "selected" : ""}" data-action="tls-mode" data-mode="letsencrypt" aria-pressed="${mode === "letsencrypt"}"><span class="tls-mode-icon">${svg("activity", 21)}</span><strong>Let's Encrypt</strong><small>Automatic issuance and renewal for a public hostname.</small><span class="tls-mode-pill">Recommended</span></button><button type="button" class="tls-mode ${mode === "manual" ? "selected" : ""}" data-action="tls-mode" data-mode="manual" aria-pressed="${mode === "manual"}"><span class="tls-mode-icon">${svg("lock", 21)}</span><strong>Upload a certificate</strong><small>Use your own CA, private PKI, or an existing certificate.</small><span class="tls-mode-pill neutral">Manual</span></button></div>${mode === "letsencrypt" ? acmeForm : manualForm}</div></section>`;
@@ -1250,7 +1271,7 @@ function renderSettings() {
   const provider = user?.provider === "entra" ? "Microsoft Entra ID" : user?.provider === "ldap" ? "LDAP directory" : "Local account";
   const mfa = Boolean(user?.mfaEnabled || user?.totpEnabled);
   const security = user ? `<section class="panel security-panel"><div class="security-heading"><div><p class="eyebrow">ACCOUNT SECURITY</p><h2>Sign-in & protection</h2><p>Manage the ways you access this workspace.</p></div><span class="security-shield">${svg("check", 23)}</span></div><div class="security-identity"><span class="security-avatar">${esc(String(user.displayName || user.username || "P").slice(0, 1).toUpperCase())}</span><div><strong>${esc(user.displayName || user.username || "Administrator")}</strong><small>${esc(provider)}${user.email ? ` · ${esc(user.email)}` : ""}</small></div><button class="btn quiet" data-action="auth-logout">Sign out</button></div>${isLocal ? `<div class="security-methods"><div class="security-method"><span class="security-method-icon">${svg("clock", 20)}</span><div><strong>Authenticator app</strong><p>Use a changing six-digit code as a second step.</p></div><span class="security-badge ${mfa ? "enabled" : ""}">${mfa ? "Enabled" : "Off"}</span>${!mfa ? `<button class="btn small" data-action="auth-enable-totp">Set up</button>` : ""}</div><div class="security-method"><span class="security-method-icon">${svg("check", 20)}</span><div><strong>Passkeys</strong><p>Sign in with your device, fingerprint, or security key.</p></div><span class="security-badge ${state.passkeys.length ? "enabled" : ""}">${n(state.passkeys.length)} saved</span><button class="btn small" data-action="auth-add-passkey">Add passkey</button></div></div>${state.passkeys.length ? `<div class="security-passkeys"><h3>Your passkeys</h3>${state.passkeys.map((key) => `<div class="security-passkey"><span>${svg("check", 17)}</span><div><strong>${esc(key.name || "Passkey")}</strong><small>Added ${esc(key.createdAt ? new Date(key.createdAt).toLocaleDateString() : "recently")}</small></div><button class="icon-button" data-action="auth-remove-passkey" data-id="${esc(key.id)}" aria-label="Remove ${esc(key.name || "passkey")}" title="Remove passkey">${svg("trash", 17)}</button></div>`).join("")}</div>` : ""}</section>` : `<div class="security-provider-note">Your organization manages sign-in through ${esc(provider)}. Ask your administrator about MFA and passkeys for this account.</div></section>`} ` : "";
-  return `${pageHeader("Workspace settings", "Settings", "Your account, security, and workspace data in one place.", `<button class="btn quiet" data-action="refresh">${svg("activity")}Refresh</button>`)}${renderAccountSettings()}${security}${renderTlsSettings()}<div class="split"><section class="panel onboarding"><p class="eyebrow">DATA PORTABILITY</p><h2>Your records are yours.</h2><p>Download the visible workspace data as JSON. In preview mode, this exports sample data; with an API connection, it exports your current inventory.</p><button class="btn primary" data-action="export">${svg("download")}Export workspace JSON</button></section><section class="panel onboarding"><p class="eyebrow">CONNECTION</p><h2>${state.demo ? "Preview mode" : "API connected"}</h2><p>${state.demo ? "The API is not currently reachable. Run the API locally and refresh to connect." : "Your inventory is coming from the Patchnest API."}</p><div class="code-block">${esc(API_BASE || location.origin)}</div><div class="detail-actions"><button class="btn" data-action="refresh">Retry connection</button></div></section></div>`;
+  return `${pageHeader("Workspace settings", "Settings", "Your account, security, and workspace data in one place.", `<button class="btn quiet" data-action="refresh">${svg("activity")}Refresh</button>`)}${renderAccountSettings()}${security}${renderTlsSettings()}${renderAgentTrustNotice()}<div class="split"><section class="panel onboarding"><p class="eyebrow">DATA PORTABILITY</p><h2>Your records are yours.</h2><p>Download the visible workspace data as JSON. In preview mode, this exports sample data; with an API connection, it exports your current inventory.</p><button class="btn primary" data-action="export">${svg("download")}Export workspace JSON</button></section><section class="panel onboarding"><p class="eyebrow">CONNECTION</p><h2>${state.demo ? "Preview mode" : "API connected"}</h2><p>${state.demo ? "The API is not currently reachable. Run the API locally and refresh to connect." : "Your inventory is coming from the Patchnest API."}</p><div class="code-block">${esc(API_BASE || location.origin)}</div><div class="detail-actions"><button class="btn" data-action="refresh">Retry connection</button></div></section></div>`;
 }
 const field = (name, label, value = "", opts = {}) => {
   const {
@@ -1304,7 +1325,7 @@ function renderInstallModal() {
   const linuxButtons = release ?
     `${agentAssetLink(release, "install-linux.sh", "Download installer", true)}${agentAssetLink(release, "patchnest-agent-linux-amd64", "amd64 binary")}${agentAssetLink(release, "patchnest-agent-linux-arm64", "arm64 binary")}${agentAssetLink(release, "LICENSE", "License")}${agentAssetLink(release, "SHA256SUMS", "SHA256SUMS")}` : fallback;
   const wget = command ? `<div class="install-wget"><div><div><p class="eyebrow">LINUX VIA WGET</p><h3>Get the agent from a terminal</h3></div><button class="btn small quiet" data-action="copy-linux-wget">${svg("copy", 15)}Copy commands</button></div><pre class="code-block"><code>${esc(command)}</code></pre><small>These commands detect the CPU, download the matching binary, installer, and license, verify their checksums, then prompt for the site key and allowed networks. No curl is needed.</small></div>` : "";
-  return `<div class="modal-backdrop" data-action="close-modal"><section class="modal install-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">LOCAL DISCOVERY</p><h2 id="modal-title">Download an agent</h2><p>One small agent. Outbound HTTPS. You control the scan ranges.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body">${siteSection}<div class="install-modal-intro"><span>${svg("agent", 27)}</span><div><strong>Install inside the network you want to map</strong><p>The setup prompts for your Patchnest URL, site enrollment key, allowed IPv4 networks, scan interval, and automatic update preference. SNMP and switch protocols are configured here after enrollment.</p></div></div><div class="install-choice-grid"><div class="install-choice"><span class="install-choice-icon">${svg("devices", 23)}</span><p class="eyebrow">WINDOWS</p><h3>Guided setup</h3><p>Download the installer for the machine's architecture. Its wizard enrolls the agent and starts a Windows service.</p><div class="install-choice-actions">${windowsButtons}</div><small>Choose x64 for most PCs, or ARM64 for Windows on ARM.</small></div><div class="install-choice"><span class="install-choice-icon">${svg("server", 23)}</span><p class="eyebrow">LINUX</p><h3>Installer and binaries</h3><p>Download the installer script or use <code>wget</code> to get the matching binary and installer together. Setup prompts for site and network settings and creates a systemd service.</p><div class="install-choice-actions">${linuxButtons}</div><small>For a guided systemd setup, use the script. Run <code>sudo ./install-linux.sh --reconfigure</code> later to change local settings.</small></div></div>${wget}<div class="install-modal-footer"><span>${svg("info", 17)}</span><p>${releaseNote} · Agents can receive verified updates from the web app when local updates are enabled.</p></div><div class="form-actions"><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Read the agent guide</a><button class="btn" data-action="close-modal">Done</button></div></div></section></div>`;
+  return `<div class="modal-backdrop" data-action="close-modal"><section class="modal install-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">LOCAL DISCOVERY</p><h2 id="modal-title">Download an agent</h2><p>One small agent. Outbound HTTPS. You control the scan ranges.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body">${siteSection}${renderAgentTrustNotice()}<div class="install-modal-intro"><span>${svg("agent", 27)}</span><div><strong>Install inside the network you want to map</strong><p>The setup prompts for your Patchnest URL, site enrollment key, allowed IPv4 networks, scan interval, and automatic update preference. SNMP and switch protocols are configured here after enrollment.</p></div></div><div class="install-choice-grid"><div class="install-choice"><span class="install-choice-icon">${svg("devices", 23)}</span><p class="eyebrow">WINDOWS</p><h3>Guided setup</h3><p>Download the installer for the machine's architecture. Its wizard enrolls the agent and starts a Windows service.</p><div class="install-choice-actions">${windowsButtons}</div><small>Choose x64 for most PCs, or ARM64 for Windows on ARM.</small></div><div class="install-choice"><span class="install-choice-icon">${svg("server", 23)}</span><p class="eyebrow">LINUX</p><h3>Installer and binaries</h3><p>Download the installer script or use <code>wget</code> to get the matching binary and installer together. Setup prompts for site and network settings and creates a systemd service.</p><div class="install-choice-actions">${linuxButtons}</div><small>For a guided systemd setup, use the script. Run <code>sudo ./install-linux.sh --reconfigure</code> later to change local settings.</small></div></div>${wget}<div class="install-modal-footer"><span>${svg("info", 17)}</span><p>${releaseNote} · Agents can receive verified updates from the web app when local updates are enabled.</p></div><div class="form-actions"><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Read the agent guide</a><button class="btn" data-action="close-modal">Done</button></div></div></section></div>`;
 }
 function renderRackEquipmentModal() {
   const prefill = state.modal.prefill || {};
@@ -1929,6 +1950,9 @@ async function loadTlsSettings() {
   try {
     state.tlsSettings = await api("/api/server/tls", { tenantScoped: false });
     state.tlsError = null;
+    if (state.tlsTrust &&
+      (state.tlsTrust.activeMode || state.tlsTrust.mode) !==
+      (state.tlsSettings.activeMode || state.tlsSettings.mode)) void loadTlsTrust();
   } catch (err) {
     state.tlsError = err.message;
   } finally {
@@ -1939,6 +1963,41 @@ async function loadTlsSettings() {
       state.tlsPollTimer = setTimeout(() => void loadTlsSettings(), 6000);
     }
   }
+}
+async function loadTlsTrust() {
+  if (state.demo || !state.authUser || state.noWorkspaceAccess || state.tlsTrustLoading) return;
+  state.tlsTrustLoading = true;
+  try {
+    state.tlsTrust = await api("/api/settings/tls/trust");
+  } catch {
+    state.tlsTrust = null;
+  } finally {
+    state.tlsTrustLoading = false;
+    if (state.page === "settings" || state.page === "agents" || state.modal?.kind === "install") render();
+  }
+}
+async function downloadAgentTrustCertificate() {
+  const target = new URL(`${API_BASE}/api/settings/tls/certificate`, location.href);
+  if (target.protocol !== "https:") throw new Error("Open Patchnest over HTTPS before downloading a trust certificate.");
+  const response = await fetch(target, {
+    credentials: API_BASE ? "include" : "same-origin",
+    cache: "no-store",
+    headers: state.selectedTenantId ? { "X-Patchnest-Tenant-ID": state.selectedTenantId } : {},
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(body.error || `Certificate download failed (${response.status})`);
+  }
+  const pem = await response.text();
+  if (!pem.includes("-----BEGIN CERTIFICATE-----")) throw new Error("The server did not return a PEM certificate.");
+  const url = URL.createObjectURL(new Blob([pem], { type: "application/x-pem-file" }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = "patchnest-server-cert.pem";
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 async function signInWithPasskey(username) {
   if (!window.SimpleWebAuthnBrowser?.startAuthentication) {
@@ -2002,10 +2061,14 @@ document.addEventListener("click", async (event) => {
     if (state.page === "settings") {
       void loadSecurity();
       void loadTlsSettings();
+      void loadTlsTrust();
     } else {
       clearTimeout(state.tlsPollTimer);
     }
-    if (state.page === "agents") void loadAgentReleases();
+    if (state.page === "agents") {
+      void loadAgentReleases();
+      void loadTlsTrust();
+    }
     window.scrollTo({ top: 0, behavior: "smooth" });
     return;
   }
@@ -2079,6 +2142,18 @@ document.addEventListener("click", async (event) => {
       notify("Public app address copied.");
     } catch {
       notify("Copy was blocked by your browser.", true);
+    }
+    return;
+  }
+  if (action === "tls-download-cert") {
+    actionEl.disabled = true;
+    try {
+      await downloadAgentTrustCertificate();
+      notify("Public server certificate downloaded. Verify its fingerprint before installing it on an agent.");
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      actionEl.disabled = false;
     }
     return;
   }
@@ -2383,6 +2458,7 @@ document.addEventListener("click", async (event) => {
     state.modal = { kind: "install", siteId: actionEl.dataset.id || activeSite()?.id || state.tenancy?.sites?.[0]?.id };
     render();
     void loadAgentReleases();
+    void loadTlsTrust();
     return;
   }
   if (action === "refresh-agent-releases") {
@@ -2573,6 +2649,7 @@ document.addEventListener("submit", async (event) => {
       });
       state.tlsModeChoice = null;
       await loadTlsSettings();
+      await loadTlsTrust();
       notify("Certificate request started. Status will update here.");
     } catch (err) {
       showAuthError(err.message, "tls-error");
@@ -2601,6 +2678,7 @@ document.addEventListener("submit", async (event) => {
       });
       state.tlsModeChoice = null;
       await loadTlsSettings();
+      await loadTlsTrust();
       notify("Certificate saved. Patchnest is serving it now.");
     } catch (err) {
       showAuthError(err.message, "tls-error");

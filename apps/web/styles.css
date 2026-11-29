@@ -564,6 +564,24 @@ body {
 .discovery-capabilities strong { font-size: 12px; color: #e4f3e9; }
 .discovery-capabilities small { font-size: 11px; color: #91a9a3; margin-top: 2px; }
 .agent-downloads { overflow: hidden; margin-bottom: 27px; background: radial-gradient(circle at 100% 0%, #a9ed7614, transparent 38%), #17282a; }
+.agent-trust-note { display: flex; align-items: flex-start; gap: 13px; margin: 0 0 20px; padding: 17px 18px; border: 1px solid #80784e; border-radius: 13px; color: #e7e0bd; background: radial-gradient(circle at 100% 0%, #f7bf7312, transparent 48%), #302e26; }
+.agent-trust-note.manual { color: #c5ded2; border-color: #4b665a; background: #1c322f; }
+.agent-trust-icon { display: grid; place-items: center; width: 37px; height: 37px; flex: none; color: #ffe0a0; background: #584d2d; border-radius: 10px; }
+.agent-trust-note.manual .agent-trust-icon { color: #b6dfc7; background: #2b4a3f; }
+.agent-trust-copy { flex: 1; min-width: 0; }
+.agent-trust-copy .eyebrow { margin: 0 0 5px; color: #f4ca82; font-size: 10px; }
+.agent-trust-note.manual .eyebrow { color: #a7d8bc; }
+.agent-trust-copy > strong { display: block; font-size: 14px; letter-spacing: -.01em; }
+.agent-trust-copy p:not(.eyebrow) { margin: 5px 0 0; color: #c8c4ac; font-size: 12px; line-height: 1.5; }
+.agent-trust-note.manual p:not(.eyebrow) { color: #a4bfb1; }
+.agent-trust-copy small { display: block; margin-top: 10px; color: #a9a68f; font-size: 10px; line-height: 1.4; }
+.agent-trust-copy code { display: block; margin-top: 3px; overflow-wrap: anywhere; color: #f4dfb3; font-size: 10px; }
+.agent-trust-note > .btn { flex: none; align-self: center; border-color: #a68c57; color: #fff0c8; background: #57482e; font-size: 11px; }
+.agent-trust-note > .btn:hover { border-color: #e3c781; background: #665536; }
+.agent-downloads > .agent-trust-note { margin: 0 25px 22px; }
+.install-modal .agent-trust-note { margin: 0 0 20px; }
+@media (max-width: 760px) { .agent-trust-note { flex-wrap: wrap; } .agent-trust-note > .btn { width: 100%; justify-content: center; white-space: normal; text-align: center; } }
+@media (max-width: 520px) { .agent-downloads > .agent-trust-note { margin: 0 18px 18px; } }
 .agent-downloads-head { display: flex; align-items: start; justify-content: space-between; gap: 18px; padding: 23px 25px; }
 .agent-downloads-head .eyebrow { margin: 0 0 7px; }
 .agent-downloads-head h2 { margin: 0; font-size: 22px; letter-spacing: -.035em; }

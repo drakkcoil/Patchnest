@@ -640,12 +640,34 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
   const tenancy = registerTenancyRoutes(app, { db, auth, mode: tenancyMode });
   if (options.tlsManager) {
     const tlsManager = options.tlsManager;
+    async function requireWorkspaceSession(request: import('fastify').FastifyRequest): Promise<void> {
+      await tenancy.select(request);
+      if (!await auth.currentUser(request)) fail('A signed-in account is required', 401);
+    }
     async function requirePlatformAdmin(request: import('fastify').FastifyRequest): Promise<void> {
       await auth.authorizeAdmin(request);
       const user = await auth.currentUser(request);
       if (!user) fail('A signed-in account is required', 401);
       if (!user.isPlatformAdmin) fail('Platform administrator access is required', 403);
     }
+    app.get('/api/settings/tls/trust', async (request, reply) => {
+      await requireWorkspaceSession(request);
+      reply.header('Cache-Control', 'no-store');
+      const { mode, activeMode, publicOrigin, certificate } = tlsManager.status();
+      return { mode, activeMode, publicOrigin,
+        certificate: { subject: certificate.subject, issuer: certificate.issuer,
+          validTo: certificate.validTo, fingerprint256: certificate.fingerprint256,
+          dnsNames: certificate.dnsNames },
+        downloadUrl: '/api/settings/tls/certificate' };
+    });
+    app.get('/api/settings/tls/certificate', async (request, reply) => {
+      await requireWorkspaceSession(request);
+      reply.header('Cache-Control', 'no-store');
+      reply.header('Content-Disposition', 'attachment; filename="patchnest-server-cert.pem"');
+      reply.header('X-Content-Type-Options', 'nosniff');
+      reply.type('application/x-pem-file');
+      return tlsManager.publicCertificatePem();
+    });
     app.get('/api/server/tls', async (request) => {
       await requirePlatformAdmin(request);
       return tlsManager.status();
