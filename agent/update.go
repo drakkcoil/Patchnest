@@ -68,6 +68,8 @@ func currentInstallType() string {
 		return "systemd"
 	case "windows-task":
 		return "windows-task"
+	case "windows-service":
+		return "windows-service"
 	default:
 		return "manual"
 	}
@@ -314,7 +316,7 @@ func (a *apiClient) checkManagedUpdate(ctx context.Context, saved registration, 
 	if !c.AllowRemoteUpdates || currentInstallType() == "manual" {
 		detail := "Remote updates are disabled in the local agent configuration"
 		if currentInstallType() == "manual" {
-			detail = "Install the agent as a systemd service or Windows task to use managed updates"
+			detail = "Install the agent as a systemd or Windows service to use managed updates"
 		}
 		return a.reportStatus(ctx, saved, statusFor(c, "failed", detail))
 	}

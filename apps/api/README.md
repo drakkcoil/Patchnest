@@ -133,20 +133,20 @@ An enrolled agent reports details to `POST /api/agents/:id/status` with its own 
 
 ```json
 {
-  "version": "0.4.0", "os": "linux", "arch": "amd64", "hostname": "probe-01",
+  "version": "0.4.1", "os": "linux", "arch": "amd64", "hostname": "probe-01",
   "installType": "systemd", "networks": ["192.168.1.0/24"], "scanInterval": "15m0s",
   "updateCheckInterval": "2m0s",
   "updateEnabled": true, "updateState": "idle"
 }
 ```
 
-`installType` is `systemd`, `windows-task`, or `manual`. `updateState` is `idle`, `downloading`, `applying`, `succeeded`, or `failed`; a failed update can include `updateError`. The API records server-side heartbeat and update timestamps. Administrator `GET /api/agents` and `GET /api/agents/:id` include these details, configured networks, and update policy. Tokens and local config paths are never returned.
+`installType` is `systemd`, `windows-service`, legacy `windows-task`, or `manual`. `updateState` is `idle`, `downloading`, `applying`, `succeeded`, or `failed`; a failed update can include `updateError`. The API records server-side heartbeat and update timestamps. Administrator `GET /api/agents` and `GET /api/agents/:id` include these details, configured networks, and update policy. Tokens and local config paths are never returned.
 
 Signed-in administrators can list official complete stable releases with `GET /api/agent-releases`. A release is listed only after all Linux and Windows agent binaries, both Windows setup installers, the Linux `install-linux.sh` script, and `SHA256SUMS` are uploaded to the official [Patchnest GitHub releases](https://github.com/drakkcoil/Patchnest/releases). The response includes their fixed official download URLs for the web app. The catalog is cached for ten minutes when populated and 30 seconds when empty; failed fetches are cached for 30 seconds. The GitHub request has a six-second timeout.
 
-Use `PATCH /api/agents/:id/update` with an authenticated administrator session to set the policy. `{"autoUpdate":true,"desiredVersion":null}` tracks the newest listed stable release. `{"autoUpdate":false,"desiredVersion":"0.4.0"}` requests and pins a specific listed release. `{"autoUpdate":false,"desiredVersion":null}` turns updates off and clears a pin. Versions are plain `X.Y.Z`, without a leading `v`. Arbitrary download URLs and unlisted releases are rejected.
+Use `PATCH /api/agents/:id/update` with an authenticated administrator session to set the policy. `{"autoUpdate":true,"desiredVersion":null}` tracks the newest listed stable release. `{"autoUpdate":false,"desiredVersion":"0.4.1"}` requests and pins a specific listed release. `{"autoUpdate":false,"desiredVersion":null}` turns updates off and clears a pin. Versions are plain `X.Y.Z`, without a leading `v`. Arbitrary download URLs and unlisted releases are rejected.
 
-The agent polls `GET /api/agents/:id/update` with its own bearer token and receives `{ "desiredVersion": "0.4.0" }` or `null`. It constructs download URLs under the fixed official repository and verifies the matching `SHA256SUMS` entry before replacing its binary. The local `allow_remote_updates` setting must also be enabled; this is a separate control from the server policy. The agent reports its configured update check interval. A long scan can delay a check.
+The agent polls `GET /api/agents/:id/update` with its own bearer token and receives `{ "desiredVersion": "0.4.1" }` or `null`. It constructs download URLs under the fixed official repository and verifies the matching `SHA256SUMS` entry before replacing its binary. The local `allow_remote_updates` setting must also be enabled; this is a separate control from the server policy. The agent reports its configured update check interval. A long scan can delay a check.
 
 ## SNMP discovery settings and switch topology
 

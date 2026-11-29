@@ -58,7 +58,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             export PATCHNEST_AGENT_VERSION="${GITHUB_REF_NAME#v}"
           else
-            export PATCHNEST_AGENT_VERSION="0.4.0-dev.${GITHUB_SHA::7}"
+            export PATCHNEST_AGENT_VERSION="0.4.1-dev.${GITHUB_SHA::7}"
           fi
           ./build.sh
           (cd dist && sha256sum patchnest-agent-* > SHA256SUMS)
@@ -82,13 +82,25 @@ jobs:
           name: patchnest-agent-binaries
           path: agent/dist
       - uses: nsis-dev/setup-nsis@v1
+      - name: Validate Windows installer scripts
+        shell: pwsh
+        run: |
+          foreach ($path in @('agent/deploy/install-windows.ps1', 'agent/deploy/uninstall-windows.ps1', 'agent/deploy/test-windows-service.ps1')) {
+            $tokens = $null
+            $parseErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path, [ref]$tokens, [ref]$parseErrors) | Out-Null
+            if ($parseErrors.Count) { throw "$path failed PowerShell parsing: $($parseErrors -join '; ')" }
+          }
+      - name: Smoke test Windows service installation and rollback
+        shell: powershell
+        run: ./agent/deploy/test-windows-service.ps1 -BinaryPath ./agent/dist/patchnest-agent-windows-amd64.exe
       - name: Build interactive installers
         shell: pwsh
         run: |
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $version = $env:GITHUB_REF_NAME.Substring(1)
           } else {
-            $version = '0.4.0'
+            $version = '0.4.1'
           }
           foreach ($arch in @('amd64', 'arm64')) {
             makensis "/DARCH=$arch" "/DVERSION=$version" agent/deploy/patchnest-agent.nsi
@@ -126,9 +138,8 @@ jobs:
           (cd dist && sha256sum -c SHA256SUMS)
           cp agent/deploy/install-linux.sh dist/install-linux.sh
           cp agent/deploy/install-windows.ps1 dist/install-windows.ps1
-          cp agent/deploy/run-windows.ps1 dist/run-windows.ps1
           cp agent/deploy/uninstall-windows.ps1 dist/uninstall-windows.ps1
-          (cd dist && sha256sum patchnest-agent-* Patchnest-Agent-Setup-*.exe install-linux.sh install-windows.ps1 run-windows.ps1 uninstall-windows.ps1 THIRD_PARTY_NOTICES.txt > SHA256SUMS)
+          (cd dist && sha256sum patchnest-agent-* Patchnest-Agent-Setup-*.exe install-linux.sh install-windows.ps1 uninstall-windows.ps1 THIRD_PARTY_NOTICES.txt > SHA256SUMS)
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

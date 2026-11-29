@@ -47,6 +47,11 @@ func main() {
 		fmt.Println(c.ServerURL)
 		return
 	}
+	if handled, err := runPlatformService(c); err != nil {
+		log.Fatal(err)
+	} else if handled {
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if *registerOnly {

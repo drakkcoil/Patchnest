@@ -187,6 +187,12 @@ test('agent status and web-managed updates use only complete official releases',
     payload: { autoUpdate: true, desiredVersion: null } })).statusCode, 200);
   assert.equal((await app.inject({ method: 'GET', url: updatePath, headers: agent })).json().desiredVersion, '0.4.0');
   assert.equal(lookups, 1, 'release catalog should be cached across update checks');
+  assert.equal((await app.inject({ method: 'POST', url: statusPath, headers: agent,
+    payload: { ...status, os: 'windows', installType: 'windows-task', updateState: 'idle' } })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'POST', url: statusPath, headers: agent,
+    payload: { ...status, os: 'windows', installType: 'windows-service', updateState: 'idle' } })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${first.agentId}`, headers: admin })).json().installType,
+    'windows-service');
 });
 
 test('SNMP settings are encrypted, redacted for administrators, and delivered only to the matching agent', async () => {

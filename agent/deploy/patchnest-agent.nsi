@@ -1,5 +1,5 @@
 ; Build from the repository root:
-; makensis /DARCH=amd64 /DVERSION=0.4.0 agent/deploy/patchnest-agent.nsi
+; makensis /DARCH=amd64 /DVERSION=0.4.1 agent/deploy/patchnest-agent.nsi
 !ifndef ARCH
   !error "Pass /DARCH=amd64 or /DARCH=arm64"
 !endif
@@ -145,7 +145,7 @@ Function DiscoveryPage
   ${NSD_CreateCheckbox} 0 68u 100% 12u "Allow verified agent updates from the Patchnest web app"
   Pop $UpdatesInput
   ${NSD_SetState} $UpdatesInput 1
-  ${NSD_CreateLabel} 0 92u 100% 26u "The agent runs as a background task. Configure SNMP, LLDP/CDP, and switch-port discovery from its page in Patchnest."
+  ${NSD_CreateLabel} 0 92u 100% 26u "The agent runs as a Windows service. Configure SNMP, LLDP/CDP, and switch-port discovery from its page in Patchnest."
   Pop $0
   nsDialogs::Show
 FunctionEnd
@@ -182,7 +182,6 @@ Section "Install"
   File "/oname=patchnest-agent.exe" "..\dist\patchnest-agent-windows-${ARCH}.exe"
   SetOutPath "$INSTDIR"
   File "install-windows.ps1"
-  File "run-windows.ps1"
   File "uninstall-windows.ps1"
 
   StrCpy $NativePowerShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
@@ -232,7 +231,7 @@ Section "Uninstall"
   nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\uninstall-windows.ps1" $PurgeFlag'
   Pop $0
   ${If} $0 != 0
-    MessageBox MB_ICONSTOP "Could not stop and remove the Patchnest Agent task."
+    MessageBox MB_ICONSTOP "Could not stop and remove the Patchnest Agent service or legacy task."
     Abort
   ${EndIf}
   Delete "$SMPROGRAMS\Patchnest Agent\Uninstall Patchnest Agent.lnk"

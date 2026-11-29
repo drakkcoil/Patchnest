@@ -89,7 +89,7 @@ go test ./...
 ./build.sh
 ```
 
-The build script creates Windows and Linux binaries for amd64 and arm64 in `agent/dist/`. Linux systemd and Windows Task Scheduler installers live in [`agent/deploy`](agent/deploy). GitHub Actions tests the agent on both platforms, builds the Windows setup wizard, and attaches installers, binaries, and checksums to tagged releases.
+The build script creates Windows and Linux binaries for amd64 and arm64 in `agent/dist/`. Linux systemd and Windows service installers live in [`agent/deploy`](agent/deploy). GitHub Actions tests the agent on both platforms, builds the Windows setup wizard, and attaches installers, binaries, and checksums to tagged releases.
 
 After enrollment, open **Agents → Configure** in the web app. Add a switch management IPv4 address, choose its SNMP version and read-only credentials, then turn on the system, interface, LLDP, CDP, and forwarding-table collectors you need. The management address must be within a CIDR allowed by the agent's local config; add a `/32` there for a separate management subnet. Results and poll errors appear in the agent's topology panel after its next scan.
 

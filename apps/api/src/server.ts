@@ -726,7 +726,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     const arch = stringValue(body.arch, 'arch', 30);
     const hostname = stringValue(body.hostname, 'hostname', 255);
     const installType = stringValue(body.installType, 'installType', 30);
-    if (!['systemd', 'windows-task', 'manual'].includes(installType)) fail('installType is invalid');
+    if (!['systemd', 'windows-service', 'windows-task', 'manual'].includes(installType)) fail('installType is invalid');
     if (!Array.isArray(body.networks) || body.networks.length > 64) fail('networks must be an array of at most 64 CIDRs');
     const networks = body.networks.map((network, index) => stringValue(network, `networks[${index}]`, 50));
     const scanInterval = stringValue(body.scanInterval, 'scanInterval', 50);

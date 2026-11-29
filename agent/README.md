@@ -53,7 +53,7 @@ The API contract is:
 ```text
 POST /api/agents/register
 X-Bootstrap-Key: <site enrollment key>
-{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.4.0"}
+{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.4.1"}
 {"agentId":"...","token":"...","siteId":"...","siteName":"Toronto","tenantId":"..."}
 
 GET /api/agents/<agentId>/config
@@ -66,7 +66,7 @@ Authorization: Bearer <agent token>
 
 POST /api/agents/<agentId>/status
 Authorization: Bearer <agent token>
-{"version":"0.4.0","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
+{"version":"0.4.1","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
 
 GET /api/agents/<agentId>/update
 Authorization: Bearer <agent token>
@@ -85,7 +85,7 @@ awk '$2 == "install-linux.sh" { print }' SHA256SUMS | sha256sum -c - && sudo bas
 
 The last command runs the installer only after its checksum matches. The installer then downloads the matching binary and verifies it against `SHA256SUMS`; this guided path needs `curl` and `sha256sum` on the host. On ARM64, it selects the ARM64 binary automatically.
 
-For a host with `wget` but no `curl`, download all three assets from one pinned release. Change `v0.4.0` to the version shown on **Agents** when a newer release is available:
+For a host with `wget` but no `curl`, download all three assets from one pinned release. Change `v0.4.1` to the version shown on **Agents** when a newer release is available:
 
 ```sh
 patchnest_arch="$(uname -m)"
@@ -94,7 +94,7 @@ case "$patchnest_arch" in
   aarch64|arm64) patchnest_arch=arm64 ;;
   *) echo 'Unsupported Linux architecture' >&2; false ;;
 esac &&
-patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.4.0' &&
+patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.4.1' &&
 wget -O install-linux.sh "$patchnest_base/install-linux.sh" &&
 wget -O "patchnest-agent-linux-$patchnest_arch" "$patchnest_base/patchnest-agent-linux-$patchnest_arch" &&
 wget -O SHA256SUMS "$patchnest_base/SHA256SUMS" &&
@@ -109,23 +109,23 @@ When no local binary is supplied, the installer downloads the latest official Li
 
 The agent runs as the unprivileged `patchnest-agent` user. Its config is `/etc/patchnest-agent/config.json`, its token is `/var/lib/patchnest-agent/state.json`, and its executable is `/var/lib/patchnest-agent/bin/patchnest-agent`. The binary directory is writable only by the dedicated agent account and root so a verified update can atomically replace the executable; systemd restarts it. The service sets `PATCHNEST_STATE_FILE` to its protected state path even if the copied config contains a relative `state_file`.
 
-## Install on Windows (Task Scheduler)
+## Install on Windows (service)
 
-Download `Patchnest-Agent-Setup-amd64.exe` (x64) or `Patchnest-Agent-Setup-arm64.exe` (Windows on ARM) from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest). Run the setup program as an administrator. Its wizard collects the server URL, allowed CIDRs, agent name, scan interval, and site enrollment key, and lets you enable web-managed updates. It installs a startup task under Local Service, reports status immediately, and starts the first scan in the background. Re-running setup can preserve the existing registration and settings or reconfigure the agent. Windows lists the uninstaller in Installed Apps; it can keep or remove registration data.
+Download `Patchnest-Agent-Setup-amd64.exe` (x64) or `Patchnest-Agent-Setup-arm64.exe` (Windows on ARM) from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest). Run the setup program as an administrator. Its wizard collects the server URL, allowed CIDRs, agent name, scan interval, and site enrollment key, and lets you enable web-managed updates. It installs `PatchnestAgent` as an automatically starting Windows service under Local Service, reports status immediately, and starts the first scan in the background. Re-running setup can preserve the existing registration and settings or reconfigure the agent. Windows lists the uninstaller in Installed Apps; it can keep or remove registration data.
 
-For an offline or scripted installation, build or download the matching agent `.exe` and keep `install-windows.ps1` beside `run-windows.ps1`. In an elevated PowerShell window:
+For an offline or scripted installation, build or download the matching agent `.exe` and keep `install-windows.ps1` beside it. In an elevated PowerShell window:
 
 ```powershell
 .\deploy\install-windows.ps1 -BinaryPath .\dist\patchnest-agent-windows-amd64.exe -ServerUrl https://patchnest.example -Networks @('192.168.1.0/24')
 ```
 
-The PowerShell installer creates protected config, state, and executable directories in `ProgramData`, prompts for the site enrollment key, and registers the same scheduled task. Windows users can inspect its status in Task Scheduler. Re-running the script keeps an existing config and token; use `-Reconfigure` to edit settings. To move an existing installation to another tenant or site, remove its saved registration and enroll again with a key from the destination site; then revoke the old agent from the original site in Patchnest.
+The PowerShell installer creates protected config, state, and executable directories in `ProgramData`, prompts for the site enrollment key, and registers the same service. Windows users can inspect it in the Services app or with `Get-Service PatchnestAgent`. Re-running the script keeps an existing config and token; use `-Reconfigure` to edit settings. The installer migrates an older Patchnest scheduled task to the service. A web-managed binary update alone cannot change the startup method of an existing scheduled task; rerun the Windows installer on that machine to migrate it. To move an existing installation to another tenant or site, remove its saved registration and enroll again with a key from the destination site; then revoke the old agent from the original site in Patchnest.
 
 ## Web-managed updates and agent details
 
 The agent reports its version, OS, architecture, hostname, install type, local CIDRs, scan interval, update check interval, and update state to the web app. The API can select an official Patchnest release version for an agent. The local `allow_remote_updates` setting is the final opt-in: it defaults to `false` in a hand-written config, and the installers offer to enable it during setup. Manual runs cannot be updated remotely. SNMP credentials and scan scope are separate from this option.
 
-When enabled, the agent checks for a requested release every `update_check_interval` (default 2 minutes, allowed 30 seconds to 1 hour), independently of the scan interval. It accepts only a numeric `major.minor.patch` version newer than its own, builds the download URLs for the official `drakkcoil/Patchnest` GitHub Release, downloads the binary and `SHA256SUMS` over HTTPS, verifies the SHA-256 digest and reported executable version, then applies the update. The API cannot provide a download URL. The agent reports downloading, applying, success, or failure back to the web app. Failed attempts pause briefly before retrying. On Linux, systemd restarts the replaced executable; on Windows, the scheduled-task supervisor waits for the updater helper to swap binaries and then restarts it. The previous binary is retained as `.previous` for recovery.
+When enabled, the agent checks for a requested release every `update_check_interval` (default 2 minutes, allowed 30 seconds to 1 hour), independently of the scan interval. It accepts only a numeric `major.minor.patch` version newer than its own, builds the download URLs for the official `drakkcoil/Patchnest` GitHub Release, downloads the binary and `SHA256SUMS` over HTTPS, verifies the SHA-256 digest and reported executable version, then applies the update. The API cannot provide a download URL. The agent reports downloading, applying, success, or failure back to the web app. Failed attempts pause briefly before retrying. On Linux, systemd restarts the replaced executable; on Windows, the updater helper swaps binaries after the service stops and the Service Control Manager restarts it. The previous binary is retained as `.previous` for recovery.
 
 ## Limits and privacy
 

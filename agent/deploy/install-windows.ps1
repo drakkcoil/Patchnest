@@ -15,7 +15,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$taskName = 'Patchnest Agent'
+$serviceName = 'PatchnestAgent'
+$legacyTaskName = 'Patchnest Agent'
 $installDir = Join-Path $env:ProgramFiles 'Patchnest Agent'
 $dataDir = Join-Path $env:ProgramData 'Patchnest Agent'
 $binDir = Join-Path $dataDir 'bin'
@@ -77,27 +78,107 @@ function Protect-Paths {
     if ($LASTEXITCODE -ne 0) { throw 'Could not protect the agent configuration.' }
 }
 
-function Stop-AgentTask {
-    $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-    if ($task) {
-        Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-        for ($attempt = 0; $attempt -lt 40; $attempt++) {
-            if ((Get-ScheduledTask -TaskName $taskName).State -ne 'Running') { break }
-            Start-Sleep -Milliseconds 250
-        }
-        if ((Get-ScheduledTask -TaskName $taskName).State -eq 'Running') {
-            throw 'The existing Patchnest Agent task did not stop.'
-        }
-    }
-    Get-CimInstance Win32_Process -Filter "Name = 'patchnest-agent.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.ExecutablePath -eq $installBinary } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop }
+function Wait-ForUpdateMarker {
     $marker = Join-Path $binDir '.updating'
-    for ($attempt = 0; $attempt -lt 80 -and (Test-Path -LiteralPath $marker); $attempt++) {
+    for ($attempt = 0; $attempt -lt 480 -and (Test-Path -LiteralPath $marker); $attempt++) {
         Start-Sleep -Milliseconds 250
     }
     if (Test-Path -LiteralPath $marker) { throw 'An agent update is still in progress. Retry setup shortly.' }
-    return [bool]$task
+}
+
+function Stop-AgentService {
+    $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+    if (-not $service) { return }
+    $stopRequested = $false
+    for ($attempt = 0; $attempt -lt 120; $attempt++) {
+        $status = (Get-Service -Name $serviceName).Status
+        if ($status -eq 'Stopped') { return }
+        if ($status -in @('Running', 'Paused') -and -not $stopRequested) {
+            Stop-Service -Name $serviceName -ErrorAction Stop
+            $stopRequested = $true
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    throw 'The existing Patchnest Agent service did not stop.'
+}
+
+function Stop-LegacyTask {
+    $task = Get-ScheduledTask -TaskName $legacyTaskName -ErrorAction SilentlyContinue
+    if ($task) {
+        Stop-ScheduledTask -TaskName $legacyTaskName -ErrorAction SilentlyContinue
+        for ($attempt = 0; $attempt -lt 40; $attempt++) {
+            if ((Get-ScheduledTask -TaskName $legacyTaskName).State -ne 'Running') { break }
+            Start-Sleep -Milliseconds 250
+        }
+        if ((Get-ScheduledTask -TaskName $legacyTaskName).State -eq 'Running') {
+            throw 'The existing Patchnest Agent task did not stop.'
+        }
+    }
+}
+
+function Stop-LeftoverAgentProcess {
+    Get-CimInstance Win32_Process -Filter "Name = 'patchnest-agent.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ExecutablePath -eq $installBinary } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop }
+}
+
+function Get-AgentImagePath {
+    # SCM stores the full command line, including these inner quotes.
+    return ('"{0}" -config "{1}"' -f $installBinary, $configPath)
+}
+
+function Assert-ExistingAgentService {
+    $existing = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'" -ErrorAction Stop
+    if ($existing -and $existing.PathName.Trim() -ine (Get-AgentImagePath)) {
+        throw "A service named '$serviceName' already exists with a different executable or configuration path. Remove or repair that service before installing Patchnest Agent."
+    }
+}
+
+function Configure-AgentService {
+    $imagePath = Get-AgentImagePath
+    if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
+        # Keep the existing account, startup mode, and recovery settings on upgrades.
+        # No SCM configuration is changed, so file rollback restores the prior service.
+        Assert-ExistingAgentService
+        return
+    }
+    # WMI passes PathName as a string directly. PowerShell 5.1's sc.exe native
+    # argument quoting can otherwise strip the quotes around paths with spaces.
+    $created = Invoke-CimMethod -ClassName Win32_Service -MethodName Create -Arguments @{
+        Name = $serviceName
+        DisplayName = 'Patchnest Agent'
+        PathName = $imagePath
+        ServiceType = [byte]16
+        ErrorControl = [byte]1
+        StartMode = 'Automatic'
+        DesktopInteract = $false
+        StartName = 'NT AUTHORITY\LocalService'
+        StartPassword = ''
+    } -ErrorAction Stop
+    if ($created.ReturnValue -ne 0) { throw "Could not create the Patchnest Agent service (Win32 error $($created.ReturnValue))." }
+    $script:serviceCreated = $true
+    Assert-ExistingAgentService
+    & sc.exe description $serviceName 'Patchnest local network discovery agent' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not describe the Patchnest Agent service.' }
+    & sc.exe failure $serviceName 'reset=' '86400' 'actions=' 'restart/90000/restart/90000/restart/90000' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not configure Patchnest Agent recovery.' }
+    & sc.exe failureflag $serviceName '1' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not enable Patchnest Agent recovery after updates.' }
+}
+
+function Start-AgentService {
+    if ((Get-Service -Name $serviceName).Status -ne 'Running') {
+        Start-Service -Name $serviceName -ErrorAction Stop
+    }
+    for ($attempt = 0; $attempt -lt 120; $attempt++) {
+        if ((Get-Service -Name $serviceName).Status -eq 'Running') {
+            Start-Sleep -Seconds 2
+            if ((Get-Service -Name $serviceName).Status -eq 'Running') { return }
+            throw 'The Patchnest Agent service stopped shortly after starting.'
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    throw 'The Patchnest Agent service did not reach the Running state.'
 }
 
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -110,8 +191,6 @@ if ([string]::IsNullOrWhiteSpace($BinaryPath)) {
     $BinaryPath = Read-Host 'Path to patchnest-agent-windows binary'
 }
 $sourceBinary = (Resolve-Path -LiteralPath $BinaryPath).Path
-$sourceRunner = Join-Path $PSScriptRoot 'run-windows.ps1'
-if (-not (Test-Path -LiteralPath $sourceRunner)) { throw 'run-windows.ps1 must be beside install-windows.ps1.' }
 
 $existingConfig = $null
 if (Test-Path -LiteralPath $configPath) {
@@ -183,19 +262,27 @@ if ($needsRegistration -and [string]::IsNullOrWhiteSpace($bootstrap)) {
 }
 
 New-Item -ItemType Directory -Force -Path $installDir, $dataDir, $binDir | Out-Null
-$hadTask = [bool](Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)
+$hadService = [bool](Get-Service -Name $serviceName -ErrorAction SilentlyContinue)
+$hadTask = [bool](Get-ScheduledTask -TaskName $legacyTaskName -ErrorAction SilentlyContinue)
+$hadServiceRunning = $hadService -and (Get-Service -Name $serviceName).Status -eq 'Running'
+$hadTaskRunning = $hadTask -and (Get-ScheduledTask -TaskName $legacyTaskName).State -eq 'Running'
+$serviceCreated = $false
 $configBackup = "$configPath.install-backup"
 $stateBackup = "$statePath.install-backup"
 $binaryBackup = "$installBinary.install-backup"
 $backupsCreated = $false
 try {
-    $null = Stop-AgentTask
+    if ($hadService) { Assert-ExistingAgentService }
+    Wait-ForUpdateMarker
+    Stop-AgentService
+    Stop-LegacyTask
+    Stop-LeftoverAgentProcess
+    Wait-ForUpdateMarker
     if (Test-Path $configPath) { Copy-Item -LiteralPath $configPath -Destination $configBackup -Force }
     if (Test-Path $statePath) { Copy-Item -LiteralPath $statePath -Destination $stateBackup -Force }
     if (Test-Path $installBinary) { Copy-Item -LiteralPath $installBinary -Destination $binaryBackup -Force }
     $backupsCreated = $true
     if ($sourceBinary -ne $installBinary) { Copy-Item -LiteralPath $sourceBinary -Destination $installBinary -Force }
-    if ($sourceRunner -ne $runnerPath) { Copy-Item -LiteralPath $sourceRunner -Destination $runnerPath -Force }
     # Keep advanced discovery and scan settings when reinstalling. The Go
     # decoder rejects unknown fields, so only carry forward supported keys.
     $config = [ordered]@{}
@@ -219,7 +306,7 @@ try {
     if ($needsRegistration) {
         $env:PATCHNEST_BOOTSTRAP_KEY = $bootstrap
         $previousInstallType = $env:PATCHNEST_INSTALL_TYPE
-        $env:PATCHNEST_INSTALL_TYPE = 'windows-task'
+        $env:PATCHNEST_INSTALL_TYPE = 'windows-service'
         try {
             & $installBinary -config $configPath -register-only
             if ($LASTEXITCODE -ne 0) { throw 'Agent enrollment failed. Check the server URL, CIDRs, and site enrollment key.' }
@@ -229,25 +316,25 @@ try {
             else { Remove-Item Env:PATCHNEST_INSTALL_TYPE -ErrorAction SilentlyContinue }
         }
     }
-    $actionArgument = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -AgentBinary "{1}" -ConfigPath "{2}"' -f $runnerPath, $installBinary, $configPath
-    $windowsPowerShell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $action = New-ScheduledTaskAction -Execute $windowsPowerShell -Argument $actionArgument
-    $trigger = New-ScheduledTaskTrigger -AtStartup
-    $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\LOCAL SERVICE' -LogonType ServiceAccount
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -MultipleInstances IgnoreNew
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $taskPrincipal -Settings $settings -Force | Out-Null
-    Start-ScheduledTask -TaskName $taskName
+    Configure-AgentService
+    Start-AgentService
+    if ($hadTask) { Unregister-ScheduledTask -TaskName $legacyTaskName -Confirm:$false }
+    if (Test-Path -LiteralPath $runnerPath) { Remove-Item -LiteralPath $runnerPath -Force -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath $configBackup, $stateBackup, $binaryBackup -Force -ErrorAction SilentlyContinue
-    Write-Host "Patchnest Agent installed. Task Scheduler runs '$taskName' as Local Service."
+    Write-Host "Patchnest Agent installed. The '$serviceName' Windows service is running."
     Write-Host "Configured networks: $($Networks -join ', ')"
     Write-Host "Web updates: $Updates"
 } catch {
+    try { Stop-AgentService } catch { }
+    try { Stop-LeftoverAgentProcess } catch { }
+    if ($serviceCreated) { & sc.exe delete $serviceName | Out-Null }
     if ($backupsCreated) {
         if (Test-Path $configBackup) { Copy-Item -LiteralPath $configBackup -Destination $configPath -Force }
         if (Test-Path $stateBackup) { Copy-Item -LiteralPath $stateBackup -Destination $statePath -Force }
         if (Test-Path $binaryBackup) { Copy-Item -LiteralPath $binaryBackup -Destination $installBinary -Force }
     }
-    if ($hadTask) { Start-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue }
+    if ($hadServiceRunning) { Start-Service -Name $serviceName -ErrorAction SilentlyContinue }
+    if ($hadTaskRunning) { Start-ScheduledTask -TaskName $legacyTaskName -ErrorAction SilentlyContinue }
     throw
 } finally {
     $bootstrap = $null

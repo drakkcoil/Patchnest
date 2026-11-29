@@ -20,9 +20,93 @@ import (
 
 const windowsUpdateMarker = ".updating"
 
+// SCM may launch the old image before a detached update helper has released
+// the marker. Let that service instance wait, then exit through recovery so
+// the next instance starts from the installed (or restored) executable.
+func waitForWindowsUpdate(ctx context.Context, configPath string) (bool, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return false, fmt.Errorf("locate running Windows agent: %w", err)
+	}
+	marker := filepath.Join(filepath.Dir(executable), windowsUpdateMarker)
+	result := filepath.Join(filepath.Dir(configPath), "update-result.json")
+	return waitForWindowsUpdateMarker(ctx, marker, result, 90*time.Second)
+}
+
+func waitForWindowsUpdateMarker(ctx context.Context, markerPath, resultPath string, limit time.Duration) (bool, error) {
+	if _, err := os.Stat(markerPath); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return true, fmt.Errorf("check Windows update marker: %w", err)
+	}
+	ticker := time.NewTicker(250 * time.Millisecond)
+	timeout := time.NewTimer(limit)
+	defer ticker.Stop()
+	defer timeout.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return true, ctx.Err()
+		case <-ticker.C:
+			if _, err := os.Stat(markerPath); errors.Is(err, os.ErrNotExist) {
+				return true, nil
+			} else if err != nil {
+				return true, fmt.Errorf("check Windows update marker: %w", err)
+			}
+		case <-timeout.C:
+			// A crashed helper must not leave the service unable to restart.
+			writeErr := writeWindowsUpdateResult(resultPath,
+				updateResult{State: "failed", Error: "Windows update helper timed out"})
+			removeErr := os.Remove(markerPath)
+			if writeErr != nil {
+				return true, fmt.Errorf("record timed-out Windows update: %w", writeErr)
+			}
+			if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				return true, fmt.Errorf("remove stale Windows update marker: %w", removeErr)
+			}
+			return true, nil
+		}
+	}
+}
+
+// The update helper runs from a copy of the agent executable, so Windows
+// keeps that copy locked until the helper exits. Cleanup is best effort: a
+// still-running helper can be removed on a later service start.
+func cleanupStaleWindowsUpdateHelpers() error {
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locate running Windows agent: %w", err)
+	}
+	return cleanupStaleWindowsUpdateHelpersInDir(filepath.Dir(executable))
+}
+
+func cleanupStaleWindowsUpdateHelpersInDir(binaryDir string) error {
+	marker := filepath.Join(binaryDir, windowsUpdateMarker)
+	if _, err := os.Stat(marker); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("check Windows update marker before helper cleanup: %w", err)
+	}
+	helpers, err := filepath.Glob(filepath.Join(binaryDir, ".patchnest-helper-*.exe"))
+	if err != nil {
+		return fmt.Errorf("find Windows update helpers: %w", err)
+	}
+	for _, helper := range helpers {
+		// An update cannot be initiated by this service until run starts, but
+		// recheck in case another installer has begun an update meanwhile.
+		if _, err := os.Stat(marker); err == nil {
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("check Windows update marker during helper cleanup: %w", err)
+		}
+		_ = os.Remove(helper) // A still-running Windows helper may be locked.
+	}
+	return nil
+}
+
 // Windows cannot replace an executable while it is running. Start a copy of
-// ourselves as a helper; the scheduled-task supervisor keeps running while the
-// agent exits and restarts it after the helper clears the marker.
+// ourselves as a helper. A Windows service exits for SCM recovery; a legacy
+// scheduled-task supervisor can restart its child after the marker clears.
 func applyStagedUpdate(stagedPath, targetPath, configPath, desiredVersion string) error {
 	if filepath.Dir(stagedPath) != filepath.Dir(targetPath) {
 		return errors.New("staged update must share the installed binary directory")
@@ -127,7 +211,7 @@ func checkUpdateVersion(path, wanted string) error {
 
 func performWindowsUpdate(stagedPath, targetPath, wanted string, parentPID int) error {
 	// The parent normally exits immediately. A finite wait also handles a
-	// stalled process without leaving the scheduled task indefinitely blocked.
+	// stalled service process without leaving its update indefinitely blocked.
 	if process, err := syscall.OpenProcess(0x00100000, false, uint32(parentPID)); err == nil {
 		_, _ = syscall.WaitForSingleObject(process, 15_000)
 		_ = syscall.CloseHandle(process)
