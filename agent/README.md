@@ -75,15 +75,37 @@ Authorization: Bearer <agent token>
 
 ## Install on Linux (systemd)
 
-On a systemd host, download `install-linux.sh` from a [Patchnest release](https://github.com/drakkcoil/Patchnest/releases) and run:
+On a systemd host, open **Agents** in Patchnest and use **Download the agent** to save `install-linux.sh`, the binary for your architecture, and `SHA256SUMS`. You can also fetch the installer with `wget`:
 
 ```sh
-sudo ./install-linux.sh
+wget -O install-linux.sh https://github.com/drakkcoil/Patchnest/releases/latest/download/install-linux.sh
+wget -O SHA256SUMS https://github.com/drakkcoil/Patchnest/releases/latest/download/SHA256SUMS
+awk '$2 == "install-linux.sh" { print }' SHA256SUMS | sha256sum -c - && sudo bash ./install-linux.sh
 ```
 
-From a repository checkout, use `sudo ./deploy/install-linux.sh` instead.
+The last command runs the installer only after its checksum matches. The installer then downloads the matching binary and verifies it against `SHA256SUMS`; this guided path needs `curl` and `sha256sum` on the host. On ARM64, it selects the ARM64 binary automatically.
 
-The installer downloads the latest official Linux amd64 or arm64 binary and `SHA256SUMS` over HTTPS, verifies the binary, and prompts for the Patchnest URL, agent name, allowed CIDRs, scan interval, maximum addresses, update check interval, and web-managed update opt-in. It prompts for the site's enrollment key without echoing it, enrolls and reports status immediately, then starts the service. The first network scan runs in the background. For an offline install, pass a local binary and optionally a config: `sudo ./deploy/install-linux.sh ./dist/patchnest-agent-linux-amd64 ./config.json`. Re-running the installer keeps the existing config and enrollment; use `--reconfigure` to edit settings. If the server URL changes, it enrolls with the new server before stopping the existing service.
+For a host with `wget` but no `curl`, download all three assets from one pinned release. Change `v0.4.0` to the version shown on **Agents** when a newer release is available:
+
+```sh
+patchnest_arch="$(uname -m)"
+case "$patchnest_arch" in
+  x86_64) patchnest_arch=amd64 ;;
+  aarch64|arm64) patchnest_arch=arm64 ;;
+  *) echo 'Unsupported Linux architecture' >&2; false ;;
+esac &&
+patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.4.0' &&
+wget -O install-linux.sh "$patchnest_base/install-linux.sh" &&
+wget -O "patchnest-agent-linux-$patchnest_arch" "$patchnest_base/patchnest-agent-linux-$patchnest_arch" &&
+wget -O SHA256SUMS "$patchnest_base/SHA256SUMS" &&
+awk -v binary="patchnest-agent-linux-$patchnest_arch" 'NF == 2 && ($2 == "install-linux.sh" || $2 == binary) { print; seen[$2]++ } END { if (seen["install-linux.sh"] != 1 || seen[binary] != 1) exit 1 }' SHA256SUMS > patchnest-selected.sha256 &&
+sha256sum -c patchnest-selected.sha256 &&
+sudo bash ./install-linux.sh "./patchnest-agent-linux-$patchnest_arch"
+```
+
+The two checksum checks must pass before the installer runs. If you downloaded the same three files from the web app, skip the `wget` lines and run the checksum checks and final install command. Passing a local binary lets the installer run without `curl`. From a repository checkout, use `sudo ./deploy/install-linux.sh` instead.
+
+When no local binary is supplied, the installer downloads the latest official Linux amd64 or arm64 binary and `SHA256SUMS` over HTTPS and verifies the binary. It prompts for the Patchnest URL, agent name, allowed CIDRs, scan interval, maximum addresses, update check interval, and web-managed update opt-in. It prompts for the site's enrollment key without echoing it, enrolls and reports status immediately, then starts the service. The first network scan runs in the background. For an offline install, pass a local binary and optionally a config: `sudo ./deploy/install-linux.sh ./dist/patchnest-agent-linux-amd64 ./config.json`. Re-running the installer keeps the existing config and enrollment; use `--reconfigure` to edit settings. If the server URL changes, it enrolls with the new server before stopping the existing service.
 
 The agent runs as the unprivileged `patchnest-agent` user. Its config is `/etc/patchnest-agent/config.json`, its token is `/var/lib/patchnest-agent/state.json`, and its executable is `/var/lib/patchnest-agent/bin/patchnest-agent`. The binary directory is writable only by the dedicated agent account and root so a verified update can atomically replace the executable; systemd restarts it. The service sets `PATCHNEST_STATE_FILE` to its protected state path even if the copied config contains a relative `state_file`.
 

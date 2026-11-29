@@ -65,7 +65,17 @@ See [API setup](apps/api/README.md) and [agent setup](agent/README.md) for confi
 
 ### Install a network agent
 
-Create the destination site in Patchnest and copy its enrollment key when it is shown. Open the **Agents** page for installer links. On Windows, run the matching `Patchnest-Agent-Setup-amd64.exe` or `Patchnest-Agent-Setup-arm64.exe` from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest). The wizard collects the Patchnest URL, allowed network ranges, agent name, scan interval, and site enrollment key. On Linux, download and run `install-linux.sh` from the same release with `sudo`; it guides you through those settings and installs a systemd service. Deploy an agent on a host at each site whose networks you want to discover.
+Create the destination site in Patchnest and copy its enrollment key when it is shown. Open **Agents** and use the **Download the agent** section to download a Windows installer or the Linux installer and binary for your machine. On Windows, run the matching x64 or ARM64 setup program. Its wizard collects the Patchnest URL, allowed network ranges, agent name, scan interval, and site enrollment key. On Linux, run `install-linux.sh` with `sudo`; it guides you through those settings and installs a systemd service. Deploy an agent on a host at each site whose networks you want to discover.
+
+Linux hosts can also fetch the installer with `wget` from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest):
+
+```sh
+wget -O install-linux.sh https://github.com/drakkcoil/Patchnest/releases/latest/download/install-linux.sh
+wget -O SHA256SUMS https://github.com/drakkcoil/Patchnest/releases/latest/download/SHA256SUMS
+awk '$2 == "install-linux.sh" { print }' SHA256SUMS | sha256sum -c - && sudo bash ./install-linux.sh
+```
+
+The guided installer downloads and verifies the matching agent binary. This path requires `curl` and `sha256sum` on the Linux host. For a host without `curl`, the [agent guide](agent/README.md#install-on-linux-systemd) shows how to fetch the installer, matching binary, and checksums with `wget`, verify both files, and install from the local binary. The same local-binary path works with files downloaded from the web app.
 
 Once enrolled, the Agents page shows reported platform, version, authorized networks, scan interval, and update status. Choose **Automatic updates** or request a specific release there. The installed agent checks periodically and only applies a newer official release when local remote updates are enabled. Release binaries are checked against `SHA256SUMS` before replacement. See [agent setup](agent/README.md) for offline installation, reconfiguration, and service details.
 

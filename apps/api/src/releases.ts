@@ -7,6 +7,7 @@ const requiredAssets = [
   'patchnest-agent-windows-arm64.exe',
   'Patchnest-Agent-Setup-amd64.exe',
   'Patchnest-Agent-Setup-arm64.exe',
+  'install-linux.sh',
   'SHA256SUMS',
 ] as const;
 const stableTag = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;

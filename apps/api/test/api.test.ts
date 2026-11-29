@@ -119,7 +119,8 @@ test('admin token protects inventory while health and agent enrollment stay sepa
 test('agent status and web-managed updates use only complete official releases', async () => {
   const completeAssets = ['patchnest-agent-linux-amd64', 'patchnest-agent-linux-arm64',
     'patchnest-agent-windows-amd64.exe', 'patchnest-agent-windows-arm64.exe',
-    'Patchnest-Agent-Setup-amd64.exe', 'Patchnest-Agent-Setup-arm64.exe', 'SHA256SUMS'];
+    'Patchnest-Agent-Setup-amd64.exe', 'Patchnest-Agent-Setup-arm64.exe',
+    'install-linux.sh', 'SHA256SUMS'];
   const release = (tag: string, assets = completeAssets, prerelease = false) => ({
     tag_name: tag, draft: false, prerelease, published_at: '2026-11-28T10:00:00Z',
     assets: assets.map((name) => ({ name, state: 'uploaded' })),
@@ -127,9 +128,12 @@ test('agent status and web-managed updates use only complete official releases',
   const listed = parseOfficialAgentReleases([
     release('v0.3.0', completeAssets.slice(0, -1)),
     release('v0.3.1', completeAssets, true),
+    release('v0.4.1', completeAssets.filter((asset) => asset !== 'install-linux.sh')),
     release('v0.4.0'), release('v0.2.9'), release('v0.4.0-rc.1'),
   ]);
   assert.deepEqual(listed.map((item) => item.version), ['0.4.0', '0.2.9']);
+  assert.equal(listed[0].assets['install-linux.sh'],
+    'https://github.com/drakkcoil/Patchnest/releases/download/v0.4.0/install-linux.sh');
   assert.equal(listed[0].assets['SHA256SUMS'],
     'https://github.com/drakkcoil/Patchnest/releases/download/v0.4.0/SHA256SUMS');
 
