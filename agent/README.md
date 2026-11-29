@@ -53,7 +53,7 @@ The API contract is:
 ```text
 POST /api/agents/register
 X-Bootstrap-Key: <site enrollment key>
-{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.5.2"}
+{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.5.3"}
 {"agentId":"...","token":"...","siteId":"...","siteName":"Toronto","tenantId":"..."}
 
 GET /api/agents/<agentId>/config
@@ -66,11 +66,11 @@ Authorization: Bearer <agent token>
 
 POST /api/agents/<agentId>/status
 Authorization: Bearer <agent token>
-{"version":"0.5.2","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","totalAuthorizedHosts":254,"maxHosts":1024,"updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
+{"version":"0.5.3","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","totalAuthorizedHosts":254,"maxHosts":1024,"updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
 
 GET /api/agents/<agentId>/update
 Authorization: Bearer <agent token>
-{"desiredVersion":"0.5.2"}
+{"desiredVersion":"0.5.3"}
 ```
 
 ## Install on Linux (systemd)
@@ -85,7 +85,7 @@ awk '$2 == "install-linux.sh" { print }' SHA256SUMS | sha256sum -c - && sudo bas
 
 The last command runs the installer only after its checksum matches. The installer then downloads the matching binary and project license, verifies both against `SHA256SUMS`, and installs a license copy under `/usr/share/doc/patchnest-agent/`; this guided path needs `curl` and `sha256sum` on the host. On ARM64, it selects the ARM64 binary automatically.
 
-For a host with `wget` but no `curl`, download the installer, binary, license, and checksums from one pinned release. Change `v0.5.2` to the version shown on **Agents** when a newer release is available:
+For a host with `wget` but no `curl`, download the installer, binary, license, and checksums from one pinned release. Change `v0.5.3` to the version shown on **Agents** when a newer release is available:
 
 ```sh
 patchnest_arch="$(uname -m)"
@@ -94,7 +94,7 @@ case "$patchnest_arch" in
   aarch64|arm64) patchnest_arch=arm64 ;;
   *) echo 'Unsupported Linux architecture' >&2; false ;;
 esac &&
-patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.5.2' &&
+patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.5.3' &&
 wget -O install-linux.sh "$patchnest_base/install-linux.sh" &&
 wget -O "patchnest-agent-linux-$patchnest_arch" "$patchnest_base/patchnest-agent-linux-$patchnest_arch" &&
 wget -O LICENSE "$patchnest_base/LICENSE" &&
@@ -115,6 +115,8 @@ The agent runs as the unprivileged `patchnest-agent` user. Its config is `/etc/p
 Download `Patchnest-Agent-Setup-amd64.exe` (x64) or `Patchnest-Agent-Setup-arm64.exe` (Windows on ARM) from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest). Run the setup program as an administrator. Its wizard collects the HTTPS server URL, an optional private CA PEM file (choose it with **Browse** or enter its path), allowed CIDRs or inclusive IPv4 ranges, agent name, scan interval, and site enrollment key, and lets you enable web-managed updates. It copies a selected CA certificate to the protected agent data directory. It installs `PatchnestAgent` as an automatically starting Windows service under Local Service, reports status immediately, and starts the first scan in the background. Re-running setup can preserve the existing registration and settings or reconfigure the agent. Windows lists the uninstaller in Installed Apps; it can keep or remove registration data.
 
 If the first enrollment fails, rerun setup with the corrected HTTPS URL and the site enrollment key. The wizard treats a saved configuration without registration state as unfinished, so it uses the new entries. For an enrolled agent, **Keep existing settings** preserves the scan scope, budget, name, interval, and update preference, while a newly entered server URL or selected PEM certificate replaces its saved value. Changing the server URL requires the site's enrollment key for a new registration. Setup reports the effective URL before enrollment so you can catch a wrong address in the installation log.
+
+Installer 0.5.2 can show **Installation Aborted** even after its log says the Windows service is running. The service may already be active, but setup stopped before writing the uninstaller and Installed Apps entry. Check the agent in Patchnest or run `Get-Service PatchnestAgent`, then rerun installer 0.5.3 to complete Windows registration.
 
 For an offline or scripted installation, build or download the matching agent `.exe` and keep `install-windows.ps1` and `LICENSE` beside it. In an elevated PowerShell window:
 

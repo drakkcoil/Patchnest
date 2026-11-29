@@ -74,6 +74,8 @@ Create the destination site in Patchnest and copy its enrollment key when it is 
 
 If Windows enrollment fails because the server address was mistyped, rerun setup with the correct HTTPS URL and the site's enrollment key. An unfinished installation is reconfigured rather than treated as an enrolled agent. For an existing enrolled agent, entering a new server URL or selecting a new PEM certificate updates that setting while other saved settings stay in place; a server change requires the site key to enroll with the new address.
 
+Windows installer 0.5.2 can show **Installation Aborted** after its log says the agent is installed and the Windows service is running. The service may be active, but setup stopped before writing the uninstaller and Installed Apps entry. Check the service or agent status, then rerun installer 0.5.3 to finish Windows registration.
+
 Linux hosts can also fetch the installer with `wget` from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest):
 
 ```sh

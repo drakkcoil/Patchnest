@@ -58,7 +58,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             export PATCHNEST_AGENT_VERSION="${GITHUB_REF_NAME#v}"
           else
-            export PATCHNEST_AGENT_VERSION="0.5.2-dev.${GITHUB_SHA::7}"
+            export PATCHNEST_AGENT_VERSION="0.5.3-dev.${GITHUB_SHA::7}"
           fi
           ./build.sh
           (cd dist && sha256sum patchnest-agent-* > SHA256SUMS)
@@ -85,7 +85,7 @@ jobs:
       - name: Validate Windows installer scripts
         shell: pwsh
         run: |
-          foreach ($path in @('agent/deploy/install-windows.ps1', 'agent/deploy/uninstall-windows.ps1', 'agent/deploy/test-windows-service.ps1')) {
+          foreach ($path in @('agent/deploy/install-windows.ps1', 'agent/deploy/uninstall-windows.ps1', 'agent/deploy/test-windows-service.ps1', 'agent/deploy/test-windows-installer.ps1')) {
             $tokens = $null
             $parseErrors = $null
             [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $path).Path, [ref]$tokens, [ref]$parseErrors) | Out-Null
@@ -100,12 +100,15 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $version = $env:GITHUB_REF_NAME.Substring(1)
           } else {
-            $version = '0.5.2'
+            $version = '0.5.3'
           }
           foreach ($arch in @('amd64', 'arm64')) {
             makensis "/DARCH=$arch" "/DVERSION=$version" agent/deploy/patchnest-agent.nsi
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
+      - name: Smoke test NSIS installer completion
+        shell: powershell
+        run: ./agent/deploy/test-windows-installer.ps1 -InstallerPath ./agent/dist/Patchnest-Agent-Setup-amd64.exe
       - uses: actions/upload-artifact@v7
         with:
           name: patchnest-agent-windows-installers

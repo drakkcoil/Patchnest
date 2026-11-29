@@ -1,5 +1,5 @@
 ; Build from the repository root:
-; makensis /DARCH=amd64 /DVERSION=0.5.2 agent/deploy/patchnest-agent.nsi
+; makensis /DARCH=amd64 /DVERSION=0.5.3 agent/deploy/patchnest-agent.nsi
 !ifndef ARCH
   !error "Pass /DARCH=amd64 or /DARCH=arm64"
 !endif
@@ -57,6 +57,7 @@ Var BootstrapInput
 Var UpdatesInput
 Var KeepInput
 Var NativePowerShell
+Var InstallExitCode
 Var PurgeFlag
 
 Function .onInit
@@ -69,6 +70,17 @@ Function .onInit
   StrCpy $BootstrapKey ""
   StrCpy $UpdatesValue "enabled"
   StrCpy $KeepExisting "0"
+  ; Silent upgrades have no wizard pages to choose Keep existing settings.
+  ; Reuse an enrolled configuration and reject first-time silent installs.
+  IfSilent 0 initDone
+  IfFileExists "$COMMONPROGRAMDATA\Patchnest Agent\config.json" 0 silentNeedsEnrollment
+  IfFileExists "$COMMONPROGRAMDATA\Patchnest Agent\state.json" 0 silentNeedsEnrollment
+  StrCpy $KeepExisting "1"
+  Goto initDone
+silentNeedsEnrollment:
+  SetErrorLevel 1
+  Abort
+initDone:
 FunctionEnd
 
 Function ConnectionPage
@@ -281,10 +293,13 @@ Section "Install"
   ${Else}
     nsExec::ExecToLog '"$NativePowerShell" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$INSTDIR\install-windows.ps1" -BinaryPath "$PLUGINSDIR\patchnest-agent.exe" -FromEnvironment -NoPrompt -Reconfigure'
   ${EndIf}
-  Pop $0
+  ; Preserve the PowerShell result before System::Call overwrites $0 with the
+  ; success flag from clearing the enrollment key.
+  Pop $InstallExitCode
   System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_BOOTSTRAP_KEY", "").r0'
   StrCpy $BootstrapKey ""
-  ${If} $0 != 0
+  ${If} $InstallExitCode != 0
+    SetErrorLevel 1
     MessageBox MB_ICONSTOP "Patchnest Agent setup failed. Review the installation log above, then retry."
     Abort
   ${EndIf}
