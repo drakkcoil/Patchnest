@@ -56,6 +56,15 @@ function Assert-ServerUrl([string]$Value) {
     return $uri.GetLeftPart([UriPartial]::Authority)
 }
 
+function Resolve-KeptSetting([string]$Requested, [string]$Existing, [string]$Placeholder = '') {
+    # The wizard sends placeholders for untouched fields. A real URL or a
+    # selected certificate must win over an existing configuration on retry.
+    if (-not [string]::IsNullOrWhiteSpace($Requested) -and $Requested -ne $Placeholder) {
+        return $Requested
+    }
+    return $Existing
+}
+
 function Parse-Networks([string]$Value) {
     $entries = @(($Value -replace '\s*-\s*', '-') -split '[,;\s]+' | Where-Object { $_ })
     if ($entries.Count -eq 0) {
@@ -340,13 +349,17 @@ if ($existingConfig -and $existingConfig.PSObject.Properties['allow_remote_updat
 }
 $keepExisting = [bool]$KeepExisting
 if ($KeepExisting -and -not $existingConfig) { throw 'No existing Patchnest Agent configuration was found.' }
+if ($KeepExisting -and -not (Test-Path -LiteralPath $statePath)) {
+    throw 'No completed agent enrollment was found. Enter the corrected server URL and site enrollment key to retry setup.'
+}
 if ($existingConfig -and -not $Reconfigure -and -not $NoPrompt) {
     $answer = Read-Host 'Keep existing agent settings? [Y/n]'
     $keepExisting = $answer -notmatch '^[Nn]'
 }
 if ($keepExisting) {
-    $ServerUrl = [string]$existingConfig.server_url
-    $CACertFile = if ($existingConfig.PSObject.Properties['ca_cert_file']) { [string]$existingConfig.ca_cert_file } else { '' }
+    $ServerUrl = Resolve-KeptSetting $ServerUrl ([string]$existingConfig.server_url) 'https://'
+    $existingCACertFile = if ($existingConfig.PSObject.Properties['ca_cert_file']) { [string]$existingConfig.ca_cert_file } else { '' }
+    $CACertFile = Resolve-KeptSetting $CACertFile $existingCACertFile
     $Networks = @($existingConfig.networks)
     $MaxHosts = if ($existingConfig.PSObject.Properties['max_hosts']) { [string]$existingConfig.max_hosts } else { '1024' }
     $Name = [string]$existingConfig.name
@@ -480,6 +493,7 @@ try {
     Write-Host "Install: $installStage"
     [IO.File]::WriteAllText($configPath, ($config | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
     if ($serverChanged -and (Test-Path $statePath)) { Remove-Item -LiteralPath $statePath -Force }
+    Write-Host "Install: connect to Patchnest at $ServerUrl"
 
     $installStage = 'protect agent files'
     Write-Host "Install: $installStage"

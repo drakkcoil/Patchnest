@@ -1,5 +1,5 @@
 ; Build from the repository root:
-; makensis /DARCH=amd64 /DVERSION=0.5.1 agent/deploy/patchnest-agent.nsi
+; makensis /DARCH=amd64 /DVERSION=0.5.2 agent/deploy/patchnest-agent.nsi
 !ifndef ARCH
   !error "Pass /DARCH=amd64 or /DARCH=arm64"
 !endif
@@ -79,7 +79,7 @@ Function ConnectionPage
     Abort
   ${EndIf}
 
-  ${NSD_CreateLabel} 0 0 100% 11u "Patchnest server URL (HTTPS)"
+  ${NSD_CreateLabel} 0 0 100% 11u "Patchnest server URL (HTTPS; enter a new URL to switch servers)"
   Pop $0
   ${NSD_CreateText} 0 12u 100% 12u "$ServerUrl"
   Pop $ServerUrlInput
@@ -94,11 +94,16 @@ Function ConnectionPage
   ${NSD_CreateText} 0 76u 100% 12u "$ScanInterval"
   Pop $ScanIntervalInput
 
-  IfFileExists "$COMMONPROGRAMDATA\Patchnest Agent\config.json" showKeep noKeep
+  ; A failed first install may leave a config but no enrollment. Never offer
+  ; Keep existing settings until both the config and registration are present.
+  IfFileExists "$COMMONPROGRAMDATA\Patchnest Agent\config.json" 0 noKeep
+  IfFileExists "$COMMONPROGRAMDATA\Patchnest Agent\state.json" showKeep noKeep
 showKeep:
-    ${NSD_CreateCheckbox} 0 100u 100% 12u "Keep existing settings (recommended when upgrading)"
+    ${NSD_CreateCheckbox} 0 100u 100% 12u "Keep existing discovery and agent settings"
     Pop $KeepInput
     ${NSD_SetState} $KeepInput 1
+    ${NSD_CreateLabel} 0 116u 100% 25u "A new server URL or certificate still applies. Changing servers requires a new site enrollment key."
+    Pop $0
 noKeep:
   nsDialogs::Show
 FunctionEnd
@@ -108,7 +113,8 @@ Function ConnectionLeave
   ${NSD_GetText} $AgentNameInput $AgentName
   ${NSD_GetText} $ScanIntervalInput $ScanInterval
   StrCpy $KeepExisting "0"
-  IfFileExists "$COMMONPROGRAMDATA\Patchnest Agent\config.json" readKeep afterKeep
+  IfFileExists "$COMMONPROGRAMDATA\Patchnest Agent\config.json" 0 afterKeep
+  IfFileExists "$COMMONPROGRAMDATA\Patchnest Agent\state.json" readKeep afterKeep
 readKeep:
     ${NSD_GetState} $KeepInput $0
     ${If} $0 == 1
@@ -150,6 +156,10 @@ Function TLSPage
   ${NSD_OnClick} $CACertBrowseInput BrowseCACert
   ${NSD_CreateLabel} 0 54u 100% 40u "Leave blank if your server uses a publicly trusted certificate. For a private certificate, select its public PEM certificate file. The installer stores a copy for the Windows service. Never select a private key."
   Pop $0
+  ${If} $KeepExisting == "1"
+    ${NSD_CreateLabel} 0 101u 100% 22u "A selected PEM replaces the saved certificate, even when other settings are kept."
+    Pop $0
+  ${EndIf}
   nsDialogs::Show
 FunctionEnd
 
@@ -206,7 +216,11 @@ Function DiscoveryPage
   ${NSD_CreateCheckbox} 0 91u 100% 12u "Allow verified agent updates from the Patchnest web app"
   Pop $UpdatesInput
   ${NSD_SetState} $UpdatesInput 1
-  ${NSD_CreateLabel} 0 110u 100% 24u "Windows service. Existing registrations can leave the key blank; set switch discovery in Patchnest."
+  ${If} $KeepExisting == "1"
+    ${NSD_CreateLabel} 0 110u 100% 28u "Network and scan fields stay unchanged. Enter a site key if you changed the server URL."
+  ${Else}
+    ${NSD_CreateLabel} 0 110u 100% 24u "Windows service. Existing registrations can leave the key blank; set switch discovery in Patchnest."
+  ${EndIf}
   Pop $0
   nsDialogs::Show
 FunctionEnd

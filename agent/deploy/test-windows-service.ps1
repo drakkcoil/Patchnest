@@ -74,13 +74,26 @@ try {
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
     # Existing registration keeps this test independent of an external API.
     [IO.File]::WriteAllText($configPath, (@{
-        server_url = 'https://127.0.0.1:1'
+        server_url = 'https://patchtest.invalid'
         name = 'Windows CI agent'
         networks = @('127.0.0.1/32')
         scan_interval = '1h'
         state_file = $statePath
         allow_remote_updates = $false
     } | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
+
+    $stage = 'reject keeping an incomplete first installation'
+    Write-Host "SMOKE: $stage"
+    $incompleteRejected = $false
+    try {
+        & $installScript -BinaryPath $BinaryPath -ServerUrl 'https://patchnest.invalid' -KeepExisting -NoPrompt
+    } catch {
+        $incompleteRejected = $_.Exception.Message -like '*No completed agent enrollment was found*'
+    }
+    if (-not $incompleteRejected) { throw 'The installer reused an incomplete installation without registration state.' }
+    $retryConfig = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+    $retryConfig.server_url = 'https://127.0.0.1:1'
+    [IO.File]::WriteAllText($configPath, ($retryConfig | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText($statePath, '{"agentId":"ci-agent","token":"ci-token"}', [Text.UTF8Encoding]::new($false))
 
     $stage = 'validate bounded broad scope without scanning'
@@ -133,6 +146,36 @@ try {
     (Get-Service -Name $serviceName).WaitForStatus([ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30))
     Start-Service -Name $serviceName -ErrorAction Stop
     (Get-Service -Name $serviceName).WaitForStatus([ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(30))
+
+    $stage = 'apply an explicit server URL while keeping other settings'
+    Write-Host "SMOKE: $stage"
+    $originalConfigHash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
+    $originalStateHash = (Get-FileHash -LiteralPath $statePath -Algorithm SHA256).Hash
+    $env:PATCHNEST_BOOTSTRAP_KEY = 'ci-retry-key'
+    $retryError = ''
+    try {
+        & $installScript -BinaryPath $BinaryPath -ServerUrl 'https://127.0.0.1:2' -KeepExisting -NoPrompt
+    } catch { $retryError = $_.Exception.Message }
+    finally { Remove-Item Env:PATCHNEST_BOOTSTRAP_KEY -ErrorAction SilentlyContinue }
+    if ($retryError -notlike '*https://127.0.0.1:2*') {
+        throw "The installer did not attempt the newly entered server URL: $retryError"
+    }
+    if ((Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash -ne $originalConfigHash -or
+        (Get-FileHash -LiteralPath $statePath -Algorithm SHA256).Hash -ne $originalStateHash) {
+        throw 'The installer did not restore registration and configuration after the failed server switch.'
+    }
+    if ((Get-Service -Name $serviceName).Status -ne 'Running') {
+        throw 'The installer did not restart the previous service after the failed server switch.'
+    }
+
+    $stage = 'apply an explicit certificate while keeping other settings'
+    Write-Host "SMOKE: $stage"
+    $missingCertificate = Join-Path $env:TEMP "patchnest-missing-$([guid]::NewGuid().ToString('N')).pem"
+    $certificateRejected = $false
+    try {
+        & $installScript -BinaryPath $BinaryPath -CACertFile $missingCertificate -KeepExisting -NoPrompt
+    } catch { $certificateRejected = $_.Exception.Message -like '*CA certificate file not found*' }
+    if (-not $certificateRejected) { throw 'The installer ignored the newly selected certificate.' }
 
     # A failed upgrade must restore the previous executable and running service.
     $stage = 'attempt invalid binary upgrade'

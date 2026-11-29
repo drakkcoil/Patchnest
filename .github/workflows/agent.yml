@@ -58,7 +58,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             export PATCHNEST_AGENT_VERSION="${GITHUB_REF_NAME#v}"
           else
-            export PATCHNEST_AGENT_VERSION="0.5.1-dev.${GITHUB_SHA::7}"
+            export PATCHNEST_AGENT_VERSION="0.5.2-dev.${GITHUB_SHA::7}"
           fi
           ./build.sh
           (cd dist && sha256sum patchnest-agent-* > SHA256SUMS)
@@ -100,7 +100,7 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $version = $env:GITHUB_REF_NAME.Substring(1)
           } else {
-            $version = '0.5.1'
+            $version = '0.5.2'
           }
           foreach ($arch in @('amd64', 'arm64')) {
             makensis "/DARCH=$arch" "/DVERSION=$version" agent/deploy/patchnest-agent.nsi

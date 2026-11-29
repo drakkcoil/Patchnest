@@ -72,6 +72,8 @@ See [API setup](apps/api/README.md) and [agent setup](agent/README.md) for confi
 
 Create the destination site in Patchnest and copy its enrollment key when it is shown. Open **Agents** and use the **Download the agent** section to download a Windows installer or the Linux installer and binary for your machine. On Windows, run the matching x64 or ARM64 setup program. Its wizard collects the Patchnest URL, allowed network scope, agent name, scan interval, and site enrollment key. Scope entries can mix CIDRs such as `10.1.0.0/16`, inclusive IPv4 ranges such as `10.1.5.10-10.1.5.50`, and individual addresses such as `10.1.5.60`. Large scopes are scanned in rotating batches of up to 1,024 addresses by default. If Patchnest uses its self-signed certificate, download the public certificate from the same page and select its PEM file with the installer's **Browse** control on the **Secure connection** step. On Linux, run `install-linux.sh` with `sudo`; it guides you through those settings and installs a systemd service. Deploy an agent on a host at each site whose networks you want to discover.
 
+If Windows enrollment fails because the server address was mistyped, rerun setup with the correct HTTPS URL and the site's enrollment key. An unfinished installation is reconfigured rather than treated as an enrolled agent. For an existing enrolled agent, entering a new server URL or selecting a new PEM certificate updates that setting while other saved settings stay in place; a server change requires the site key to enroll with the new address.
+
 Linux hosts can also fetch the installer with `wget` from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest):
 
 ```sh

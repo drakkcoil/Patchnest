@@ -543,8 +543,8 @@ async function loadAgentTopology(id) {
 async function loadAgentReleases(force = false) {
   if (state.releasesLoaded && !force) return;
   if (state.demo) {
-    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.5.1/";
-    state.agentReleases = [{ version: "0.5.1", tag: "v0.5.1", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.5.1", assets: {
+    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.5.2/";
+    state.agentReleases = [{ version: "0.5.2", tag: "v0.5.2", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.5.2", assets: {
       "Patchnest-Agent-Setup-amd64.exe": `${base}Patchnest-Agent-Setup-amd64.exe`,
       "Patchnest-Agent-Setup-arm64.exe": `${base}Patchnest-Agent-Setup-arm64.exe`,
       "install-linux.sh": `${base}install-linux.sh`,
