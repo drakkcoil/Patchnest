@@ -175,8 +175,8 @@ $serverChanged = $previousServer -and ($previousServer.TrimEnd('/') -ne $ServerU
 $needsRegistration = -not (Test-Path -LiteralPath $statePath) -or $serverChanged
 $bootstrap = $env:PATCHNEST_BOOTSTRAP_KEY
 if ($needsRegistration -and [string]::IsNullOrWhiteSpace($bootstrap)) {
-    if ($NoPrompt) { throw 'PATCHNEST_BOOTSTRAP_KEY is required for first enrollment.' }
-    $secret = Read-Host 'Patchnest bootstrap key' -AsSecureString
+    if ($NoPrompt) { throw 'A site enrollment key in PATCHNEST_BOOTSTRAP_KEY is required for first enrollment.' }
+    $secret = Read-Host 'Site enrollment key from Patchnest Sites' -AsSecureString
     $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secret)
     try { $bootstrap = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer) }
     finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
@@ -222,7 +222,7 @@ try {
         $env:PATCHNEST_INSTALL_TYPE = 'windows-task'
         try {
             & $installBinary -config $configPath -register-only
-            if ($LASTEXITCODE -ne 0) { throw 'Agent enrollment failed. Check the server URL, CIDRs, and bootstrap key.' }
+            if ($LASTEXITCODE -ne 0) { throw 'Agent enrollment failed. Check the server URL, CIDRs, and site enrollment key.' }
         } finally {
             Remove-Item Env:PATCHNEST_BOOTSTRAP_KEY -ErrorAction SilentlyContinue
             if ($previousInstallType) { $env:PATCHNEST_INSTALL_TYPE = $previousInstallType }

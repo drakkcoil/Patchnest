@@ -35,6 +35,9 @@ type agentStatus struct {
 	Arch string `json:"arch"`
 	Hostname string `json:"hostname"`
 	InstallType string `json:"installType"`
+	SiteID string `json:"siteId,omitempty"`
+	SiteName string `json:"siteName,omitempty"`
+	TenantID string `json:"tenantId,omitempty"`
 	Networks []string `json:"networks"`
 	ScanInterval string `json:"scanInterval"`
 	UpdateCheckInterval string `json:"updateCheckInterval"`
@@ -92,6 +95,11 @@ func statusFor(c config, state, detail string) agentStatus {
 }
 
 func (a *apiClient) reportStatus(ctx context.Context, saved registration, status agentStatus) error {
+	// The API remains authoritative for tenant and site assignment. These values
+	// let it detect stale local state and show the enrolled site in diagnostics.
+	status.SiteID = saved.SiteID
+	status.SiteName = saved.SiteName
+	status.TenantID = saved.TenantID
 	encoded, err := json.Marshal(status)
 	if err != nil { return err }
 	path := "/api/agents/" + url.PathEscape(saved.AgentID) + "/status"

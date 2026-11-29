@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import type { PatchnestDatabase } from '../db.js';
+import { DEFAULT_TENANT_ID, type PatchnestDatabase } from '../db.js';
 import {
   generateRecoveryCodes, generateTotpSecret, hashPassword, hashRecoveryCode,
   openTotpSecret, sealTotpSecret, totpUri, verifyPassword, verifyTotpCode,
@@ -25,6 +25,7 @@ export interface AuthUser {
   username: string;
   email: string | null;
   mfaEnabled: boolean;
+  isPlatformAdmin: boolean;
 }
 
 export interface AuthService {
@@ -144,6 +145,7 @@ function toUser(row: Row): AuthUser {
     displayName: String(row.display_name), username: String(row.username),
     email: row.email === null || row.email === undefined ? null : String(row.email),
     mfaEnabled: Boolean(row.totp_secret_ciphertext),
+    isPlatformAdmin: Boolean(row.is_platform_admin),
   };
 }
 function readEntraProvider(env: NodeJS.ProcessEnv, publicOrigin: string | null): EntraProvider | null {
@@ -169,6 +171,8 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
   const credentialKey = options.credentialKey || undefined;
   const publicOrigin = parsePublicOrigin(options.publicUrl);
   const env = options.env ?? process.env;
+  const tenancyMode = env.PATCHNEST_TENANCY_MODE || 'private';
+  if (!['private', 'managed'].includes(tenancyMode)) fail('PATCHNEST_TENANCY_MODE must be private or managed', 503);
   const ldapConfig = options.ldapConfig === undefined ? readLdapConfig(env) : options.ldapConfig;
   const ldapAuthenticator = options.ldapAuthenticator ?? authenticateLdap;
   const entra = options.entraProvider ?? readEntraProvider(env, publicOrigin);
@@ -302,6 +306,10 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       display_name=excluded.display_name,email=excluded.email`,
       id, provider, subject, username, displayName, email, timestamp);
     const row = get(db, 'SELECT id FROM auth_users WHERE provider = ? AND subject = ?', provider, subject);
+    if (tenancyMode === 'private') {
+      run(db, `INSERT OR IGNORE INTO tenant_memberships (user_id,tenant_id,role,created_at)
+        VALUES (?,?,'owner',?)`, String(row!.id), DEFAULT_TENANT_ID, timestamp);
+    }
     return String(row!.id);
   }
 
@@ -320,8 +328,9 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
     const authenticated = Boolean(user || legacyAllowed(request));
     return {
       methods: { local: !setupRequired(), ldap: Boolean(ldapConfig), entra: Boolean(entra), passkeys: passkeyCount > 0 },
-      setupRequired: setupRequired() && !ldapConfig && !entra,
+      setupRequired: setupRequired() && (tenancyMode === 'managed' || (!ldapConfig && !entra)),
       setupAvailable: setupRequired(), setupTokenRequired: Boolean(adminToken), authenticated, user,
+      inviteJoinAvailable: tenancyMode === 'managed',
     };
   });
   app.get('/api/auth/check', async (request) => {
@@ -350,16 +359,89 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       if (!setupRequired()) fail('Initial setup has already been completed', 403);
       const timestamp = now();
       run(db, `INSERT INTO auth_users
-        (id,provider,subject,username,display_name,email,passkey_user_handle,created_at)
-        VALUES (?,'local',?,?,?,?,?,?)`, userId, folded, username, username, null,
+        (id,provider,subject,username,display_name,email,passkey_user_handle,created_at,is_platform_admin)
+        VALUES (?,'local',?,?,?,?,?,?,1)`, userId, folded, username, username, null,
         createPasskeyUserHandle(), timestamp);
       run(db, 'INSERT INTO local_credentials (user_id,username_fold,password_hash) VALUES (?,?,?)',
         userId, folded, passwordHash);
+      run(db, `INSERT INTO tenant_memberships (user_id,tenant_id,role,created_at)
+        VALUES (?,?,'owner',?)`, userId, DEFAULT_TENANT_ID, timestamp);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
     const user = issueSession(reply, request, userId, 'password');
     reply.code(201);
     return { user };
+  });
+
+  function inviteHash(code: unknown): string {
+    if (typeof code !== 'string' || !/^pninv_[A-Za-z0-9_-]{43}$/.test(code)) {
+      fail('Invitation is invalid or expired', 400);
+    }
+    return createHash('sha256').update(code, 'utf8').digest('hex');
+  }
+  function activeInvite(codeHash: string): Row {
+    const invite = get(db, `SELECT id,tenant_id,role FROM tenant_invites
+      WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?`, codeHash, now());
+    if (!invite) fail('Invitation is invalid or expired', 400);
+    return invite;
+  }
+
+  app.post('/api/auth/invites/accept', async (request) => {
+    const session = requireSession(request);
+    const codeHash = inviteHash(object(request.body).code);
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const invite = activeInvite(codeHash);
+      if (get(db, 'SELECT 1 FROM tenant_memberships WHERE user_id = ? AND tenant_id = ?',
+        session.user.id, String(invite.tenant_id))) fail('You already belong to this workspace', 409);
+      const timestamp = now();
+      run(db, `INSERT INTO tenant_memberships (user_id,tenant_id,role,created_at) VALUES (?,?,?,?)`,
+        session.user.id, String(invite.tenant_id), String(invite.role), timestamp);
+      if (run(db, `UPDATE tenant_invites SET used_at = ?, used_by = ?
+        WHERE id = ? AND used_at IS NULL`, timestamp, session.user.id, String(invite.id)) !== 1) {
+        fail('Invitation is invalid or expired', 400);
+      }
+      db.exec('COMMIT');
+      return { tenantId: invite.tenant_id, role: invite.role };
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  });
+
+  app.post('/api/auth/local/join', async (request, reply) => {
+    if (tenancyMode !== 'managed') fail('Invitations are not enabled for this server', 404);
+    validateOrigin(request, true);
+    const input = object(request.body);
+    const codeHash = inviteHash(input.code);
+    const invite = activeInvite(codeHash);
+    const { username, folded } = localUsername(input.username);
+    const key = rateKey(request, folded, 'join');
+    checkRate(key);
+    const password = string(input.password, 'password', 1024, false);
+    let passwordHash: string;
+    try { passwordHash = await hashPassword(password); }
+    catch { return fail('Password must be 12 to 1024 characters'); }
+    const userId = randomUUID();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const current = activeInvite(codeHash);
+      if (current.id !== invite.id) fail('Invitation is invalid or expired', 400);
+      const timestamp = now();
+      run(db, `INSERT INTO auth_users
+        (id,provider,subject,username,display_name,email,passkey_user_handle,created_at)
+        VALUES (?,'local',?,?,?,?,?,?)`, userId, folded, username, username, null,
+        createPasskeyUserHandle(), timestamp);
+      run(db, 'INSERT INTO local_credentials (user_id,username_fold,password_hash) VALUES (?,?,?)',
+        userId, folded, passwordHash);
+      run(db, `INSERT INTO tenant_memberships (user_id,tenant_id,role,created_at) VALUES (?,?,?,?)`,
+        userId, String(current.tenant_id), String(current.role), timestamp);
+      if (run(db, `UPDATE tenant_invites SET used_at = ?, used_by = ?
+        WHERE id = ? AND used_at IS NULL`, timestamp, userId, String(current.id)) !== 1) {
+        fail('Invitation is invalid or expired', 400);
+      }
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+    clearFailures(key);
+    reply.code(201);
+    return { user: issueSession(reply, request, userId, 'password'), tenantId: invite.tenant_id };
   });
 
   app.post('/api/auth/local/login', async (request, reply) => {
@@ -565,13 +647,10 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
   app.post('/api/auth/local/passkeys/authentication/options', async (request, reply) => {
     validateOrigin(request);
     const rp = passkeyRp(request);
-    const input = request.body === undefined ? {} : object(request.body);
-    let userId: string | undefined;
-    if (input.username !== undefined && input.username !== '') {
-      const { folded } = localUsername(input.username);
-      const row = get(db, `SELECT user_id FROM local_credentials WHERE username_fold = ?`, folded);
-      userId = row ? String(row.user_id) : 'no-such-user';
-    }
+    const input = object(request.body);
+    const { folded } = localUsername(input.username);
+    const row = get(db, `SELECT user_id FROM local_credentials WHERE username_fold = ?`, folded);
+    const userId = row ? String(row.user_id) : 'no-such-user';
     const passkeys = passkeysFor(userId);
     if (!passkeys.length) fail('No passkeys are available for this account', 401);
     const optionsJSON = await beginPasskeyAuthentication({

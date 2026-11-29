@@ -69,13 +69,14 @@ func TestAgentStatusAndUpdateRequestUseBearerToken(t *testing.T) {
 	t.Setenv("PATCHNEST_INSTALL_TYPE", "systemd")
 	c := config{ServerURL: server.URL, Networks: []string{"192.168.1.0/24"}, ScanInterval: "15m", AllowRemoteUpdates: true}
 	client := newAPIClient(server.URL)
-	saved := registration{AgentID: "agent-1", Token: "saved-token"}
+	saved := registration{AgentID: "agent-1", Token: "saved-token", SiteID: "site-1", SiteName: "Toronto", TenantID: "tenant-1"}
 	if err := client.reportStatus(context.Background(), saved, statusFor(c, "idle", "")); err != nil { t.Fatal(err) }
 	desired, err := client.fetchDesiredUpdate(context.Background(), saved)
 	if err != nil || desired != "0.3.1" { t.Fatalf("desired update = %q, %v", desired, err) }
 	mu.Lock()
 	defer mu.Unlock()
-	if posted.Version != version || posted.InstallType != "systemd" || !posted.UpdateEnabled || posted.UpdateCheckInterval != "2m0s" {
+	if posted.Version != version || posted.InstallType != "systemd" || !posted.UpdateEnabled || posted.UpdateCheckInterval != "2m0s" ||
+		posted.SiteID != "site-1" || posted.SiteName != "Toronto" || posted.TenantID != "tenant-1" {
 		t.Fatalf("wrong agent details: %+v", posted)
 	}
 }

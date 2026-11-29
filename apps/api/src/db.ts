@@ -1,9 +1,12 @@
 import { mkdirSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 export type PatchnestDatabase = DatabaseSync;
+export const DEFAULT_TENANT_ID = '00000000-0000-0000-0000-000000000001';
+export const DEFAULT_SITE_ID = '00000000-0000-0000-0000-000000000002';
 export const defaultDatabasePath = resolve(fileURLToPath(new URL('.', import.meta.url)), '../../../data/patchnest.sqlite');
 
 export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultDatabasePath): PatchnestDatabase {
@@ -203,6 +206,47 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
       last_used_at TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_auth_passkeys_user ON auth_passkeys(user_id);
+    CREATE TABLE IF NOT EXISTS tenants (
+      id TEXT PRIMARY KEY,
+      slug TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS sites (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      code TEXT NOT NULL DEFAULT '',
+      location TEXT NOT NULL DEFAULT '',
+      enrollment_key_hash TEXT UNIQUE,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE(tenant_id, name)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_sites_code ON sites(tenant_id, code) WHERE code <> '';
+    CREATE TABLE IF NOT EXISTS tenant_memberships (
+      user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+      tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+      created_at TEXT NOT NULL,
+      PRIMARY KEY(user_id, tenant_id)
+    );
+    CREATE TABLE IF NOT EXISTS tenant_invites (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      code_hash TEXT NOT NULL UNIQUE,
+      role TEXT NOT NULL CHECK (role IN ('owner', 'member')),
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      used_by TEXT REFERENCES auth_users(id) ON DELETE SET NULL,
+      created_by TEXT REFERENCES auth_users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_tenant_invites_tenant ON tenant_invites(tenant_id, expires_at);
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      name TEXT PRIMARY KEY,
+      applied_at TEXT NOT NULL
+    );
   `);
   const rackColumns = db.prepare('PRAGMA table_info(racks)').all() as Array<{ name: string }>;
   const agentColumns = db.prepare('PRAGMA table_info(agents)').all() as Array<{ name: string }>;
@@ -239,5 +283,121 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
   if (!runColumns.some((column) => column.name === 'switch_count')) {
     db.exec('ALTER TABLE agent_runs ADD COLUMN switch_count INTEGER NOT NULL DEFAULT 0');
   }
+  const tenancyMigrated = db.prepare("SELECT 1 FROM schema_migrations WHERE name = 'tenancy-v1'").get();
+  if (!tenancyMigrated) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const timestamp = new Date().toISOString();
+      db.prepare('INSERT OR IGNORE INTO tenants (id,slug,name,created_at) VALUES (?,?,?,?)')
+        .run(DEFAULT_TENANT_ID, 'default', 'Primary workspace', timestamp);
+      db.prepare(`INSERT OR IGNORE INTO sites
+        (id,tenant_id,name,code,location,created_at,updated_at) VALUES (?,?,?,?,?,?,?)`)
+        .run(DEFAULT_SITE_ID, DEFAULT_TENANT_ID, 'Main site', 'main', '', timestamp, timestamp);
+      for (const table of ['racks', 'devices', 'cables', 'vlans', 'service_logs', 'agents']) {
+        const columns = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+        if (!columns.some((column) => column.name === 'tenant_id')) {
+          db.exec(`ALTER TABLE ${table} ADD COLUMN tenant_id TEXT NOT NULL DEFAULT '${DEFAULT_TENANT_ID}'`);
+        }
+        if (!columns.some((column) => column.name === 'site_id')) {
+          db.exec(`ALTER TABLE ${table} ADD COLUMN site_id TEXT NOT NULL DEFAULT '${DEFAULT_SITE_ID}'`);
+        }
+      }
+      const userColumns = db.prepare('PRAGMA table_info(auth_users)').all() as Array<{ name: string }>;
+      if (!userColumns.some((column) => column.name === 'is_platform_admin')) {
+        db.exec('ALTER TABLE auth_users ADD COLUMN is_platform_admin INTEGER NOT NULL DEFAULT 0');
+      }
+      const legacySiteNames = db.prepare(`SELECT DISTINCT TRIM(site) AS name FROM racks WHERE TRIM(site) <> ''
+        UNION SELECT DISTINCT TRIM(site) AS name FROM vlans WHERE TRIM(site) <> ''`).all() as Array<{ name: string }>;
+      if (legacySiteNames.some(({ name }) => name.toLowerCase() === 'main site')) {
+        const names = new Set(legacySiteNames.map(({ name }) => name.toLowerCase()));
+        let defaultName = 'Main site (unassigned)';
+        let suffix = 2;
+        while (names.has(defaultName.toLowerCase())) defaultName = `Main site (unassigned ${suffix++})`;
+        db.prepare('UPDATE sites SET name = ? WHERE id = ?').run(defaultName, DEFAULT_SITE_ID);
+      }
+      for (const { name } of legacySiteNames) {
+        let site = db.prepare('SELECT id FROM sites WHERE tenant_id = ? AND name = ? COLLATE NOCASE')
+          .get(DEFAULT_TENANT_ID, name) as { id: string } | undefined;
+        if (!site) {
+          const siteId = randomUUID();
+          db.prepare(`INSERT INTO sites
+            (id,tenant_id,name,code,location,created_at,updated_at) VALUES (?,?,?,?,?,?,?)`)
+            .run(siteId, DEFAULT_TENANT_ID, name, '', '', timestamp, timestamp);
+          site = { id: siteId };
+        }
+        db.prepare('UPDATE racks SET site_id = ? WHERE TRIM(site) = ?').run(site.id, name);
+        db.prepare('UPDATE vlans SET site_id = ? WHERE TRIM(site) = ?').run(site.id, name);
+      }
+      db.exec(`
+        UPDATE devices SET site_id = COALESCE(
+          (SELECT r.site_id FROM racks r WHERE r.id = devices.rack_id),
+          (SELECT a.site_id FROM agents a WHERE a.id = devices.agent_id),
+          (SELECT v.site_id FROM vlans v WHERE v.id = devices.vlan_id), site_id);
+        UPDATE cables SET site_id = COALESCE(
+          (SELECT d.site_id FROM devices d WHERE d.id = cables.from_device_id), site_id);
+        UPDATE service_logs SET site_id = COALESCE(
+          (SELECT d.site_id FROM devices d WHERE d.id = service_logs.device_id), site_id);
+      `);
+      const firstLocal = db.prepare(`SELECT u.id FROM auth_users u
+        JOIN local_credentials c ON c.user_id = u.id ORDER BY u.created_at LIMIT 1`).get() as { id: string } | undefined;
+      if (firstLocal) db.prepare('UPDATE auth_users SET is_platform_admin = 1 WHERE id = ?').run(firstLocal.id);
+      db.prepare(`INSERT OR IGNORE INTO tenant_memberships (user_id,tenant_id,role,created_at)
+        SELECT id, ?, 'owner', ? FROM auth_users`).run(DEFAULT_TENANT_ID, timestamp);
+      db.prepare('INSERT INTO schema_migrations (name,applied_at) VALUES (?,?)').run('tenancy-v1', timestamp);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      db.close();
+      throw error;
+    }
+  }
+  for (const table of ['racks', 'devices', 'cables', 'vlans', 'service_logs', 'agents']) {
+    db.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_tenant_site ON ${table}(tenant_id, site_id)`);
+    for (const action of ['INSERT', 'UPDATE']) {
+      db.exec(`CREATE TRIGGER IF NOT EXISTS trg_${table}_${action.toLowerCase()}_site
+        BEFORE ${action} ON ${table}
+        WHEN NOT EXISTS (SELECT 1 FROM sites WHERE id = NEW.site_id AND tenant_id = NEW.tenant_id)
+        BEGIN SELECT RAISE(ABORT, 'site does not belong to tenant'); END`);
+    }
+  }
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_sites_name_nocase ON sites(tenant_id, name COLLATE NOCASE)');
+  for (const action of ['INSERT', 'UPDATE']) {
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS trg_devices_${action.toLowerCase()}_references
+      BEFORE ${action} ON devices
+      WHEN (NEW.rack_id IS NOT NULL AND NOT EXISTS
+          (SELECT 1 FROM racks WHERE id = NEW.rack_id AND tenant_id = NEW.tenant_id AND site_id = NEW.site_id))
+        OR (NEW.vlan_id IS NOT NULL AND NOT EXISTS
+          (SELECT 1 FROM vlans WHERE id = NEW.vlan_id AND tenant_id = NEW.tenant_id))
+        OR (NEW.agent_id IS NOT NULL AND NOT EXISTS
+          (SELECT 1 FROM agents WHERE id = NEW.agent_id AND tenant_id = NEW.tenant_id AND site_id = NEW.site_id))
+      BEGIN SELECT RAISE(ABORT, 'device reference crosses a site or tenant'); END;
+      CREATE TRIGGER IF NOT EXISTS trg_cables_${action.toLowerCase()}_references
+      BEFORE ${action} ON cables
+      WHEN NOT EXISTS (SELECT 1 FROM devices WHERE id = NEW.from_device_id
+          AND tenant_id = NEW.tenant_id AND site_id = NEW.site_id)
+        OR NOT EXISTS (SELECT 1 FROM devices WHERE id = NEW.to_device_id
+          AND tenant_id = NEW.tenant_id AND site_id = NEW.site_id)
+      BEGIN SELECT RAISE(ABORT, 'cable endpoint crosses a site or tenant'); END;
+      CREATE TRIGGER IF NOT EXISTS trg_service_logs_${action.toLowerCase()}_references
+      BEFORE ${action} ON service_logs
+      WHEN NOT EXISTS (SELECT 1 FROM devices WHERE id = NEW.device_id
+          AND tenant_id = NEW.tenant_id AND site_id = NEW.site_id)
+      BEGIN SELECT RAISE(ABORT, 'service log device crosses a site or tenant'); END;
+    `);
+  }
+  db.exec(`
+    CREATE TRIGGER IF NOT EXISTS trg_sites_no_tenant_move BEFORE UPDATE OF tenant_id ON sites
+    WHEN OLD.tenant_id <> NEW.tenant_id
+    BEGIN SELECT RAISE(ABORT, 'site cannot move between tenants'); END;
+    CREATE TRIGGER IF NOT EXISTS trg_sites_no_delete_with_data BEFORE DELETE ON sites
+    WHEN EXISTS (SELECT 1 FROM racks WHERE site_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM devices WHERE site_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM cables WHERE site_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM vlans WHERE site_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM service_logs WHERE site_id = OLD.id)
+      OR EXISTS (SELECT 1 FROM agents WHERE site_id = OLD.id)
+    BEGIN SELECT RAISE(ABORT, 'site contains inventory or agents'); END;
+  `);
   return db;
 }

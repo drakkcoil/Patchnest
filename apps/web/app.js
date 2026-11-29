@@ -282,7 +282,7 @@ const demoData = () => {
       os: "linux",
       platform: "linux",
       arch: "amd64",
-      version: "0.3.0",
+      version: "0.4.0",
       installType: "systemd",
       networks: ["192.168.1.0/24", "192.168.20.0/24"],
       scanInterval: "15m",
@@ -345,6 +345,12 @@ const state = {
   authUser: null,
   authView: "login",
   authMethod: "local",
+  tenancy: null,
+  selectedTenantId: null,
+  selectedSiteId: "all",
+  tenantVlans: [],
+  siteLoading: false,
+  noWorkspaceAccess: false,
   passkeys: [],
   securityLoading: false,
   search: "",
@@ -372,15 +378,19 @@ const navPrimary = [
   ["cables", "cable", "Cables"],
   ["network", "network", "Network"],
   ["agents", "agent", "Agents"],
+  ["sites", "location", "Sites"],
 ];
 async function api(path, options = {}) {
+  const { tenantScoped = true, tenantId, ...fetchOptions } = options;
+  const activeTenant = tenantId || (tenantScoped ? state.selectedTenantId : null);
   const response = await fetch(`${API_BASE}${path}`, {
-    ...options,
+    ...fetchOptions,
     credentials: API_BASE ? "include" : "same-origin",
     cache: "no-store",
     headers: {
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
-      ...(options.headers || {}),
+      ...(fetchOptions.body ? { "Content-Type": "application/json" } : {}),
+      ...(activeTenant ? { "X-Patchnest-Tenant-ID": activeTenant } : {}),
+      ...(fetchOptions.headers || {}),
     },
   });
   if (!response.ok) {
@@ -438,8 +448,8 @@ async function loadAgentTopology(id) {
 async function loadAgentReleases(force = false) {
   if (state.releasesLoaded && !force) return;
   if (state.demo) {
-    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.3.0/";
-    state.agentReleases = [{ version: "0.3.0", tag: "v0.3.0", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.3.0", assets: {
+    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.4.0/";
+    state.agentReleases = [{ version: "0.4.0", tag: "v0.4.0", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.4.0", assets: {
       "Patchnest-Agent-Setup-amd64.exe": `${base}Patchnest-Agent-Setup-amd64.exe`,
       "Patchnest-Agent-Setup-arm64.exe": `${base}Patchnest-Agent-Setup-arm64.exe`,
       "install-linux.sh": `${base}install-linux.sh`,
@@ -463,6 +473,35 @@ async function loadAgentReleases(force = false) {
     render();
   }
 }
+function siteQuery() {
+  return state.selectedSiteId && state.selectedSiteId !== "all"
+    ? `?siteId=${encodeURIComponent(state.selectedSiteId)}`
+    : "";
+}
+function siteName(id) {
+  return state.tenancy?.sites?.find((site) => site.id === id)?.name || "Unassigned site";
+}
+function activeSite() {
+  return state.tenancy?.sites?.find((site) => site.id === state.selectedSiteId) || null;
+}
+async function loadTenancy() {
+  const first = await api("/api/tenancy/context", { tenantScoped: false });
+  const tenants = first.tenants || (first.tenant ? [first.tenant] : []);
+  const preferred = state.selectedTenantId || localStorage.getItem("patchnest_tenant_id");
+  const selected = tenants.some((tenant) => tenant.id === preferred)
+    ? preferred : first.tenant?.id || tenants[0]?.id || null;
+  const context = selected && selected !== first.tenant?.id
+    ? await api("/api/tenancy/context", { tenantId: selected }) : first;
+  state.tenancy = context;
+  state.selectedTenantId = selected;
+  if (selected) localStorage.setItem("patchnest_tenant_id", selected);
+  const savedSite = selected ? localStorage.getItem(`patchnest_site_${selected}`) : null;
+  if (!context.sites?.some((site) => site.id === state.selectedSiteId)) {
+    state.selectedSiteId = context.sites?.some((site) => site.id === savedSite) ? savedSite : "all";
+  }
+  state.noWorkspaceAccess = context.mode === "managed" && !context.tenant;
+  return context;
+}
 async function loadAll(silent = false) {
   if (!silent) {
     state.loading = true;
@@ -471,6 +510,13 @@ async function loadAll(silent = false) {
   try {
     const auth = await api("/api/auth/check");
     state.authUser = auth.user || null;
+    const context = await loadTenancy();
+    if (context.mode === "managed" && !context.tenant) {
+      state.demo = false;
+      state.apiError = false;
+      state.needsAuth = false;
+      return;
+    }
     const keys = [
       "summary",
       "devices",
@@ -480,7 +526,7 @@ async function loadAll(silent = false) {
       "agents",
       "service-logs",
     ];
-    const results = await Promise.all(keys.map((k) => api(`/api/${k}`)));
+    const results = await Promise.all(keys.map((k) => api(`/api/${k}${siteQuery()}`)));
     const data = {};
     keys.forEach(
       (key, i) =>
@@ -488,6 +534,8 @@ async function loadAll(silent = false) {
     );
     data.serviceLogs = data["service-logs"];
     delete data["service-logs"];
+    state.tenantVlans = state.selectedSiteId === "all"
+      ? data.vlans : (await api("/api/vlans")).items || [];
     state.data = data;
     state.demo = false;
     state.apiError = false;
@@ -504,6 +552,9 @@ async function loadAll(silent = false) {
       state.demo = false;
       state.apiError = false;
       state.authUser = null;
+      state.tenancy = null;
+      state.selectedTenantId = null;
+      state.noWorkspaceAccess = false;
       try {
         state.authOptions = await api("/api/auth/options");
         state.authView = state.authOptions.setupRequired ? "setup" : "login";
@@ -513,6 +564,23 @@ async function loadAll(silent = false) {
       }
     } else if (!silent || !state.demo) {
       state.data = demoData();
+      state.tenantVlans = state.data.vlans;
+      for (const key of ["racks", "devices", "cables", "vlans", "agents", "serviceLogs"]) {
+        for (const item of state.data[key] || []) {
+          item.siteId ||= "demo-main";
+          item.siteName ||= "Home lab";
+        }
+      }
+      state.tenancy = {
+        mode: "private",
+        tenant: { id: "demo", name: "Preview workspace" },
+        tenants: [{ id: "demo", name: "Preview workspace", role: "owner" }],
+        sites: [{ id: "demo-main", name: "Home lab", location: "Main site", agentCount: state.data.agents.length, deviceCount: state.data.devices.length }],
+        canCreateTenant: false,
+      };
+      state.selectedTenantId = "demo";
+      state.selectedSiteId = "all";
+      state.noWorkspaceAccess = false;
       state.demo = true;
       state.apiError = true;
       state.needsAuth = false;
@@ -523,9 +591,9 @@ async function loadAll(silent = false) {
   } finally {
     state.loading = false;
     render();
-    if (state.page === "agents" && state.selectedAgentId)
+    if (!state.noWorkspaceAccess && state.page === "agents" && state.selectedAgentId)
       void loadAgentTopology(state.selectedAgentId);
-    if (state.page === "agents") void loadAgentReleases(true);
+    if (!state.noWorkspaceAccess && state.page === "agents") void loadAgentReleases(true);
   }
 }
 const statusLabel = (s) =>
@@ -559,34 +627,58 @@ function empty(title, body, action = "", icon = "cube") {
 function pageHeader(kicker, title, subtitle, actions = "") {
   return `<div class="page-head"><div><p class="eyebrow">${esc(kicker)}</p><h1 class="page-title">${esc(title)}</h1><p class="page-subtitle">${esc(subtitle)}</p></div><div class="head-actions">${actions}</div></div>`;
 }
+function renderTenantControl() {
+  const context = state.tenancy;
+  if (!context || context.mode !== "managed") return "";
+  const tenants = context.tenants || [];
+  return `<div class="tenant-control"><label for="tenant-select">TENANT</label><div class="tenant-select-wrap">${svg("location", 18)}<select id="tenant-select" aria-label="Select tenant">${tenants.map((tenant) => `<option value="${esc(tenant.id)}" ${tenant.id === state.selectedTenantId ? "selected" : ""}>${esc(tenant.name)}</option>`).join("")}</select>${svg("down", 15)}</div>${context.canCreateTenant ? `<button type="button" class="tenant-add" data-action="new-tenant">${svg("plus", 15)} New tenant</button>` : ""}</div>`;
+}
+function renderSiteFilter() {
+  const sites = state.tenancy?.sites || [];
+  if (!sites.length) return "";
+  return `<label class="site-filter" for="site-filter"><span>${svg("location", 16)} Site</span><select id="site-filter" aria-label="Filter by site"><option value="all" ${state.selectedSiteId === "all" ? "selected" : ""}>All sites</option>${sites.map((site) => `<option value="${esc(site.id)}" ${site.id === state.selectedSiteId ? "selected" : ""}>${esc(site.name)}</option>`).join("")}</select>${svg("down", 14)}</label>`;
+}
+function renderNoWorkspace() {
+  const canCreate = Boolean(state.tenancy?.canCreateTenant);
+  return `<main class="workspace-access"><div class="workspace-access-brand"><span class="brand-mark">${svg("rack", 22)}</span><strong>PATCHNEST</strong></div><section class="workspace-access-card"><span class="workspace-access-icon">${svg("location", 30)}</span><p class="eyebrow">WORKSPACE ACCESS</p><h1>${canCreate ? "Create your first tenant." : "No tenant assigned yet."}</h1><p>${canCreate ? "Set up a separate workspace for each customer. Every site, agent, and inventory record stays inside its tenant." : "You are signed in, but your account has not been added to a tenant. Ask a tenant owner for an invitation code, then join below."}</p>${canCreate ? `<button class="btn primary" data-action="new-tenant">${svg("plus", 17)} Create tenant</button>` : `<form id="join-tenant-form" class="workspace-join-form"><label for="join-code">Invitation code</label><div><input id="join-code" name="code" autocomplete="off" required placeholder="Paste your invitation code"><button class="btn primary" type="submit">Join tenant</button></div></form>`}<button class="btn quiet" data-action="auth-logout">Sign out</button></section></main>${state.modal ? renderModal() : ""}${state.toast ? `<div class="toast ${state.toast.error ? "error" : ""}" role="status">${esc(state.toast.message)}</div>` : ""}`;
+}
 function render() {
   if (state.needsAuth) {
     app.innerHTML = renderLogin();
     return;
   }
+  if (state.noWorkspaceAccess) {
+    app.innerHTML = renderNoWorkspace();
+    return;
+  }
   const page = state.page;
-  app.innerHTML = `<div class="shell"><div class="mobile-overlay ${state.mobileOpen ? "show" : ""}" data-action="close-mobile"></div><aside class="sidebar ${state.mobileOpen ? "open" : ""}"><a href="#overview" class="brand" data-page="overview"><span class="brand-mark">${svg("rack", 21)}</span><span><span class="brand-name">PATCHNEST</span><span class="brand-sub">Infrastructure mapped</span></span></a><div class="nav-label">Workspace</div><nav class="nav" aria-label="Main navigation">${navPrimary.map(([id, icon, label]) => `<button class="nav-item ${page === id ? "active" : ""}" data-page="${id}">${svg(icon)}<span>${label}</span>${id === "agents" && state.data.agents.length ? `<span class="nav-badge">${state.data.agents.length}</span>` : ""}</button>`).join("")}</nav><div class="nav-spacer"></div><div class="nav-label">Manage</div><nav class="nav"><button class="nav-item ${page === "settings" ? "active" : ""}" data-page="settings">${svg("settings")}<span>Settings</span></button></nav><div class="sidebar-bottom"><div class="community-card"><p class="eyebrow">OPEN SOURCE & FREE</p><strong>Your infrastructure,<br>your source of truth.</strong><p>Bring racks, network records and live discovery together.</p><a href="https://github.com/drakkcoil/Patchnest" target="_blank" rel="noopener">View project on GitHub</a></div><div class="sidebar-footer"><i class="status-dot ${state.demo ? "" : "online"}"></i>${state.demo ? "Preview mode · sample data" : "Connected to Patchnest API"}</div></div></aside><main class="main"><header class="topbar"><div class="breadcrumb"><button class="icon-button mobile-header" data-action="open-mobile" aria-label="Open menu">${svg("menu")}</button><span>Workspace</span>${svg("chevron", 13)}<strong>${esc(page === "devices" ? "Devices" : page.charAt(0).toUpperCase() + page.slice(1))}</strong></div><div class="top-actions"><span class="live"><i class="status-dot ${state.demo ? "" : "online"}"></i>${state.demo ? "Demo preview" : "Local workspace"}</span><span class="top-divider"></span><button class="icon-button" data-action="refresh" aria-label="Refresh data" title="Refresh data">${svg("activity")}</button><div class="avatar" aria-label="Patchnest workspace">PN</div></div></header><div class="content">${state.demo ? `<div class="banner">${svg("info")}<span><strong>Preview mode.</strong> This is sample data. Start the API and choose Retry to see your own infrastructure.</span><button class="btn small" data-action="refresh">Retry</button></div>` : ""}${state.loading ? `<div class="panel">${empty("Loading workspace", "Connecting to your Patchnest API…", "", "activity")}</div>` : renderPage()}<div class="footer-note">Patchnest · Open source infrastructure mapping</div></div></main></div>${state.modal ? renderModal() : ""}${state.toast ? `<div class="toast ${state.toast.error ? "error" : ""}" role="status">${esc(state.toast.message)}</div>` : ""}`;
+  app.innerHTML = `<div class="shell"><div class="mobile-overlay ${state.mobileOpen ? "show" : ""}" data-action="close-mobile"></div><aside class="sidebar ${state.mobileOpen ? "open" : ""}"><a href="#overview" class="brand" data-page="overview"><span class="brand-mark">${svg("rack", 21)}</span><span><span class="brand-name">PATCHNEST</span><span class="brand-sub">Infrastructure mapped</span></span></a>${renderTenantControl()}<div class="nav-label">Workspace</div><nav class="nav" aria-label="Main navigation">${navPrimary.map(([id, icon, label]) => `<button class="nav-item ${page === id ? "active" : ""}" data-page="${id}">${svg(icon)}<span>${label}</span>${id === "agents" && state.data.agents.length ? `<span class="nav-badge">${state.data.agents.length}</span>` : ""}</button>`).join("")}</nav><div class="nav-spacer"></div><div class="nav-label">Manage</div><nav class="nav"><button class="nav-item ${page === "settings" ? "active" : ""}" data-page="settings">${svg("settings")}<span>Settings</span></button></nav><div class="sidebar-bottom"><div class="community-card"><p class="eyebrow">OPEN SOURCE & FREE</p><strong>Your infrastructure,<br>your source of truth.</strong><p>Bring racks, network records and live discovery together.</p><a href="https://github.com/drakkcoil/Patchnest" target="_blank" rel="noopener">View project on GitHub</a></div><div class="sidebar-footer"><i class="status-dot ${state.demo ? "" : "online"}"></i>${state.demo ? "Preview mode · sample data" : "Connected to Patchnest API"}</div></div></aside><main class="main"><header class="topbar"><div class="breadcrumb"><button class="icon-button mobile-header" data-action="open-mobile" aria-label="Open menu">${svg("menu")}</button><span>Workspace</span>${svg("chevron", 13)}<strong>${esc(page === "devices" ? "Devices" : page.charAt(0).toUpperCase() + page.slice(1))}</strong></div><div class="top-actions">${renderSiteFilter()}<span class="live"><i class="status-dot ${state.demo ? "" : "online"}"></i>${state.demo ? "Demo preview" : "Local workspace"}</span><span class="top-divider"></span><button class="icon-button" data-action="refresh" aria-label="Refresh data" title="Refresh data">${svg("activity")}</button><div class="avatar" aria-label="Patchnest workspace">PN</div></div></header><div class="content">${state.demo ? `<div class="banner">${svg("info")}<span><strong>Preview mode.</strong> This is sample data. Start the API and choose Retry to see your own infrastructure.</span><button class="btn small" data-action="refresh">Retry</button></div>` : ""}${state.loading ? `<div class="panel">${empty("Loading workspace", "Connecting to your Patchnest API…", "", "activity")}</div>` : renderPage()}<div class="footer-note">Patchnest · Open source infrastructure mapping</div></div></main></div>${state.modal ? renderModal() : ""}${state.toast ? `<div class="toast ${state.toast.error ? "error" : ""}" role="status">${esc(state.toast.message)}</div>` : ""}`;
 }
 function renderLogin() {
   const methods = state.authOptions?.methods || { local: true };
   const setup = state.authView === "setup";
   const mfa = state.authView === "mfa";
-  const ldap = state.authMethod === "ldap" && methods.ldap && !setup && !mfa;
-  const title = setup ? "Make it yours." : mfa ? "One more step." : "Welcome back.";
+  const join = state.authView === "join";
+  const ldap = state.authMethod === "ldap" && methods.ldap && !setup && !mfa && !join;
+  const title = setup ? "Make it yours." : mfa ? "One more step." : join ? "Join your workspace." : "Welcome back.";
   const subtitle = setup
     ? "Create the first local administrator account to secure this workspace."
     : mfa
       ? "Enter the code from your authenticator app or a recovery code."
+      : join
+        ? "Create your local account using the invite code a tenant owner shared with you."
       : "Sign in to see the full picture of your infrastructure.";
   const canLocal = methods.local !== false;
   const credentialForm = canLocal || methods.ldap ? `<div class="auth-tabs" role="tablist" aria-label="Sign-in method">${canLocal ? `<button type="button" role="tab" aria-selected="${!ldap}" class="${!ldap ? "active" : ""}" data-action="auth-method-local">Local account</button>` : ""}${methods.ldap ? `<button type="button" role="tab" aria-selected="${ldap}" class="${ldap ? "active" : ""}" data-action="auth-method-ldap">Directory</button>` : ""}</div><form id="auth-login-form" class="auth-form"><label class="auth-field"><span>${ldap ? "Directory username" : "Username"}</span><input name="username" autocomplete="username" required autofocus placeholder="you@example.com"></label><label class="auth-field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required placeholder="Enter your password"></label><button class="auth-submit" type="submit">Sign in ${svg("chevron", 18)}</button></form>${!ldap && canLocal && methods.passkeys ? `<button type="button" class="auth-passkey" data-action="auth-passkey-login">${svg("check", 18)} Sign in with a passkey</button>` : ""}` : "";
-  const loginForm = `${credentialForm}${methods.entra ? `<div class="auth-separator"><span>or continue with</span></div><a class="auth-provider" href="${esc(API_BASE)}/api/auth/entra/start"><span class="microsoft-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Microsoft Entra ID ${svg("chevron", 16)}</a>` : ""}${state.authOptions?.setupAvailable ? `<button type="button" class="auth-text-action" data-action="auth-view-setup">Create a local administrator</button>` : ""}<p class="auth-help">${ldap ? "Use your directory credentials. Your directory administrator manages access." : canLocal ? "Your session is protected with a secure browser cookie." : "Your organization manages sign-in for this workspace."}</p>`;
+  const loginForm = `${credentialForm}${methods.entra ? `<div class="auth-separator"><span>or continue with</span></div><a class="auth-provider" href="${esc(API_BASE)}/api/auth/entra/start"><span class="microsoft-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Microsoft Entra ID ${svg("chevron", 16)}</a>` : ""}${state.authOptions?.inviteJoinAvailable ? `<button type="button" class="auth-text-action" data-action="auth-view-join">Have an invite code? Join a tenant</button>` : ""}${state.authOptions?.setupAvailable ? `<button type="button" class="auth-text-action" data-action="auth-view-setup">Create a local administrator</button>` : ""}<p class="auth-help">${ldap ? "Use your directory credentials. Your directory administrator manages access." : canLocal ? "Your session is protected with a secure browser cookie." : "Your organization manages sign-in for this workspace."}</p>`;
   const form = setup
     ? `<form id="auth-setup-form" class="auth-form">${state.authOptions?.setupTokenRequired ? `<label class="auth-field"><span>Administrator token</span><input name="token" type="password" autocomplete="off" required autofocus placeholder="From your server configuration"></label>` : ""}<label class="auth-field"><span>Username</span><input name="username" autocomplete="username" minlength="3" maxlength="64" required placeholder="Choose a username"></label><label class="auth-field"><span>Password</span><input name="password" type="password" autocomplete="new-password" minlength="12" required placeholder="At least 12 characters"></label><label class="auth-field"><span>Confirm password</span><input name="confirm" type="password" autocomplete="new-password" required placeholder="Repeat your password"></label><button class="auth-submit" type="submit">Create administrator ${svg("chevron", 18)}</button></form>${state.authOptions?.setupTokenRequired ? `<p class="auth-help">The token is used once for setup and is not saved in your browser.</p>` : ""}`
     : mfa
       ? `<form id="auth-mfa-form" class="auth-form"><label class="auth-field"><span>Verification or recovery code</span><input name="code" inputmode="text" autocomplete="one-time-code" required autofocus placeholder="6-digit code or recovery code"></label><button class="auth-submit" type="submit">Verify and sign in ${svg("chevron", 18)}</button></form><button type="button" class="auth-text-action" data-action="auth-back">Back to sign in</button>`
+      : join
+        ? `<form id="auth-join-form" class="auth-form"><label class="auth-field"><span>Invitation code</span><input name="code" autocomplete="off" required autofocus placeholder="pninv_..."></label><label class="auth-field"><span>Username</span><input name="username" autocomplete="username" minlength="3" maxlength="64" required placeholder="Choose a username"></label><label class="auth-field"><span>Password</span><input name="password" type="password" autocomplete="new-password" minlength="12" required placeholder="At least 12 characters"></label><label class="auth-field"><span>Confirm password</span><input name="confirm" type="password" autocomplete="new-password" required placeholder="Repeat your password"></label><button class="auth-submit" type="submit">Join tenant ${svg("chevron", 18)}</button></form><button type="button" class="auth-text-action" data-action="auth-back">Back to sign in</button>`
       : loginForm;
-  const setupAlternatives = setup && (methods.entra || methods.ldap) ? `<div class="auth-separator"><span>or sign in with</span></div>${methods.entra ? `<a class="auth-provider" href="${esc(API_BASE)}/api/auth/entra/start"><span class="microsoft-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Microsoft Entra ID ${svg("chevron", 16)}</a>` : ""}${methods.ldap ? `<button type="button" class="auth-provider" data-action="auth-view-ldap">${svg("network", 17)} LDAP directory ${svg("chevron", 16)}</button>` : ""}<button type="button" class="auth-text-action" data-action="auth-view-login">Back to sign in</button>` : "";
+  const setupAlternatives = setup && (methods.entra || methods.ldap || state.authOptions?.inviteJoinAvailable) ? `<div class="auth-separator"><span>or sign in with</span></div>${methods.entra ? `<a class="auth-provider" href="${esc(API_BASE)}/api/auth/entra/start"><span class="microsoft-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Microsoft Entra ID ${svg("chevron", 16)}</a>` : ""}${methods.ldap ? `<button type="button" class="auth-provider" data-action="auth-view-ldap">${svg("network", 17)} LDAP directory ${svg("chevron", 16)}</button>` : ""}${state.authOptions?.inviteJoinAvailable ? `<button type="button" class="auth-text-action" data-action="auth-view-join">Join with an invite code</button>` : ""}<button type="button" class="auth-text-action" data-action="auth-view-login">Back to sign in</button>` : "";
   return `<div class="auth-screen"><section class="auth-story"><div class="auth-story-head"><span class="brand-mark">${svg("rack", 22)}</span><span><strong>PATCHNEST</strong><small>Infrastructure mapped</small></span></div><div class="auth-story-body"><span class="auth-overline"><i></i> OPEN SOURCE & FREE</span><h1>See the whole<br><em>connection.</em></h1><p>Racks, devices, cables, and live network discovery—thoughtfully mapped in one place.</p><div class="auth-network" aria-hidden="true"><span class="auth-node main">${svg("rack", 25)}</span><span class="auth-node node-one">${svg("switch", 21)}</span><span class="auth-node node-two">${svg("server", 21)}</span><span class="auth-node node-three">${svg("network", 19)}</span><span class="auth-node node-four">${svg("devices", 19)}</span><i class="auth-wire wire-one"></i><i class="auth-wire wire-two"></i><i class="auth-wire wire-three"></i><i class="auth-wire wire-four"></i></div></div><div class="auth-story-foot"><span class="auth-story-pulse"></span> Your infrastructure, your source of truth.</div></section><main class="auth-main"><div class="auth-mobile-brand"><span class="brand-mark">${svg("rack", 19)}</span><strong>PATCHNEST</strong></div><section class="auth-card" aria-labelledby="auth-title"><div class="auth-card-top"><span class="auth-eyebrow">${setup ? "FIRST-TIME SETUP" : mfa ? "VERIFY IDENTITY" : "SECURE WORKSPACE"}</span><span class="auth-lock">${svg("check", 17)}</span></div><h2 id="auth-title">${title}</h2><p class="auth-subtitle">${subtitle}</p><div id="auth-error" class="auth-error" role="alert" hidden></div>${form}${setupAlternatives}</section><p class="auth-main-foot">Patchnest · Made for the networks you care about</p></main></div>${state.toast ? `<div class="toast ${state.toast.error ? "error" : ""}" role="status">${esc(state.toast.message)}</div>` : ""}`;
 }
 function renderPage() {
@@ -601,6 +693,8 @@ function renderPage() {
       return renderNetwork();
     case "agents":
       return renderAgents();
+    case "sites":
+      return renderSites();
     case "settings":
       return renderSettings();
     default:
@@ -610,11 +704,12 @@ function renderPage() {
 function renderOverview() {
   const { summary, devices, racks, cables, vlans, agents } = state.data;
   const featured = racks[0];
+  const site = activeSite();
   const online = summary.devices.online || 0;
   const recent = [...devices]
     .sort((a, b) => new Date(b.lastSeenAt || 0) - new Date(a.lastSeenAt || 0))
     .slice(0, 5);
-  return `${pageHeader("Workspace overview", "Know every connection.", "A clear view of your racks, network inventory and local discovery.", `<button class="btn quiet" data-action="export">${svg("download")}Export JSON</button><button class="btn primary" data-action="new-device">${svg("plus")}Add device</button>`)}<div class="grid stat-grid">${statCard("Devices", summary.devices.total, `<em>${n(online)} online</em> across your network`, "devices")}${statCard("Racks", summary.racks.total, `${n(summary.racks.occupiedUnits)} of ${n(summary.racks.totalUnits)} units occupied`, "rack")}${statCard("Connections", summary.cables.total, `${n(vlans.length)} VLANs documented`, "cable")}${statCard("Discovery agents", summary.agents.total, `<em>${n(summary.agents.online)} reporting</em> recently`, "agent")}</div><div class="grid dashboard-grid"><div class="stack"><section class="hero-card"><div class="hero-content"><p class="eyebrow">YOUR INFRASTRUCTURE, IN FOCUS</p><h2>Everything has<br>a place in the nest.</h2><p>Document physical gear and network details in one workspace, then let a local agent keep discovery fresh.</p><button class="btn" data-page="racks">Explore racks</button></div><div class="hero-illustration" aria-hidden="true"><i></i><i></i><i></i><i></i></div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">Device inventory</h2><p class="panel-subtitle">Recently seen and manually documented gear</p></div><button class="panel-link" data-page="devices">View all</button></div>${recent.length ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>IP address</th><th>Status</th><th>Placement</th></tr></thead><tbody>${recent.map((d) => `<tr data-device="${esc(d.id)}"><td>${deviceLabel(d)}</td><td class="mono">${esc(d.ip || "—")}</td><td>${status(d.status)}</td><td>${esc(rackName(d.rackId))}</td></tr>`).join("")}</tbody></table></div>` : empty("No devices yet", "Add one manually or install an agent to discover your network.", `<button class="btn primary" data-action="new-device">Add device</button>`, "devices")}</section></div><div class="stack"><section class="panel"><div class="panel-header"><div><h2 class="panel-title">${esc(featured?.name || "Rack overview")}</h2><p class="panel-subtitle">${featured ? `${esc(featured.site || "Site")} · ${n(featured.heightU)}U elevation` : "Your physical layout at a glance"}</p></div><button class="panel-link" data-page="racks">Open rack</button></div><div class="panel-body">${featured ? renderMiniRack(featured) : empty("No racks yet", "Create a rack to map where your devices live.", `<button class="btn" data-action="new-rack">Create rack</button>`, "rack")}</div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">Discovery activity</h2><p class="panel-subtitle">Signals from your local network</p></div><button class="panel-link" data-page="agents">Agents</button></div><div class="activity-list">${
+  return `${pageHeader("Workspace overview", site ? `${site.name}, at a glance.` : "Know every connection.", site ? `Racks, devices and discovery from ${site.name}.` : "A clear view of your racks, network inventory and local discovery.", `<button class="btn quiet" data-action="export">${svg("download")}Export JSON</button><button class="btn primary" data-action="new-device">${svg("plus")}Add device</button>`)}<div class="grid stat-grid">${statCard("Devices", summary.devices.total, `<em>${n(online)} online</em> across your network`, "devices")}${statCard("Racks", summary.racks.total, `${n(summary.racks.occupiedUnits)} of ${n(summary.racks.totalUnits)} units occupied`, "rack")}${statCard("Connections", summary.cables.total, `${n(vlans.length)} VLANs documented`, "cable")}${statCard("Discovery agents", summary.agents.total, `<em>${n(summary.agents.online)} reporting</em> recently`, "agent")}</div><div class="grid dashboard-grid"><div class="stack"><section class="hero-card"><div class="hero-content"><p class="eyebrow">YOUR INFRASTRUCTURE, IN FOCUS</p><h2>Everything has<br>a place in the nest.</h2><p>Document physical gear and network details in one workspace, then let a local agent keep discovery fresh.</p><button class="btn" data-page="racks">Explore racks</button></div><div class="hero-illustration" aria-hidden="true"><i></i><i></i><i></i><i></i></div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">Device inventory</h2><p class="panel-subtitle">Recently seen and manually documented gear</p></div><button class="panel-link" data-page="devices">View all</button></div>${recent.length ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>IP address</th><th>Status</th><th>Placement</th></tr></thead><tbody>${recent.map((d) => `<tr data-device="${esc(d.id)}"><td>${deviceLabel(d)}</td><td class="mono">${esc(d.ip || "—")}</td><td>${status(d.status)}</td><td>${esc(rackName(d.rackId))}</td></tr>`).join("")}</tbody></table></div>` : empty("No devices yet", "Add one manually or install an agent to discover your network.", `<button class="btn primary" data-action="new-device">Add device</button>`, "devices")}</section></div><div class="stack"><section class="panel"><div class="panel-header"><div><h2 class="panel-title">${esc(featured?.name || "Rack overview")}</h2><p class="panel-subtitle">${featured ? `${esc(featured.siteName || featured.site || "Site")} · ${n(featured.heightU)}U elevation` : "Your physical layout at a glance"}</p></div><button class="panel-link" data-page="racks">Open rack</button></div><div class="panel-body">${featured ? renderMiniRack(featured) : empty("No racks yet", "Create a rack to map where your devices live.", `<button class="btn" data-action="new-rack">Create rack</button>`, "rack")}</div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">Discovery activity</h2><p class="panel-subtitle">Signals from your local network</p></div><button class="panel-link" data-page="agents">Agents</button></div><div class="activity-list">${
     agents.length
       ? agents
           .slice(0, 3)
@@ -633,7 +728,7 @@ function renderMiniRack(rack) {
     100,
     Math.round((occupied / Math.max(1, rack.heightU)) * 100),
   );
-  return `<div class="rack-mini"><div class="rack-art" aria-label="Miniature rack elevation">${Array.from({ length: 6 }, (_, i) => `<i class="unit ${i >= Math.min(6, devices.length) ? "blank" : ""}"></i>`).join("")}</div><div class="rack-summary"><div><strong>${esc(rack.name)}</strong><span>${esc(rack.room || rack.site || "No location set")}</span></div><div><div class="small-stat-row"><div><b>${n(devices.length)}</b><small>Devices</small></div><div><b>${n(occupied)}U</b><small>Occupied</small></div></div></div><div><div class="progress"><i style="width:${pct}%"></i></div><span>${pct}% rack utilization</span></div></div></div>`;
+  return `<div class="rack-mini"><div class="rack-art" aria-label="Miniature rack elevation">${Array.from({ length: 6 }, (_, i) => `<i class="unit ${i >= Math.min(6, devices.length) ? "blank" : ""}"></i>`).join("")}</div><div class="rack-summary"><div><strong>${esc(rack.name)}</strong><span>${esc(rack.room || rack.siteName || rack.site || "No location set")}</span></div><div><div class="small-stat-row"><div><b>${n(devices.length)}</b><small>Devices</small></div><div><b>${n(occupied)}U</b><small>Occupied</small></div></div></div><div><div class="progress"><i style="width:${pct}%"></i></div><span>${pct}% rack utilization</span></div></div></div>`;
 }
 function renderRacks() {
   const racks = state.data.racks;
@@ -742,7 +837,7 @@ function renderCables() {
 }
 function renderNetwork() {
   const vlans = state.data.vlans;
-  return `${pageHeader("Logical infrastructure", "Networks & VLANs", "Keep your address plan close to the devices and cables it connects.", `<button class="btn primary" data-action="new-vlan">${svg("plus")}Add VLAN</button>`)}${vlans.length ? `<div class="network-grid">${vlans.map((v) => `<article class="panel vlan-card"><div class="vlan-card-top"><span class="vlan-number">VLAN ${esc(v.number)}</span><button class="icon-button" data-action="edit-vlan" data-id="${esc(v.id)}" aria-label="Edit VLAN">${svg("edit")}</button></div><h3>${esc(v.name)}</h3><p>${esc(v.notes || v.site || "Network segment")}</p><div class="line"></div><dl><div><dt>Subnet</dt><dd class="mono">${esc(v.subnet || "—")}</dd></div><div><dt>Gateway</dt><dd class="mono">${esc(v.gateway || "—")}</dd></div><div><dt>Site</dt><dd>${esc(v.site || "—")}</dd></div><div><dt>Addresses seen</dt><dd>${n(state.data.devices.filter((d) => d.ip && v.subnet && sameSubnet24(d.ip, v.subnet)).length)}</dd></div></dl></article>`).join("")}</div>` : `<div class="panel">${empty("No VLANs documented", "Add a VLAN with a subnet and gateway to start your network plan.", `<button class="btn primary" data-action="new-vlan">Add VLAN</button>`, "network")}</div>`}<div class="footer-note">Address counts are an approximate preview for IPv4 /24 networks; validate routing and subnet allocations separately.</div>`;
+  return `${pageHeader("Logical infrastructure", "Networks & VLANs", "Keep your address plan close to the devices and cables it connects.", `<button class="btn primary" data-action="new-vlan">${svg("plus")}Add VLAN</button>`)}${vlans.length ? `<div class="network-grid">${vlans.map((v) => `<article class="panel vlan-card"><div class="vlan-card-top"><span class="vlan-number">VLAN ${esc(v.number)}</span><button class="icon-button" data-action="edit-vlan" data-id="${esc(v.id)}" aria-label="Edit VLAN">${svg("edit")}</button></div><h3>${esc(v.name)}</h3><p>${esc(v.notes || v.siteName || v.site || "Network segment")}</p><div class="line"></div><dl><div><dt>Subnet</dt><dd class="mono">${esc(v.subnet || "—")}</dd></div><div><dt>Gateway</dt><dd class="mono">${esc(v.gateway || "—")}</dd></div><div><dt>Site</dt><dd>${esc(v.siteName || v.site || "—")}</dd></div><div><dt>Addresses seen</dt><dd>${n(state.data.devices.filter((d) => d.ip && v.subnet && sameSubnet24(d.ip, v.subnet)).length)}</dd></div></dl></article>`).join("")}</div>` : `<div class="panel">${empty("No VLANs documented", "Add a VLAN with a subnet and gateway to start your network plan.", `<button class="btn primary" data-action="new-vlan">Add VLAN</button>`, "network")}</div>`}<div class="footer-note">Address counts are an approximate preview for IPv4 /24 networks; validate routing and subnet allocations separately.</div>`;
 }
 function sameSubnet24(ip, cidr) {
   if (!cidr.endsWith("/24")) return false;
@@ -751,10 +846,38 @@ function sameSubnet24(ip, cidr) {
     cidr.split("/")[0].split(".").slice(0, 3).join(".")
   );
 }
+function canManageSites() {
+  const context = state.tenancy;
+  if (context?.mode === "private") return true;
+  return Boolean(context?.canManageSites || context?.tenant?.role === "owner" ||
+    context?.tenants?.find((entry) => entry.id === context?.tenant?.id)?.role === "owner");
+}
+function renderSites() {
+  const sites = state.tenancy?.sites || [];
+  const managed = canManageSites();
+  const tenant = state.tenancy?.tenant;
+  const cards = sites.map((site) => {
+    const agents = state.data.agents.filter((agent) => agent.siteId === site.id);
+    const online = agents.filter((agent) => agent.status === "online").length;
+    const agentCount = Number(site.agentCount ?? agents.length);
+    const deviceCount = Number(site.deviceCount ?? state.data.devices.filter((device) => device.siteId === site.id).length);
+    const selected = state.selectedSiteId === site.id;
+    const statusText = agentCount === 0 ? "Ready for an agent" :
+      state.selectedSiteId !== "all" && !selected ? `${n(agentCount)} enrolled` :
+        online ? `${n(online)} agent${online === 1 ? "" : "s"} online` : "No agents online";
+    return `<article class="site-card ${selected ? "selected" : ""}"><div class="site-card-top"><span class="site-icon">${svg("location", 23)}</span><span class="site-card-status">${statusText}</span></div><h2>${esc(site.name)}</h2><p>${esc(site.location || "Location not specified")}</p><div class="site-metrics"><div><strong>${n(deviceCount)}</strong><span>devices</span></div><div><strong>${n(site.rackCount ?? state.data.racks.filter((rack) => rack.siteId === site.id).length)}</strong><span>racks</span></div><div><strong>${n(agentCount)}</strong><span>agents</span></div></div><div class="site-card-actions"><button class="btn small ${selected ? "quiet" : "primary"}" data-action="view-site" data-id="${esc(site.id)}">${selected ? "Viewing site" : "View site"}</button><button class="btn small quiet" data-action="show-install" data-id="${esc(site.id)}">Install agent</button>${managed ? `<button class="btn small quiet" data-action="site-enrollment-key" data-id="${esc(site.id)}">Agent key</button><button class="icon-button" data-action="edit-site" data-id="${esc(site.id)}" aria-label="Edit ${esc(site.name)}">${svg("edit", 17)}</button>` : ""}</div></article>`;
+  }).join("");
+  return `${pageHeader("SITE DIRECTORY", "Sites & locations", `A clear view of every place in ${tenant?.name || "your workspace"}. Deploy an agent at each site to keep its network current.`, managed ? `<button class="btn primary" data-action="new-site">${svg("plus", 17)} Add site</button>` : "")}${sites.length ? `<div class="site-grid">${cards}</div>` : `<section class="panel site-empty">${empty("Give your first site a name", "Sites keep local agents and inventory in the right place.", managed ? `<button class="btn primary" data-action="new-site">Create site</button>` : "", "location")}</section>`}<section class="panel site-how"><div><span class="site-how-icon">${svg("agent", 23)}</span><div><p class="eyebrow">DISCOVERY BY LOCATION</p><h2>One site. One local view.</h2><p>Install a Patchnest agent inside each site's network. Use that site's enrollment key in the installer, then configure switch polling from the Agents page.</p></div></div><button class="btn quiet" data-action="show-install">Agent setup</button></section>${state.tenancy?.mode === "managed" ? renderTenantPanel() : ""}`;
+}
+function renderTenantPanel() {
+  const tenant = state.tenancy?.tenant;
+  const canManage = canManageSites();
+  return `<section class="panel tenant-panel"><div><p class="eyebrow">MANAGED WORKSPACE</p><h2>${esc(tenant?.name || "Tenant")}</h2><p>Inventory, agents, and enrollment keys are isolated within this tenant.</p></div><div class="tenant-panel-actions">${canManage ? `<button class="btn quiet" data-action="new-invite">${svg("plus", 16)} Invite teammate</button>` : ""}<button class="btn quiet" data-action="join-tenant">Join another tenant</button></div></section>`;
+}
 function renderAgents() {
   const agents = state.data.agents;
   const selected = byId(state.selectedAgentId, agents) || agents[0];
-  return `${pageHeader("Local discovery", "Agents & discovery", "See what is connected, then choose which switch protocols each agent collects.", `<button class="btn primary" data-action="show-install">${svg("plus")}Install agent</button>`)}<section class="discovery-hero"><div><p class="eyebrow">BEYOND AN IP SCAN</p><h2>Follow the signal<br>to the switch port.</h2><p>SNMP gives Patchnest interface and forwarding data. LLDP and CDP reveal announced neighbors, so you can see both ends of a connection when equipment reports them.</p></div><div class="discovery-hero-art" aria-hidden="true"><span>${svg("switch", 29)}</span><i></i><span>${svg("network", 24)}</span><i></i><span>${svg("devices", 24)}</span></div></section><div class="discovery-capabilities"><div><span class="cap-icon">${svg("activity")}</span><strong>SNMP v1, v2c & v3</strong><small>Per-switch credentials and timeouts</small></div><div><span class="cap-icon">${svg("link")}</span><strong>LLDP & CDP</strong><small>Neighbor and local-port evidence</small></div><div><span class="cap-icon">${svg("switch")}</span><strong>Port & MAC tables</strong><small>Interfaces and forwarding entries</small></div></div>${agents.length ? `<div class="section-intro"><div><p class="eyebrow">COLLECTORS</p><h2>Your agents</h2></div><span>${n(agents.length)} enrolled</span></div><div class="agent-grid">${agents.map((a) => `<section class="panel agent-card agent-card-new ${selected?.id === a.id ? "selected" : ""}"><button type="button" class="agent-pick" data-agent="${esc(a.id)}" aria-label="View ${esc(a.name || a.hostname || "agent")}"><span class="agent-icon">${svg("agent")}</span><span class="agent-identity"><strong>${esc(a.name || a.hostname || "Unnamed agent")}</strong><small>${esc([a.hostname, a.platform || a.os].filter(Boolean).join(" · "))}</small></span></button><div class="agent-card-side">${status(a.status)}<small>Last seen ${esc(dateAgo(a.lastSeenAt))}</small><button class="btn small quiet" data-action="configure-agent" data-id="${esc(a.id)}">${svg("settings", 15)}Configure</button></div></section>`).join("")}</div>${renderAgentOperations(selected)}${renderAgentTopology(selected)}` : ""}<section class="panel onboarding discovery-onboarding"><p class="eyebrow">GET CONNECTED</p><h2>${agents.length ? "Expand your view" : "Bring your network into view"}</h2><p>Install the Patchnest agent on a Windows or Linux machine inside each network you manage. Set allowed scan ranges locally, then add managed switches and SNMP credentials here. The agent connects outbound and applies saved settings on its next poll.</p><div class="steps"><div class="step"><span class="step-num">1</span><h3>Install</h3><p>Run the lightweight collector on a local host.</p></div><div class="step"><span class="step-num">2</span><h3>Configure</h3><p>Add each switch, its SNMP version, and the data to collect.</p></div><div class="step"><span class="step-num">3</span><h3>Explore</h3><p>Inspect neighbors, interfaces, and learned MAC addresses.</p></div></div><div class="detail-actions"><button class="btn primary" data-action="show-install">View setup instructions</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Agent source</a></div></section>`;
+  return `${pageHeader("Local discovery", "Agents & discovery", "See what is connected, then choose which switch protocols each agent collects.", `<button class="btn primary" data-action="show-install">${svg("plus")}Install agent</button>`)}<section class="discovery-hero"><div><p class="eyebrow">BEYOND AN IP SCAN</p><h2>Follow the signal<br>to the switch port.</h2><p>SNMP gives Patchnest interface and forwarding data. LLDP and CDP reveal announced neighbors, so you can see both ends of a connection when equipment reports them.</p></div><div class="discovery-hero-art" aria-hidden="true"><span>${svg("switch", 29)}</span><i></i><span>${svg("network", 24)}</span><i></i><span>${svg("devices", 24)}</span></div></section><div class="discovery-capabilities"><div><span class="cap-icon">${svg("activity")}</span><strong>SNMP v1, v2c & v3</strong><small>Per-switch credentials and timeouts</small></div><div><span class="cap-icon">${svg("link")}</span><strong>LLDP & CDP</strong><small>Neighbor and local-port evidence</small></div><div><span class="cap-icon">${svg("switch")}</span><strong>Port & MAC tables</strong><small>Interfaces and forwarding entries</small></div></div>${agents.length ? `<div class="section-intro"><div><p class="eyebrow">COLLECTORS</p><h2>Your agents</h2></div><span>${n(agents.length)} enrolled</span></div><div class="agent-grid">${agents.map((a) => `<section class="panel agent-card agent-card-new ${selected?.id === a.id ? "selected" : ""}"><button type="button" class="agent-pick" data-agent="${esc(a.id)}" aria-label="View ${esc(a.name || a.hostname || "agent")}"><span class="agent-icon">${svg("agent")}</span><span class="agent-identity"><strong>${esc(a.name || a.hostname || "Unnamed agent")}</strong><small>${esc([siteName(a.siteId), a.hostname, a.platform || a.os].filter(Boolean).join(" · "))}</small></span></button><div class="agent-card-side">${status(a.status)}<small>Last seen ${esc(dateAgo(a.lastSeenAt))}</small><button class="btn small quiet" data-action="configure-agent" data-id="${esc(a.id)}">${svg("settings", 15)}Configure</button></div></section>`).join("")}</div>${renderAgentOperations(selected)}${renderAgentTopology(selected)}` : ""}<section class="panel onboarding discovery-onboarding"><p class="eyebrow">GET CONNECTED</p><h2>${agents.length ? "Expand your view" : "Bring your network into view"}</h2><p>Install a Patchnest agent at each site on a Windows or Linux machine inside that local network. Set allowed scan ranges locally, then add managed switches and SNMP credentials here. The agent connects outbound and applies saved settings on its next poll.</p><div class="steps"><div class="step"><span class="step-num">1</span><h3>Install</h3><p>Run the lightweight collector on a local host.</p></div><div class="step"><span class="step-num">2</span><h3>Configure</h3><p>Add each switch, its SNMP version, and the data to collect.</p></div><div class="step"><span class="step-num">3</span><h3>Explore</h3><p>Inspect neighbors, interfaces, and learned MAC addresses.</p></div></div><div class="detail-actions"><button class="btn primary" data-action="show-install">View setup instructions</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Agent source</a></div></section>`;
 }
 function agentDurationMs(raw) {
   if (!raw || typeof raw !== "string") return null;
@@ -863,6 +986,10 @@ function renderDiscoveryConfigModal(agent, config) {
   return `<div class="modal-backdrop" data-action="close-modal"><section class="modal discovery-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">DISCOVERY SETTINGS</p><h2 id="modal-title">Configure ${esc(agent?.name || agent?.hostname || "agent")}</h2><p>Choose managed switches and the observations this agent collects.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><form id="discovery-config-form" data-agent-id="${esc(agent?.id || "")}"><div class="config-intro"><span class="config-intro-icon">${svg("network", 25)}</span><div><strong>Switch intelligence</strong><p>Poll explicit switch targets for identity, interfaces, neighbors, and MAC forwarding entries. Targets must fall inside this agent's locally allowed networks; add a management /32 to its local config when needed.</p></div><label class="master-switch" aria-label="Enable SNMP discovery"><input id="snmp-enabled" type="checkbox" ${snmp.enabled ? "checked" : ""}><i></i></label></div><div class="config-advisory">For the broadest secure compatibility, use SNMP v3 with <strong>authPriv</strong> and a read-only account. LLDP and CDP data depends on what each switch exposes through SNMP.</div><div class="target-list" id="snmp-target-list">${targets.map((target, index) => renderSnmpTarget(target, index + 1)).join("")}</div><button type="button" class="add-target" data-action="add-snmp-target">${svg("plus", 18)}Add switch target <span>${n(targets.length)} / 32</span></button><p class="config-footnote">Credentials are write-only in this form. A blank password keeps the saved value. The API needs <code>PATCHNEST_CREDENTIAL_KEY</code> configured to store them securely.</p><div id="config-error" class="config-error" role="alert" hidden></div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">Save discovery settings</button></div></form></div></section></div>`;
 }
 function renderInstallModal() {
+  const sites = state.tenancy?.sites || [];
+  const selectedSiteId = state.modal.siteId || activeSite()?.id || sites[0]?.id;
+  const site = sites.find((entry) => entry.id === selectedSiteId);
+  const siteSection = sites.length ? `<div class="install-site"><div><p class="eyebrow">ENROLL AT A SITE</p><h3>Choose the site first</h3><p>Each site's key assigns the agent to the right tenant and location. Paste the key into the installer when it asks for the bootstrap key.</p></div><div class="install-site-controls"><label for="install-site-select">Site</label><select id="install-site-select">${sites.map((entry) => `<option value="${esc(entry.id)}" ${entry.id === selectedSiteId ? "selected" : ""}>${esc(entry.name)}</option>`).join("")}</select>${canManageSites() ? `<button class="btn quiet" data-action="site-enrollment-key" data-id="${esc(selectedSiteId)}">${svg("check", 16)} Generate key</button>` : ""}</div><small>${site ? `Selected: ${esc(site.name)}. ` : ""}${canManageSites() ? "Generating a new key invalidates the previous unused enrollment key; installed agents keep their own tokens." : "Ask a tenant owner for this site’s enrollment key."}</small></div>` : `<div class="install-site"><p>Create a site before installing an agent so its observations have a location.</p><button class="btn quiet" data-action="new-site">Create site</button></div>`;
   const release = state.agentReleases[0];
   const assets = release?.assets || {};
   const assetButton = (name, label, primary = false) => assets[name] ?
@@ -876,11 +1003,25 @@ function renderInstallModal() {
   const linuxButtons = release ?
     `${assetButton("install-linux.sh", "Download Linux installer", true)}<a class="btn quiet" href="${esc(release.url)}" target="_blank" rel="noopener">View release</a>` :
     `<a class="btn primary" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Build from source</a>`;
-  return `<div class="modal-backdrop" data-action="close-modal"><section class="modal install-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">LOCAL DISCOVERY</p><h2 id="modal-title">Connect your network</h2><p>One small agent. Outbound HTTPS. You control the scan ranges.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><div class="install-modal-intro"><span>${svg("agent", 27)}</span><div><strong>Install inside the network you want to map</strong><p>The setup prompts for your Patchnest URL, enrollment key, allowed IPv4 networks, scan interval, and automatic update preference. SNMP and switch protocols are configured here after enrollment.</p></div></div><div class="install-choice-grid"><div class="install-choice"><span class="install-choice-icon">${svg("devices", 23)}</span><p class="eyebrow">WINDOWS</p><h3>Guided setup</h3><p>Run the installer as an administrator. Its wizard enrolls the agent and starts a Windows scheduled task.</p><div class="install-choice-actions">${windowsButtons}</div><small>Choose x64 for most PCs, or ARM64 for Windows on ARM.</small></div><div class="install-choice"><span class="install-choice-icon">${svg("server", 23)}</span><p class="eyebrow">LINUX</p><h3>Terminal installer</h3><p>Download the script, then run it with sudo. It walks you through enrollment and creates a systemd service.</p><div class="install-choice-actions">${linuxButtons}</div><div class="code-block">chmod +x ./install-linux.sh
+  return `<div class="modal-backdrop" data-action="close-modal"><section class="modal install-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">LOCAL DISCOVERY</p><h2 id="modal-title">Connect your network</h2><p>One small agent. Outbound HTTPS. You control the scan ranges.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body">${siteSection}<div class="install-modal-intro"><span>${svg("agent", 27)}</span><div><strong>Install inside the network you want to map</strong><p>The setup prompts for your Patchnest URL, enrollment key, allowed IPv4 networks, scan interval, and automatic update preference. SNMP and switch protocols are configured here after enrollment.</p></div></div><div class="install-choice-grid"><div class="install-choice"><span class="install-choice-icon">${svg("devices", 23)}</span><p class="eyebrow">WINDOWS</p><h3>Guided setup</h3><p>Run the installer as an administrator. Its wizard enrolls the agent and starts a Windows scheduled task.</p><div class="install-choice-actions">${windowsButtons}</div><small>Choose x64 for most PCs, or ARM64 for Windows on ARM.</small></div><div class="install-choice"><span class="install-choice-icon">${svg("server", 23)}</span><p class="eyebrow">LINUX</p><h3>Terminal installer</h3><p>Download the script, then run it with sudo. It walks you through enrollment and creates a systemd service.</p><div class="install-choice-actions">${linuxButtons}</div><div class="code-block">chmod +x ./install-linux.sh
 sudo ./install-linux.sh</div><small>Run <code>sudo ./install-linux.sh --reconfigure</code> to change local settings later.</small></div></div><div class="install-modal-footer"><span>${svg("info", 17)}</span><p>${releaseNote} · Agents can receive verified updates from this page when local updates are enabled.</p></div><div class="form-actions"><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Read the agent guide</a><button class="btn" data-action="close-modal">Done</button></div></div></section></div>`;
 }
 function renderModal() {
   const { kind, id, prefill = {} } = state.modal;
+  if (kind === "site-form") {
+    const site = state.tenancy?.sites?.find((entry) => entry.id === id);
+    return `<div class="modal-backdrop" data-action="close-modal"><section class="modal site-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">${site ? "SITE DETAILS" : "NEW LOCATION"}</p><h2 id="modal-title">${site ? "Edit site" : "Add a site"}</h2><p>Give this network location a clear name for inventory and agents.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><form id="site-form" data-id="${esc(id || "")}"><div class="form-grid">${field("name", "Site name", site?.name || "", { required: true, placeholder: "Toronto office" })}${field("location", "Location or address", site?.location || "", { placeholder: "Toronto, Ontario" })}</div><div class="form-actions">${site ? `<button type="button" class="btn danger" data-action="delete-site" data-id="${esc(site.id)}">Delete site</button>` : ""}<button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button class="btn primary" type="submit">${site ? "Save site" : "Create site"}</button></div></form></div></section></div>`;
+  }
+  if (kind === "site-key")
+    return `<div class="modal-backdrop"><section class="modal site-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">ONE-TIME ENROLLMENT KEY</p><h2 id="modal-title">${esc(state.modal.siteName || "Site")} is ready.</h2><p>Use this key in the Windows or Linux installer for this site.</p></div></div><div class="modal-body"><div class="site-key-value"><code>${esc(state.modal.key)}</code><button class="btn small quiet" data-action="copy-site-key">${svg("copy", 15)} Copy</button></div><p class="security-warning">Save this key now. Patchnest will not show it again. Agents already enrolled keep working if you rotate it later.</p><div class="form-actions"><button class="btn primary" data-action="close-modal">I saved the key</button></div></div></section></div>`;
+  if (kind === "tenant-form")
+    return `<div class="modal-backdrop" data-action="close-modal"><section class="modal site-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">MANAGED DEPLOYMENT</p><h2 id="modal-title">Create tenant</h2><p>Each customer gets an isolated workspace with its own sites and agents.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><form id="tenant-form"><div class="form-grid">${field("name", "Tenant name", "", { required: true, placeholder: "Northwind IT" })}</div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button class="btn primary" type="submit">Create tenant</button></div></form></div></section></div>`;
+  if (kind === "invite-form")
+    return `<div class="modal-backdrop" data-action="close-modal"><section class="modal site-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">TENANT ACCESS</p><h2 id="modal-title">Invite teammate</h2><p>Create a one-time code for a person to join ${esc(state.tenancy?.tenant?.name || "this tenant")}.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><form id="invite-form"><div class="form-grid">${selectField("role", "Access role", "member", [["member", "Member · inventory and agents"], ["owner", "Owner · manage sites and access"]])}</div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button class="btn primary" type="submit">Create invite code</button></div></form></div></section></div>`;
+  if (kind === "invite-code")
+    return `<div class="modal-backdrop"><section class="modal site-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">ONE-TIME INVITE</p><h2 id="modal-title">Share this code privately.</h2><p>Your teammate can sign in, open Sites, and choose Join another tenant.</p></div></div><div class="modal-body"><div class="site-key-value"><code>${esc(state.modal.code)}</code><button class="btn small quiet" data-action="copy-invite-code">${svg("copy", 15)} Copy</button></div><p class="security-warning">This code expires ${esc(state.modal.expiresAt ? new Date(state.modal.expiresAt).toLocaleString() : "soon")} and is shown once.</p><div class="form-actions"><button class="btn primary" data-action="close-modal">Done</button></div></div></section></div>`;
+  if (kind === "join-tenant")
+    return `<div class="modal-backdrop" data-action="close-modal"><section class="modal site-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">JOIN A TENANT</p><h2 id="modal-title">Enter your invite code</h2><p>Use the code a tenant owner shared with you.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><form id="join-tenant-form"><div class="form-grid">${field("code", "Invitation code", "", { required: true, placeholder: "Paste your code" })}</div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button class="btn primary" type="submit">Join tenant</button></div></form></div></section></div>`;
   if (kind === "discovery-config")
     return renderDiscoveryConfigModal(byId(id, state.data.agents), state.modal.config);
   if (kind === "install") return renderInstallModal();
@@ -901,6 +1042,10 @@ function renderModal() {
   };
   const [label, item] = map[kind] || ["Record", null];
   const obj = { ...item, ...prefill };
+  const siteOptions = (state.tenancy?.sites || []).map((site) => [site.id, site.name]);
+  const recordSiteId = obj.siteId || activeSite()?.id || siteOptions[0]?.[0] || "";
+  const cableSiteId = byId(obj.fromDeviceId, state.data.devices)?.siteId || activeSite()?.id || null;
+  const siteField = siteOptions.length ? selectField("siteId", "Site", recordSiteId, siteOptions) : "";
   let fields = "";
   if (kind === "rack")
     fields =
@@ -914,7 +1059,7 @@ function renderModal() {
         min: 1,
         max: 64,
       }) +
-      field("site", "Site", obj.site, { placeholder: "Toronto office" }) +
+      siteField +
       field("floor", "Floor", obj.floor, { placeholder: "Second floor" }) +
       field("room", "Room", obj.room, { placeholder: "Server room" }) +
       field(
@@ -930,6 +1075,7 @@ function renderModal() {
         required: true,
         placeholder: "core-switch-01",
       }) +
+      siteField +
       selectField(
         "type",
         "Type",
@@ -964,7 +1110,7 @@ function renderModal() {
       field("os", "Operating system", obj.os) +
       selectField("rackId", "Rack", obj.rackId || "", [
         ["", "Unassigned"],
-        ...state.data.racks.map((r) => [r.id, r.name]),
+        ...state.data.racks.filter((r) => !r.siteId || r.siteId === recordSiteId).map((r) => [r.id, r.name]),
       ]) +
       field("rackUnit", "Bottom rack unit", obj.rackUnit || "", {
         type: "number",
@@ -984,7 +1130,7 @@ function renderModal() {
       }) +
       selectField("vlanId", "VLAN", obj.vlanId || "", [
         ["", "Unassigned"],
-        ...state.data.vlans.map((v) => [v.id, `${v.number} · ${v.name}`]),
+        ...state.tenantVlans.map((v) => [v.id, `${v.number} · ${v.name} (${siteName(v.siteId)})`]),
       ]) +
       field("notes", "Notes", obj.notes, { type: "textarea", full: true });
   if (kind === "cable")
@@ -1006,7 +1152,7 @@ function renderModal() {
       ]) +
       selectField("fromDeviceId", "From device", obj.fromDeviceId || "", [
         ["", "Choose a device"],
-        ...state.data.devices.map((d) => [d.id, deviceName(d)]),
+        ...state.data.devices.map((d) => [d.id, `${deviceName(d)} · ${siteName(d.siteId)}`]),
       ]) +
       field("fromPort", "From port", obj.fromPort, {
         required: true,
@@ -1014,7 +1160,8 @@ function renderModal() {
       }) +
       selectField("toDeviceId", "To device", obj.toDeviceId || "", [
         ["", "Choose a device"],
-        ...state.data.devices.map((d) => [d.id, deviceName(d)]),
+        ...state.data.devices.filter((d) => !cableSiteId || d.siteId === cableSiteId)
+          .map((d) => [d.id, `${deviceName(d)} · ${siteName(d.siteId)}`]),
       ]) +
       field("toPort", "To port", obj.toPort, {
         required: true,
@@ -1038,7 +1185,7 @@ function renderModal() {
         placeholder: "192.168.1.0/24",
       }) +
       field("gateway", "Gateway", obj.gateway, { placeholder: "192.168.1.1" }) +
-      field("site", "Site", obj.site, { placeholder: "Toronto office" }) +
+      siteField +
       field("notes", "Notes", obj.notes, { type: "textarea", full: true });
   if (kind === "log")
     fields =
@@ -1382,7 +1529,9 @@ function exportData() {
   const payload = {
     exportedAt: new Date().toISOString(),
     preview: state.demo,
-    version: 1,
+    version: 2,
+    tenant: state.tenancy?.tenant || null,
+    site: activeSite(),
     ...state.data,
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], {
@@ -1555,6 +1704,11 @@ document.addEventListener("click", async (event) => {
     render();
     return;
   }
+  if (action === "auth-view-join") {
+    state.authView = "join";
+    render();
+    return;
+  }
   if (action === "auth-back") {
     state.authView = "login";
     render();
@@ -1623,6 +1777,72 @@ document.addEventListener("click", async (event) => {
     }
     return;
   }
+  if (action === "new-tenant") {
+    state.modal = { kind: "tenant-form" };
+    render();
+    return;
+  }
+  if (action === "new-site" || action === "edit-site") {
+    state.modal = { kind: "site-form", id: actionEl.dataset.id || null };
+    render();
+    return;
+  }
+  if (action === "view-site") {
+    state.selectedSiteId = actionEl.dataset.id;
+    if (state.selectedTenantId) localStorage.setItem(`patchnest_site_${state.selectedTenantId}`, state.selectedSiteId);
+    state.page = "overview";
+    location.hash = "overview";
+    await loadAll();
+    return;
+  }
+  if (action === "site-enrollment-key") {
+    const id = actionEl.dataset.id || document.getElementById("install-site-select")?.value;
+    const site = state.tenancy?.sites?.find((entry) => entry.id === id);
+    if (!site || !canManageSites()) return;
+    if (state.demo) { notify("Enrollment keys are available when the API is connected.", true); return; }
+    if (!confirm(`Generate a new enrollment key for ${site.name}? The previous unused key will stop working.`)) return;
+    actionEl.disabled = true;
+    try {
+      const result = await api(`/api/sites/${encodeURIComponent(site.id)}/enrollment-key`, { method: "POST" });
+      state.modal = { kind: "site-key", key: result.enrollmentKey, siteName: site.name };
+      render();
+    } catch (err) {
+      notify(err.message, true);
+      actionEl.disabled = false;
+    }
+    return;
+  }
+  if (action === "delete-site") {
+    const id = actionEl.dataset.id;
+    const site = state.tenancy?.sites?.find((entry) => entry.id === id);
+    if (!site || !confirm(`Delete ${site.name}? Sites with inventory or agents must be emptied first.`)) return;
+    try {
+      if (state.demo) state.tenancy.sites = state.tenancy.sites.filter((entry) => entry.id !== id);
+      else await api(`/api/sites/${encodeURIComponent(id)}`, { method: "DELETE" });
+      state.modal = null;
+      if (state.selectedSiteId === id) state.selectedSiteId = "all";
+      if (!state.demo) await loadAll(true);
+      else render();
+      notify("Site deleted.");
+    } catch (err) { notify(err.message, true); }
+    return;
+  }
+  if (action === "new-invite") {
+    state.modal = { kind: "invite-form" };
+    render();
+    return;
+  }
+  if (action === "join-tenant") {
+    state.modal = { kind: "join-tenant" };
+    render();
+    return;
+  }
+  if (action === "copy-site-key" || action === "copy-invite-code") {
+    const value = action === "copy-site-key" ? state.modal?.key : state.modal?.code;
+    try { await navigator.clipboard.writeText(value || ""); notify("Code copied."); }
+    catch { notify("Copy was blocked. Select the code to copy it manually.", true); }
+    return;
+  }
   if (action === "close-mobile") {
     state.mobileOpen = false;
     render();
@@ -1647,7 +1867,7 @@ document.addEventListener("click", async (event) => {
     return;
   }
   if (action === "show-install") {
-    state.modal = { kind: "install" };
+    state.modal = { kind: "install", siteId: actionEl.dataset.id || activeSite()?.id || state.tenancy?.sites?.[0]?.id };
     render();
     void loadAgentReleases();
     return;
@@ -1742,6 +1962,90 @@ document.addEventListener("click", async (event) => {
   render();
 });
 document.addEventListener("submit", async (event) => {
+  if (event.target.id === "site-form") {
+    event.preventDefault();
+    const form = event.target;
+    const id = form.dataset.id;
+    const values = Object.fromEntries(new FormData(form).entries());
+    authBusy(form, true);
+    try {
+      if (state.demo) {
+        if (id) Object.assign(state.tenancy.sites.find((site) => site.id === id), values);
+        else state.tenancy.sites.push({ id: crypto.randomUUID(), ...values, agentCount: 0, deviceCount: 0 });
+        state.modal = null;
+        render();
+        notify("Preview updated. Connect the API to save a site and receive its agent key.");
+      } else {
+        const result = await api(`/api/sites${id ? `/${encodeURIComponent(id)}` : ""}`, {
+          method: id ? "PATCH" : "POST", body: JSON.stringify(values),
+        });
+        await loadAll(true);
+        if (!id && result.enrollmentKey) {
+          state.modal = { kind: "site-key", key: result.enrollmentKey, siteName: result.site?.name || values.name };
+          render();
+        } else {
+          state.modal = null;
+          render();
+          notify("Site saved.");
+        }
+      }
+    } catch (err) { notify(err.message, true); authBusy(form, false); }
+    return;
+  }
+  if (event.target.id === "tenant-form") {
+    event.preventDefault();
+    const form = event.target;
+    authBusy(form, true);
+    try {
+      const name = String(new FormData(form).get("name") || "").trim();
+      const result = await api("/api/tenants", { method: "POST", tenantScoped: false, body: JSON.stringify({ name }) });
+      const tenant = result.tenant || result;
+      state.selectedTenantId = tenant.id;
+      state.selectedSiteId = "all";
+      localStorage.setItem("patchnest_tenant_id", tenant.id);
+      state.modal = null;
+      state.page = "sites";
+      location.hash = "sites";
+      await loadAll();
+      if (result.enrollmentKey) {
+        state.modal = { kind: "site-key", key: result.enrollmentKey, siteName: result.site?.name || "Default site" };
+        render();
+      } else notify(`${tenant.name || name} workspace created.`);
+    } catch (err) { notify(err.message, true); authBusy(form, false); }
+    return;
+  }
+  if (event.target.id === "invite-form") {
+    event.preventDefault();
+    const form = event.target;
+    authBusy(form, true);
+    try {
+      const role = String(new FormData(form).get("role") || "member");
+      const result = await api(`/api/tenants/${encodeURIComponent(state.selectedTenantId)}/invites`, {
+        method: "POST", body: JSON.stringify({ role }),
+      });
+      state.modal = { kind: "invite-code", code: result.code, expiresAt: result.expiresAt };
+      render();
+    } catch (err) { notify(err.message, true); authBusy(form, false); }
+    return;
+  }
+  if (event.target.id === "join-tenant-form") {
+    event.preventDefault();
+    const form = event.target;
+    authBusy(form, true);
+    try {
+      const code = String(new FormData(form).get("code") || "").trim();
+      const result = await api("/api/auth/invites/accept", {
+        method: "POST", tenantScoped: false, body: JSON.stringify({ code }),
+      });
+      state.selectedTenantId = result.tenant?.id || result.tenantId || null;
+      state.selectedSiteId = "all";
+      if (state.selectedTenantId) localStorage.setItem("patchnest_tenant_id", state.selectedTenantId);
+      state.modal = null;
+      await loadAll();
+      notify("Welcome to your new workspace.");
+    } catch (err) { notify(err.message, true); authBusy(form, false); }
+    return;
+  }
   if (event.target.id === "discovery-config-form") {
     event.preventDefault();
     await submitDiscoveryConfig(event.target);
@@ -1750,6 +2054,33 @@ document.addEventListener("submit", async (event) => {
   if (event.target.id === "record-form") {
     event.preventDefault();
     await submitRecord(event.target);
+    return;
+  }
+  if (event.target.id === "auth-join-form") {
+    event.preventDefault();
+    const form = event.target;
+    const data = new FormData(form);
+    const password = String(data.get("password") || "");
+    if (password !== String(data.get("confirm") || "")) {
+      showAuthError("Passwords do not match.");
+      return;
+    }
+    authBusy(form, true);
+    try {
+      const result = await api("/api/auth/local/join", {
+        method: "POST", tenantScoped: false,
+        body: JSON.stringify({
+          code: String(data.get("code") || "").trim(),
+          username: String(data.get("username") || "").trim(),
+          password,
+        }),
+      });
+      state.selectedTenantId = result.tenantId || result.tenant?.id || null;
+      if (state.selectedTenantId) localStorage.setItem("patchnest_tenant_id", state.selectedTenantId);
+      state.selectedSiteId = "all";
+      await signedIn();
+    } catch (err) { showAuthError(err.message); }
+    finally { authBusy(form, false); }
     return;
   }
   if (event.target.id === "auth-setup-form") {
@@ -1848,7 +2179,49 @@ document.addEventListener("input", (event) => {
     el?.setSelectionRange(cursor, cursor);
   }
 });
-document.addEventListener("change", (event) => {
+document.addEventListener("change", async (event) => {
+  if (event.target.id === "tenant-select") {
+    state.selectedTenantId = event.target.value;
+    localStorage.setItem("patchnest_tenant_id", state.selectedTenantId);
+    state.selectedSiteId = "all";
+    state.selectedRackId = null;
+    state.selectedDeviceId = null;
+    state.selectedAgentId = null;
+    state.agentTopologies = {};
+    await loadAll();
+    return;
+  }
+  if (event.target.id === "site-filter") {
+    state.selectedSiteId = event.target.value;
+    if (state.selectedTenantId) localStorage.setItem(`patchnest_site_${state.selectedTenantId}`, state.selectedSiteId);
+    state.selectedRackId = null;
+    state.selectedDeviceId = null;
+    state.selectedAgentId = null;
+    state.agentTopologies = {};
+    await loadAll();
+    return;
+  }
+  if (event.target.id === "install-site-select") {
+    state.modal.siteId = event.target.value;
+    render();
+    return;
+  }
+  if (event.target.matches('#record-form [name="siteId"]')) {
+    const siteId = event.target.value;
+    const rackSelect = document.querySelector('#record-form [name="rackId"]');
+    if (rackSelect) rackSelect.replaceChildren(new Option("Unassigned", ""), ...state.data.racks
+      .filter((item) => !item.siteId || item.siteId === siteId)
+      .map((item) => new Option(item.name, item.id)));
+    return;
+  }
+  if (event.target.matches('#record-form [name="fromDeviceId"]')) {
+    const device = byId(event.target.value, state.data.devices);
+    const toSelect = document.querySelector('#record-form [name="toDeviceId"]');
+    if (toSelect) toSelect.replaceChildren(new Option("Choose a device", ""), ...state.data.devices
+      .filter((item) => !device?.siteId || item.siteId === device.siteId)
+      .map((item) => new Option(`${deviceName(item)} · ${siteName(item.siteId)}`, item.id)));
+    return;
+  }
   if (event.target.matches('.snmp-target [name="version"], .snmp-target [name="securityLevel"]')) {
     updateSnmpCard(event.target.closest(".snmp-target"));
     return;

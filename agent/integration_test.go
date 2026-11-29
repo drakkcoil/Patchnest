@@ -40,7 +40,7 @@ func TestRegistrationObservationAndSavedToken(t *testing.T) {
 			registrations++
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
-			w.Write([]byte(`{"agentId":"agent-1","token":"test-token"}`))
+			w.Write([]byte(`{"agentId":"agent-1","token":"test-token","siteId":"site-1","siteName":"Toronto","tenantId":"tenant-1"}`))
 		case "/api/agents/agent-1/observations":
 			if r.Header.Get("Authorization") != "Bearer test-token" {
 				t.Errorf("missing bearer token")
@@ -81,6 +81,11 @@ func TestRegistrationObservationAndSavedToken(t *testing.T) {
 	}
 	if err := run(context.Background(), c, true); err != nil {
 		t.Fatal(err)
+	}
+	saved, err := loadRegistration(c.StateFile)
+	if err != nil { t.Fatal(err) }
+	if saved.SiteID != "site-1" || saved.SiteName != "Toronto" || saved.TenantID != "tenant-1" {
+		t.Fatalf("site binding was not saved: %+v", saved)
 	}
 	mu.Lock()
 	first := received

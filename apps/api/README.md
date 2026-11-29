@@ -23,7 +23,8 @@ For access from another machine, put a TLS reverse proxy in front of the API and
 | `PORT` | Listen port; default `4100` |
 | `HOST` | Listen address; default `127.0.0.1` |
 | `PATCHNEST_DB_PATH` | SQLite file; default `<repo>/data/patchnest.sqlite`, independent of working directory |
-| `PATCHNEST_BOOTSTRAP_KEY` | Required to enroll agents; enrollment is disabled when unset |
+| `PATCHNEST_TENANCY_MODE` | `private` (default) for one workspace; `managed` for separate customer workspaces. A database with multiple workspaces refuses to start in private mode. |
+| `PATCHNEST_BOOTSTRAP_KEY` | In private mode, enrolls agents into the default site. Other sites and all managed workspaces use site enrollment keys. |
 | `PATCHNEST_ADMIN_TOKEN` | Long random token required at startup and used for first local administrator setup. Before local setup and without SSO, existing token-based API access remains available. After setup or when SSO is configured, bearer access is disabled unless legacy mode is enabled. |
 | `PATCHNEST_CREDENTIAL_KEY` | At least 32 random characters; encrypts SNMP credentials and local TOTP secrets in SQLite. Keep it stable and back it up separately. Required for authenticator setup and saving discovery settings. |
 | `PATCHNEST_PUBLIC_ORIGIN` | Exact browser origin, such as `https://patchnest.example.com` or local `http://127.0.0.1:4100`. No path, query, or trailing slash. Required for a non-loopback bind; remote origins must use HTTPS and require an admin token. |
@@ -32,6 +33,16 @@ For access from another machine, put a TLS reverse proxy in front of the API and
 | `PATCHNEST_DEMO=1` | Add labeled demo records at startup |
 
 The agent bootstrap key is independent of the admin token. Each enrolled agent receives a random token; only its SHA-256 hash is stored in SQLite. Remove an agent with `DELETE /api/agents/:id` to revoke that token.
+
+### Workspaces and sites
+
+Private mode has one workspace and can have many sites. Managed mode starts with a platform administrator created during first local setup. That administrator can create customer workspaces; each workspace has its own sites, members, inventory, and agents. Existing rack/VLAN site labels are migrated into site records. Keep `PATCHNEST_TENANCY_MODE=managed` after adding a second workspace.
+
+`GET /api/tenancy/context` returns the hosting mode, workspaces available to the signed-in user, the selected workspace, sites, and management capabilities. Managed requests use `X-Patchnest-Tenant-ID: <workspace-id>` to select one of those workspaces. The header is a selector, not proof of access: the API checks current membership on every request. Inventory, summaries, and agent lists can be filtered with `?siteId=<site-id>`. Records returned by the API include `siteId`; rack, device, and VLAN forms can set it when creating records. References to racks, devices, or agents in another workspace are rejected.
+
+Workspace owners can `POST /api/sites` with `{ "name": "Toronto", "location": "..." }`, `PATCH` or `DELETE /api/sites/:id`, and rotate a site's key with `POST /api/sites/:id/enrollment-key`. Creation and rotation return the enrollment key once. It remains usable for multiple agents until rotation; already enrolled agent tokens remain valid. In managed mode, a platform administrator can `POST /api/tenants` with `{ "name": "Customer" }`; the response includes the workspace, its first site, and that site's enrollment key. Agents enroll with the site key in the existing `X-Bootstrap-Key` header and receive `tenantId`, `siteId`, and `siteName` with their agent token. Managed mode rejects the global bootstrap key.
+
+Workspace owners can create one-use, 24-hour invitations with `POST /api/tenants/:id/invites` and list active invitations with `GET /api/tenants/:id/invites`. An invited person can create a local account with `POST /api/auth/local/join` (`code`, `username`, `password`) or, after Entra/LDAP sign-in, join with `POST /api/auth/invites/accept` (`code`). Membership can be listed and managed through `/api/tenants/:id/members`. Entra and LDAP identities receive no managed workspace access until membership is granted. The Entra and LDAP provider configurations are server-wide in this version; workspace membership controls which customer data each account can access.
 
 ### Optional Microsoft Entra ID
 
@@ -122,7 +133,7 @@ An enrolled agent reports details to `POST /api/agents/:id/status` with its own 
 
 ```json
 {
-  "version": "0.3.0", "os": "linux", "arch": "amd64", "hostname": "probe-01",
+  "version": "0.4.0", "os": "linux", "arch": "amd64", "hostname": "probe-01",
   "installType": "systemd", "networks": ["192.168.1.0/24"], "scanInterval": "15m0s",
   "updateCheckInterval": "2m0s",
   "updateEnabled": true, "updateState": "idle"
@@ -133,9 +144,9 @@ An enrolled agent reports details to `POST /api/agents/:id/status` with its own 
 
 Signed-in administrators can list official complete stable releases with `GET /api/agent-releases`. A release is listed only after all Linux and Windows agent binaries, both Windows setup installers, and `SHA256SUMS` are uploaded to the official [Patchnest GitHub releases](https://github.com/drakkcoil/Patchnest/releases). The catalog is cached for ten minutes when populated and 30 seconds when empty; failed fetches are cached for 30 seconds. The GitHub request has a six-second timeout.
 
-Use `PATCH /api/agents/:id/update` with an authenticated administrator session to set the policy. `{"autoUpdate":true,"desiredVersion":null}` tracks the newest listed stable release. `{"autoUpdate":false,"desiredVersion":"0.3.0"}` requests and pins a specific listed release. `{"autoUpdate":false,"desiredVersion":null}` turns updates off and clears a pin. Versions are plain `X.Y.Z`, without a leading `v`. Arbitrary download URLs and unlisted releases are rejected.
+Use `PATCH /api/agents/:id/update` with an authenticated administrator session to set the policy. `{"autoUpdate":true,"desiredVersion":null}` tracks the newest listed stable release. `{"autoUpdate":false,"desiredVersion":"0.4.0"}` requests and pins a specific listed release. `{"autoUpdate":false,"desiredVersion":null}` turns updates off and clears a pin. Versions are plain `X.Y.Z`, without a leading `v`. Arbitrary download URLs and unlisted releases are rejected.
 
-The agent polls `GET /api/agents/:id/update` with its own bearer token and receives `{ "desiredVersion": "0.3.0" }` or `null`. It constructs download URLs under the fixed official repository and verifies the matching `SHA256SUMS` entry before replacing its binary. The local `allow_remote_updates` setting must also be enabled; this is a separate control from the server policy. The agent reports its configured update check interval. A long scan can delay a check.
+The agent polls `GET /api/agents/:id/update` with its own bearer token and receives `{ "desiredVersion": "0.4.0" }` or `null`. It constructs download URLs under the fixed official repository and verifies the matching `SHA256SUMS` entry before replacing its binary. The local `allow_remote_updates` setting must also be enabled; this is a separate control from the server policy. The agent reports its configured update check interval. A long scan can delay a check.
 
 ## SNMP discovery settings and switch topology
 

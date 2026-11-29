@@ -23,20 +23,20 @@ GitHub Actions runs the agent tests on Linux and Windows, cross compiles all fou
 
 Copy `config.example.json`, then set `server_url` to your Patchnest API origin and `networks` to CIDRs you are authorized to scan. The agent accepts private, link-local, and 100.64.0.0/10 IPv4 ranges by default. Public CIDRs require an explicit `allow_public_cidrs: true`. A single CIDR and the combined target set cannot exceed `max_hosts` (default 1,024; hard limit 4,096). The maximum concurrency is 128, and each TCP attempt has a bounded timeout.
 
-The API administrator supplies a bootstrap key for first registration. The agent exchanges it for an agent ID and token, then stores those in `state_file`. Later runs use the token and do not need the bootstrap key. Keep the state file private; it grants write access to your network inventory. The agent requires HTTPS for non-local API origins and will not follow redirects while sending credentials.
+Create a site in Patchnest, then copy its **site enrollment key** when it is shown on the Sites page. Install an agent on a Windows or Linux host at that site and enter the key during first registration. The key binds new agents to that tenant and site; the agent exchanges it for its own ID and token and stores those, plus the returned site identity, in `state_file`. The site key can enroll more agents until an owner rotates it. Rotation stops new registrations with the old key but does not revoke already enrolled agents; revoke those individually in Patchnest if needed. Later runs use each agent's token and do not need the enrollment key. The server owns the assignment: editing the local state file or status payload cannot move an agent to another site. A privately hosted instance may also use `PATCHNEST_BOOTSTRAP_KEY` to enroll agents into its default site. Managed multi-tenant instances require a site key. Keep the state file private; its token grants write access to that site's observed inventory. The agent requires HTTPS for non-local API origins and will not follow redirects while sending credentials.
 
 For a local, one-time check:
 
 ```sh
 cp config.example.json config.json
 # Edit server_url and networks in config.json.
-read -r -s -p 'Bootstrap key: ' PATCHNEST_BOOTSTRAP_KEY; echo
+read -r -s -p 'Site enrollment key: ' PATCHNEST_BOOTSTRAP_KEY; echo
 export PATCHNEST_BOOTSTRAP_KEY
 go run . -config config.json -once
 unset PATCHNEST_BOOTSTRAP_KEY
 ```
 
-To keep scanning, omit `-once`. The default interval is 15 minutes. Set `scan_interval`, `dial_timeout`, `concurrency`, `max_hosts`, and `ports` in the JSON config as needed. Use `-check-config` to validate settings without connecting or scanning. Use `-register-only` to enroll and report agent details without waiting for a scan. The bootstrap key may instead be stored as `bootstrap_key` in the config, but on Linux its mode must be 0600 or 0640 with a dedicated agent group. Environment variable `PATCHNEST_BOOTSTRAP_KEY` takes precedence.
+To keep scanning, omit `-once`. The default interval is 15 minutes. Set `scan_interval`, `dial_timeout`, `concurrency`, `max_hosts`, and `ports` in the JSON config as needed. Use `-check-config` to validate settings without connecting or scanning. Use `-register-only` to enroll and report agent details without waiting for a scan. For compatibility, the environment variable is still named `PATCHNEST_BOOTSTRAP_KEY`, and the config field is `bootstrap_key`; supply the **site enrollment key** as their value. A key in the config requires mode 0600 or 0640 on Linux with a dedicated agent group. The environment variable takes precedence and avoids storing the key. Existing agent state files without site metadata continue to work; the server associates those agents with the migrated default site.
 
 ## Configure switch discovery in the web app
 
@@ -52,8 +52,9 @@ The API contract is:
 
 ```text
 POST /api/agents/register
-X-Bootstrap-Key: <bootstrap key>
-{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.3.0"}
+X-Bootstrap-Key: <site enrollment key>
+{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.4.0"}
+{"agentId":"...","token":"...","siteId":"...","siteName":"Toronto","tenantId":"..."}
 
 GET /api/agents/<agentId>/config
 Authorization: Bearer <agent token>
@@ -65,11 +66,11 @@ Authorization: Bearer <agent token>
 
 POST /api/agents/<agentId>/status
 Authorization: Bearer <agent token>
-{"version":"0.3.0","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","networks":["192.168.1.0/24"],"scanInterval":"15m0s","updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
+{"version":"0.4.0","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
 
 GET /api/agents/<agentId>/update
 Authorization: Bearer <agent token>
-{"desiredVersion":"0.3.1"}
+{"desiredVersion":"0.4.1"}
 ```
 
 ## Install on Linux (systemd)
@@ -82,13 +83,13 @@ sudo ./install-linux.sh
 
 From a repository checkout, use `sudo ./deploy/install-linux.sh` instead.
 
-The installer downloads the latest official Linux amd64 or arm64 binary and `SHA256SUMS` over HTTPS, verifies the binary, and prompts for the Patchnest URL, agent name, allowed CIDRs, scan interval, maximum addresses, update check interval, and web-managed update opt-in. It prompts for the bootstrap key without echoing it, enrolls and reports status immediately, then starts the service. The first network scan runs in the background. For an offline install, pass a local binary and optionally a config: `sudo ./deploy/install-linux.sh ./dist/patchnest-agent-linux-amd64 ./config.json`. Re-running the installer keeps the existing config and enrollment; use `--reconfigure` to edit settings. If the server URL changes, it enrolls with the new server before stopping the existing service.
+The installer downloads the latest official Linux amd64 or arm64 binary and `SHA256SUMS` over HTTPS, verifies the binary, and prompts for the Patchnest URL, agent name, allowed CIDRs, scan interval, maximum addresses, update check interval, and web-managed update opt-in. It prompts for the site's enrollment key without echoing it, enrolls and reports status immediately, then starts the service. The first network scan runs in the background. For an offline install, pass a local binary and optionally a config: `sudo ./deploy/install-linux.sh ./dist/patchnest-agent-linux-amd64 ./config.json`. Re-running the installer keeps the existing config and enrollment; use `--reconfigure` to edit settings. If the server URL changes, it enrolls with the new server before stopping the existing service.
 
 The agent runs as the unprivileged `patchnest-agent` user. Its config is `/etc/patchnest-agent/config.json`, its token is `/var/lib/patchnest-agent/state.json`, and its executable is `/var/lib/patchnest-agent/bin/patchnest-agent`. The binary directory is writable only by the dedicated agent account and root so a verified update can atomically replace the executable; systemd restarts it. The service sets `PATCHNEST_STATE_FILE` to its protected state path even if the copied config contains a relative `state_file`.
 
 ## Install on Windows (Task Scheduler)
 
-Download `Patchnest-Agent-Setup-amd64.exe` (x64) or `Patchnest-Agent-Setup-arm64.exe` (Windows on ARM) from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest). Run the setup program as an administrator. Its wizard collects the server URL, allowed CIDRs, agent name, scan interval, and bootstrap key, and lets you enable web-managed updates. It installs a startup task under Local Service, reports status immediately, and starts the first scan in the background. Re-running setup can preserve the existing registration and settings or reconfigure the agent. Windows lists the uninstaller in Installed Apps; it can keep or remove registration data.
+Download `Patchnest-Agent-Setup-amd64.exe` (x64) or `Patchnest-Agent-Setup-arm64.exe` (Windows on ARM) from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest). Run the setup program as an administrator. Its wizard collects the server URL, allowed CIDRs, agent name, scan interval, and site enrollment key, and lets you enable web-managed updates. It installs a startup task under Local Service, reports status immediately, and starts the first scan in the background. Re-running setup can preserve the existing registration and settings or reconfigure the agent. Windows lists the uninstaller in Installed Apps; it can keep or remove registration data.
 
 For an offline or scripted installation, build or download the matching agent `.exe` and keep `install-windows.ps1` beside `run-windows.ps1`. In an elevated PowerShell window:
 
@@ -96,7 +97,7 @@ For an offline or scripted installation, build or download the matching agent `.
 .\deploy\install-windows.ps1 -BinaryPath .\dist\patchnest-agent-windows-amd64.exe -ServerUrl https://patchnest.example -Networks @('192.168.1.0/24')
 ```
 
-The PowerShell installer creates protected config, state, and executable directories in `ProgramData`, prompts for the bootstrap key, and registers the same scheduled task. Windows users can inspect its status in Task Scheduler. Re-running the script keeps an existing config and token; use `-Reconfigure` to edit settings.
+The PowerShell installer creates protected config, state, and executable directories in `ProgramData`, prompts for the site enrollment key, and registers the same scheduled task. Windows users can inspect its status in Task Scheduler. Re-running the script keeps an existing config and token; use `-Reconfigure` to edit settings. To move an existing installation to another tenant or site, remove its saved registration and enroll again with a key from the destination site; then revoke the old agent from the original site in Patchnest.
 
 ## Web-managed updates and agent details
 

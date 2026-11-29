@@ -131,14 +131,14 @@ install -o "$agent_user" -g "$agent_user" -m 0750 "$binary" "$candidate_binary"
 if [[ ! -f "$state_path" || "$new_server" != "$old_server" ]]; then
   if [[ -z "${PATCHNEST_BOOTSTRAP_KEY:-}" ]]; then
     if [[ ! -t 0 ]]; then
-      echo "First enrollment or a server change needs PATCHNEST_BOOTSTRAP_KEY or an interactive terminal." >&2
+      echo "First enrollment or a server change needs a site enrollment key in PATCHNEST_BOOTSTRAP_KEY or an interactive terminal." >&2
       exit 1
     fi
-    read -r -s -p "Patchnest bootstrap key: " PATCHNEST_BOOTSTRAP_KEY
+    read -r -s -p "Site enrollment key (from Patchnest Sites): " PATCHNEST_BOOTSTRAP_KEY
     echo
     export PATCHNEST_BOOTSTRAP_KEY
   fi
-  if [[ -z "$PATCHNEST_BOOTSTRAP_KEY" ]]; then echo "A bootstrap key is required for enrollment." >&2; exit 1; fi
+  if [[ -z "$PATCHNEST_BOOTSTRAP_KEY" ]]; then echo "A site enrollment key is required for enrollment." >&2; exit 1; fi
   candidate_state="$(mktemp "$state_dir/.patchnest-state.XXXXXX")"
   rm -f "$candidate_state"
   runuser -u "$agent_user" -- env \

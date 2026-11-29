@@ -1,9 +1,11 @@
 {
   "name": "patchnest",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "private": true,
   "description": "Open source rack documentation and local network discovery",
-  "workspaces": ["apps/api"],
+  "workspaces": [
+    "apps/api"
+  ],
   "scripts": {
     "dev": "npm run build && node --env-file-if-exists=.env apps/api/dist/main.js",
     "build": "npm run build -w apps/api",
@@ -12,5 +14,7 @@
     "seed:demo": "npm run seed:demo -w apps/api",
     "demo:clear": "npm run demo:clear -w apps/api"
   },
-  "engines": { "node": ">=24.12.0" }
+  "engines": {
+    "node": ">=24.12.0"
+  }
 }

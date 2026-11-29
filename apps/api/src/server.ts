@@ -5,12 +5,13 @@ import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import cors from '@fastify/cors';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { openDatabase, type PatchnestDatabase } from './db.js';
+import { DEFAULT_SITE_ID, DEFAULT_TENANT_ID, openDatabase, type PatchnestDatabase } from './db.js';
 import { createReleaseCatalog, isStableVersion, type AgentRelease } from './releases.js';
 import { listSwitches, parseSwitches, readAgentConfig, redactAgentConfig, sanitizeSwitchDiagnostics, saveSwitches, writeAgentConfig } from './discovery.js';
 import { registerAuthRoutes } from './auth/routes.js';
 import type { EntraProvider } from './auth/entra.js';
 import type { LdapConfig, LdapIdentity } from './auth/ldap.js';
+import { registerTenancyRoutes, type TenantSelection, type TenancyMode, type TenancyService } from './tenancy.js';
 
 type Row = Record<string, unknown>;
 type JsonObject = Record<string, unknown>;
@@ -30,6 +31,7 @@ export interface ServerOptions {
   entraProvider?: EntraProvider;
   ldapConfig?: LdapConfig | null;
   ldapAuthenticator?: (config: LdapConfig, username: string, password: string) => Promise<LdapIdentity | null>;
+  tenancyMode?: TenancyMode;
   serveWeb?: boolean;
   webDist?: string;
   logger?: boolean;
@@ -94,7 +96,8 @@ function run(db: PatchnestDatabase, sql: string, ...args: Scalar[]): void {
 }
 function mapRack(row: Row): Row {
   return {
-    id: row.id, name: row.name, site: row.site, floor: row.floor, room: row.room, heightU: row.height_u,
+    id: row.id, name: row.name, site: row.site_name ?? row.site, siteId: row.site_id,
+    siteName: row.site_name ?? row.site, floor: row.floor, room: row.room, heightU: row.height_u,
     powerCapacityWatts: row.power_capacity_watts, notes: row.notes, source: row.source,
     occupiedU: row.occupied_u ?? 0, deviceCount: row.device_count ?? 0,
     powerDrawWatts: row.power_draw_watts ?? 0,
@@ -107,7 +110,7 @@ function mapDevice(row: Row): Row {
   return {
     id: row.id, name: row.name, hostname: row.hostname, ip: row.ip, mac: row.mac,
     vendor: row.vendor, model: row.model, serial: row.serial, os: row.os, type: row.type,
-    status, rackId: row.rack_id, rackName: row.rack_name ?? null,
+    status, siteId: row.site_id, siteName: row.site_name ?? null, rackId: row.rack_id, rackName: row.rack_name ?? null,
     vlanId: row.vlan_id, vlanName: row.vlan_name ?? null, rackUnit: row.rack_unit,
     rackHeightU: row.rack_height_u, powerDrawWatts: row.power_draw_watts,
     ports: parseJsonList(row.ports_json), services: parseJsonList(row.services_json),
@@ -123,13 +126,15 @@ function mapCable(row: Row): Row {
     id: row.id, fromDeviceId: row.from_device_id, fromDeviceName: row.from_device_name ?? null,
     fromPort: row.from_port, toDeviceId: row.to_device_id, toDeviceName: row.to_device_name ?? null,
     toPort: row.to_port, label: row.label, type: row.type, color: row.color, notes: row.notes,
-    source: row.source, createdAt: row.created_at, updatedAt: row.updated_at,
+    source: row.source, siteId: row.site_id, siteName: row.site_name ?? null,
+    createdAt: row.created_at, updatedAt: row.updated_at,
   };
 }
 function mapVlan(row: Row): Row {
   return {
     id: row.id, number: row.number, name: row.name, subnet: row.subnet, gateway: row.gateway,
-    site: row.site, notes: row.notes, source: row.source,
+    site: row.site_name ?? row.site, siteId: row.site_id, siteName: row.site_name ?? row.site,
+    notes: row.notes, source: row.source,
     createdAt: row.created_at, updatedAt: row.updated_at,
   };
 }
@@ -137,12 +142,14 @@ function mapServiceLog(row: Row): Row {
   return {
     id: row.id, deviceId: row.device_id, deviceName: row.device_name ?? null,
     title: row.title, details: row.details, performedAt: row.performed_at,
-    nextDueAt: row.next_due_at, source: row.source, createdAt: row.created_at,
+    nextDueAt: row.next_due_at, source: row.source, siteId: row.site_id,
+    siteName: row.site_name ?? null, createdAt: row.created_at,
   };
 }
 function mapAgent(row: Row): Row {
   return {
     id: row.id, name: row.name, hostname: row.hostname, platform: row.platform,
+    tenantId: row.tenant_id, siteId: row.site_id, siteName: row.site_name ?? null,
     version: row.version, status: isFresh(row.last_seen_at) ? 'online' : 'offline',
     lastSeenAt: row.last_seen_at, createdAt: row.created_at, deviceCount: row.device_count ?? 0,
     arch: row.architecture || null, installType: row.install_type || null,
@@ -168,26 +175,37 @@ function safeUpdateError(value: string): string {
     .replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 500);
 }
 
-const deviceSelect = `SELECT d.*, r.name AS rack_name, v.name AS vlan_name, a.name AS agent_name
+const deviceSelect = `SELECT d.*, r.name AS rack_name, v.name AS vlan_name, a.name AS agent_name, s.name AS site_name
   FROM devices d LEFT JOIN racks r ON r.id = d.rack_id
-  LEFT JOIN vlans v ON v.id = d.vlan_id LEFT JOIN agents a ON a.id = d.agent_id`;
-const rackSelect = `SELECT r.*, COALESCE(SUM(d.rack_height_u), 0) AS occupied_u,
+  LEFT JOIN vlans v ON v.id = d.vlan_id LEFT JOIN agents a ON a.id = d.agent_id
+  LEFT JOIN sites s ON s.id = d.site_id`;
+const rackSelect = `SELECT r.*, s.name AS site_name, COALESCE(SUM(d.rack_height_u), 0) AS occupied_u,
   COALESCE(SUM(d.power_draw_watts), 0) AS power_draw_watts, COUNT(d.id) AS device_count
-  FROM racks r LEFT JOIN devices d ON d.rack_id = r.id`;
-const cableSelect = `SELECT c.*, f.name AS from_device_name, t.name AS to_device_name FROM cables c
-  LEFT JOIN devices f ON f.id = c.from_device_id LEFT JOIN devices t ON t.id = c.to_device_id`;
-const logSelect = `SELECT l.*, d.name AS device_name FROM service_logs l LEFT JOIN devices d ON d.id = l.device_id`;
+  FROM racks r LEFT JOIN devices d ON d.rack_id = r.id AND d.tenant_id = r.tenant_id
+  LEFT JOIN sites s ON s.id = r.site_id`;
+const cableSelect = `SELECT c.*, f.name AS from_device_name, t.name AS to_device_name, s.name AS site_name FROM cables c
+  LEFT JOIN devices f ON f.id = c.from_device_id AND f.tenant_id = c.tenant_id
+  LEFT JOIN devices t ON t.id = c.to_device_id AND t.tenant_id = c.tenant_id
+  LEFT JOIN sites s ON s.id = c.site_id`;
+const logSelect = `SELECT l.*, d.name AS device_name, s.name AS site_name FROM service_logs l
+  LEFT JOIN devices d ON d.id = l.device_id AND d.tenant_id = l.tenant_id
+  LEFT JOIN sites s ON s.id = l.site_id`;
 
-function readEntity(db: PatchnestDatabase, entity: Entity, id: string): Row | undefined {
-  if (entity === 'devices') { const row = get(db, `${deviceSelect} WHERE d.id = ?`, id); return row && mapDevice(row); }
-  if (entity === 'racks') { const row = get(db, `${rackSelect} WHERE r.id = ? GROUP BY r.id`, id); return row && mapRack(row); }
-  if (entity === 'cables') { const row = get(db, `${cableSelect} WHERE c.id = ?`, id); return row && mapCable(row); }
-  if (entity === 'vlans') { const row = get(db, 'SELECT * FROM vlans WHERE id = ?', id); return row && mapVlan(row); }
-  const row = get(db, `${logSelect} WHERE l.id = ?`, id);
+function readEntity(db: PatchnestDatabase, entity: Entity, id: string, tenantId: string): Row | undefined {
+  if (entity === 'devices') { const row = get(db, `${deviceSelect} WHERE d.id = ? AND d.tenant_id = ?`, id, tenantId); return row && mapDevice(row); }
+  if (entity === 'racks') { const row = get(db, `${rackSelect} WHERE r.id = ? AND r.tenant_id = ? GROUP BY r.id`, id, tenantId); return row && mapRack(row); }
+  if (entity === 'cables') { const row = get(db, `${cableSelect} WHERE c.id = ? AND c.tenant_id = ?`, id, tenantId); return row && mapCable(row); }
+  if (entity === 'vlans') {
+    const row = get(db, `SELECT v.*,s.name AS site_name FROM vlans v
+      LEFT JOIN sites s ON s.id = v.site_id WHERE v.id = ? AND v.tenant_id = ?`, id, tenantId);
+    return row && mapVlan(row);
+  }
+  const row = get(db, `${logSelect} WHERE l.id = ? AND l.tenant_id = ?`, id, tenantId);
   return row && mapServiceLog(row);
 }
 
-function listEntity(db: PatchnestDatabase, entity: Entity, query: JsonObject): { items: Row[]; total: number } {
+function listEntity(db: PatchnestDatabase, entity: Entity, query: JsonObject,
+  tenant: TenantSelection, tenancy: TenancyService): { items: Row[]; total: number } {
   const q = typeof query.q === 'string' ? query.q.trim().slice(0, 100) : '';
   const source = typeof query.source === 'string' ? query.source : '';
   const where: string[] = [];
@@ -221,7 +239,8 @@ function listEntity(db: PatchnestDatabase, entity: Entity, query: JsonObject): {
     if (q) { where.push('(c.label LIKE ? OR c.from_port LIKE ? OR c.to_port LIKE ?)'); args.push(...Array(3).fill(`%${q}%`)); }
     if (source) { where.push('c.source = ?'); args.push(source); }
   } else if (entity === 'vlans') {
-    sql = 'SELECT * FROM vlans v'; countSql = 'SELECT COUNT(*) AS n FROM vlans v'; order = ' ORDER BY v.number'; mapper = mapVlan;
+    sql = 'SELECT v.*,s.name AS site_name FROM vlans v LEFT JOIN sites s ON s.id = v.site_id';
+    countSql = 'SELECT COUNT(*) AS n FROM vlans v'; order = ' ORDER BY v.number'; mapper = mapVlan;
     if (q) { where.push('(v.name LIKE ? OR v.subnet LIKE ? OR v.site LIKE ?)'); args.push(...Array(3).fill(`%${q}%`)); }
     if (source) { where.push('v.source = ?'); args.push(source); }
   } else {
@@ -229,6 +248,14 @@ function listEntity(db: PatchnestDatabase, entity: Entity, query: JsonObject): {
     if (q) { where.push('(l.title LIKE ? OR l.details LIKE ?)'); args.push(...Array(2).fill(`%${q}%`)); }
     if (source) { where.push('l.source = ?'); args.push(source); }
     if (typeof query.deviceId === 'string') { where.push('l.device_id = ?'); args.push(query.deviceId); }
+  }
+  const alias = entity === 'devices' ? 'd' : entity === 'racks' ? 'r' :
+    entity === 'cables' ? 'c' : entity === 'vlans' ? 'v' : 'l';
+  where.unshift(`${alias}.tenant_id = ?`); args.unshift(tenant.id);
+  if (query.siteId !== undefined && query.siteId !== '') {
+    if (typeof query.siteId !== 'string') fail('siteId must be a string');
+    const siteId = tenancy.site(tenant.id, query.siteId).id;
+    where.push(`${alias}.site_id = ?`); args.push(siteId);
   }
   const clause = where.length ? ` WHERE ${where.join(' AND ')}` : '';
   const limit = query.limit === undefined ? 10_000 : integerValue(Number(query.limit), 'limit', 1, 10_000);
@@ -244,6 +271,7 @@ interface Field { key: string; column: string; kind: FieldKind; required?: boole
 const fields: Record<Entity, Field[]> = {
   racks: [
     { key: 'name', column: 'name', kind: 'string', required: true, max: 120 },
+    { key: 'siteId', column: 'site_id', kind: 'string', max: 100 },
     { key: 'site', column: 'site', kind: 'string', max: 120 },
     { key: 'floor', column: 'floor', kind: 'string', max: 50 },
     { key: 'room', column: 'room', kind: 'string', max: 120 },
@@ -253,6 +281,7 @@ const fields: Record<Entity, Field[]> = {
   ],
   devices: [
     { key: 'name', column: 'name', kind: 'string', required: true, max: 120 },
+    { key: 'siteId', column: 'site_id', kind: 'string', max: 100 },
     { key: 'hostname', column: 'hostname', kind: 'string', max: 255 },
     { key: 'ip', column: 'ip', kind: 'string', max: 45 },
     { key: 'mac', column: 'mac', kind: 'string', max: 17 },
@@ -270,6 +299,7 @@ const fields: Record<Entity, Field[]> = {
     { key: 'notes', column: 'notes', kind: 'string', max: 10_000 },
   ],
   cables: [
+    { key: 'siteId', column: 'site_id', kind: 'string', max: 100 },
     { key: 'fromDeviceId', column: 'from_device_id', kind: 'string', required: true, max: 100 },
     { key: 'fromPort', column: 'from_port', kind: 'string', required: true, max: 100 },
     { key: 'toDeviceId', column: 'to_device_id', kind: 'string', required: true, max: 100 },
@@ -280,6 +310,7 @@ const fields: Record<Entity, Field[]> = {
     { key: 'notes', column: 'notes', kind: 'string', max: 10_000 },
   ],
   vlans: [
+    { key: 'siteId', column: 'site_id', kind: 'string', max: 100 },
     { key: 'number', column: 'number', kind: 'int', required: true, min: 1, max: 4094 },
     { key: 'name', column: 'name', kind: 'string', required: true, max: 120 },
     { key: 'subnet', column: 'subnet', kind: 'string', max: 100 },
@@ -288,6 +319,7 @@ const fields: Record<Entity, Field[]> = {
     { key: 'notes', column: 'notes', kind: 'string', max: 10_000 },
   ],
   'service-logs': [
+    { key: 'siteId', column: 'site_id', kind: 'string', max: 100 },
     { key: 'deviceId', column: 'device_id', kind: 'string', required: true, max: 100 },
     { key: 'title', column: 'title', kind: 'string', required: true, max: 160 },
     { key: 'details', column: 'details', kind: 'string', max: 10_000 },
@@ -308,7 +340,7 @@ function parseFields(entity: Entity, body: JsonObject, create: boolean): Record<
     }
     if (field.kind === 'string') {
       const parsed = stringValue(value, field.key, field.max);
-      if (field.required && !parsed) fail(`${field.key} cannot be empty`);
+      if ((field.required || field.key === 'siteId') && !parsed) fail(`${field.key} cannot be empty`);
       result[field.column] = field.key === 'mac' ? normalizeMac(parsed) : parsed;
     } else if (field.kind === 'nullableString') {
       result[field.column] = nullableString(value, field.key);
@@ -333,10 +365,11 @@ function normalizeMac(value: string): string {
   return hex.match(/.{2}/g)!.join(':');
 }
 
-function assertReferences(db: PatchnestDatabase, entity: Entity, data: Record<string, Scalar>, current?: Row): void {
+function assertReferences(db: PatchnestDatabase, entity: Entity, data: Record<string, Scalar>,
+  tenantId: string, siteId: string, current?: Row): void {
   if (entity === 'racks' && current && data.height_u !== undefined) {
     const top = get(db, `SELECT MAX(rack_unit + rack_height_u - 1) AS top_unit FROM devices
-      WHERE rack_id = ? AND rack_unit IS NOT NULL`, String(current.id));
+      WHERE rack_id = ? AND tenant_id = ? AND rack_unit IS NOT NULL`, String(current.id), tenantId);
     if (Number(top?.top_unit ?? 0) > Number(data.height_u)) fail('Existing devices extend beyond rack height');
   }
   if (entity === 'devices') {
@@ -344,105 +377,188 @@ function assertReferences(db: PatchnestDatabase, entity: Entity, data: Record<st
     const rackUnit = data.rack_unit === undefined ? current?.rack_unit : data.rack_unit;
     const rackHeightU = data.rack_height_u === undefined ? current?.rack_height_u : data.rack_height_u;
     if (rackId) {
-      const rack = get(db, 'SELECT height_u FROM racks WHERE id = ?', String(rackId));
+      const rack = get(db, 'SELECT height_u,site_id FROM racks WHERE id = ? AND tenant_id = ?', String(rackId), tenantId);
       if (!rack) fail('rackId does not exist');
+      if (rack.site_id !== siteId) fail('rackId belongs to another site');
       if (rackUnit && Number(rackUnit) + Number(rackHeightU ?? 1) - 1 > Number(rack.height_u)) fail('Device extends beyond rack height');
       if (rackUnit) {
         const overlap = get(db, `SELECT id FROM devices WHERE rack_id = ? AND id <> ? AND rack_unit IS NOT NULL
-          AND rack_unit <= ? AND rack_unit + rack_height_u - 1 >= ? LIMIT 1`,
-          String(rackId), String(current?.id ?? ''), Number(rackUnit) + Number(rackHeightU ?? 1) - 1, Number(rackUnit));
+          AND tenant_id = ? AND rack_unit <= ? AND rack_unit + rack_height_u - 1 >= ? LIMIT 1`,
+          String(rackId), String(current?.id ?? ''), tenantId,
+          Number(rackUnit) + Number(rackHeightU ?? 1) - 1, Number(rackUnit));
         if (overlap) fail('Rack units are already occupied');
       }
     }
     const vlanId = data.vlan_id === undefined ? current?.vlan_id : data.vlan_id;
-    if (vlanId && !get(db, 'SELECT id FROM vlans WHERE id = ?', String(vlanId))) fail('vlanId does not exist');
+    if (vlanId) {
+      const vlan = get(db, 'SELECT site_id FROM vlans WHERE id = ? AND tenant_id = ?', String(vlanId), tenantId);
+      if (!vlan) fail('vlanId does not exist');
+    }
   }
   if (entity === 'cables') {
     for (const key of ['from_device_id', 'to_device_id']) {
       const id = data[key] === undefined ? current?.[key] : data[key];
-      if (!id || !get(db, 'SELECT id FROM devices WHERE id = ?', String(id))) fail(`${key} does not exist`);
+      const device = id ? get(db, 'SELECT site_id FROM devices WHERE id = ? AND tenant_id = ?', String(id), tenantId) : undefined;
+      if (!device) fail(`${key} does not exist`);
+      if (device.site_id !== siteId) fail(`${key} belongs to another site`);
+    }
+  }
+  if (entity === 'vlans') {
+    const number = data.number === undefined ? current?.number : data.number;
+    if (number !== undefined) {
+      const duplicate = get(db, `SELECT id FROM vlans WHERE tenant_id = ? AND site_id = ?
+        AND number = ? AND id <> ? LIMIT 1`, tenantId, siteId, Number(number), String(current?.id ?? ''));
+      if (duplicate) fail('VLAN number is already used at this site', 409);
     }
   }
   if (entity === 'service-logs') {
     const id = data.device_id === undefined ? current?.device_id : data.device_id;
-    if (!id || !get(db, 'SELECT id FROM devices WHERE id = ?', String(id))) fail('deviceId does not exist');
+    const device = id ? get(db, 'SELECT site_id FROM devices WHERE id = ? AND tenant_id = ?', String(id), tenantId) : undefined;
+    if (!device) fail('deviceId does not exist');
+    if (device.site_id !== siteId) fail('deviceId belongs to another site');
   }
 }
 
-function insertEntity(db: PatchnestDatabase, entity: Entity, body: JsonObject): Row {
+function recordSite(db: PatchnestDatabase, tenancy: TenancyService, tenant: TenantSelection,
+  entity: Entity, data: Record<string, Scalar>, current?: Row): { id: string; name: string } {
+  if (data.site_id) {
+    const site = tenancy.site(tenant.id, String(data.site_id));
+    return { id: site.id, name: site.name };
+  }
+  if (data.site && (entity === 'racks' || entity === 'vlans')) {
+    const name = String(data.site);
+    const found = get(db, 'SELECT id,name FROM sites WHERE tenant_id = ? AND name = ? COLLATE NOCASE', tenant.id, name);
+    if (found) return { id: String(found.id), name: String(found.name) };
+    if (tenancy.mode !== 'private') fail('Create the site before assigning inventory to it');
+    const id = randomUUID(), timestamp = now();
+    run(db, `INSERT INTO sites (id,tenant_id,name,location,enrollment_key_hash,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?)`, id, tenant.id, name, '', hashToken(randomBytes(32).toString('base64url')), timestamp, timestamp);
+    return { id, name };
+  }
+  if (current?.site_id) {
+    const site = tenancy.site(tenant.id, String(current.site_id));
+    return { id: site.id, name: site.name };
+  }
+  const relatedId = entity === 'devices' ? (data.rack_id || data.vlan_id) :
+    entity === 'cables' ? data.from_device_id : entity === 'service-logs' ? data.device_id : null;
+  if (relatedId) {
+    const table = entity === 'devices' ? (data.rack_id ? 'racks' : 'vlans') : 'devices';
+    const related = get(db, `SELECT site_id FROM ${table} WHERE id = ? AND tenant_id = ?`, String(relatedId), tenant.id);
+    if (related?.site_id) {
+      const site = tenancy.site(tenant.id, String(related.site_id));
+      return { id: site.id, name: site.name };
+    }
+  }
+  const site = tenancy.site(tenant.id);
+  return { id: site.id, name: site.name };
+}
+
+function insertEntity(db: PatchnestDatabase, entity: Entity, body: JsonObject,
+  tenant: TenantSelection, tenancy: TenancyService): Row {
   const data = parseFields(entity, body, true);
-  assertReferences(db, entity, data);
+  const site = recordSite(db, tenancy, tenant, entity, data);
+  data.site_id = site.id;
+  if (entity === 'racks') data.site = site.name;
+  if (entity === 'vlans') data.site = site.id;
+  assertReferences(db, entity, data, tenant.id, site.id);
   const id = randomUUID();
   const timestamp = now();
   const table = entity === 'service-logs' ? 'service_logs' : entity;
-  const columns = ['id', ...Object.keys(data), 'source', 'created_at'];
-  const values: Scalar[] = [id, ...Object.values(data), 'manual', timestamp];
+  const columns = ['id', 'tenant_id', ...Object.keys(data), 'source', 'created_at'];
+  const values: Scalar[] = [id, tenant.id, ...Object.values(data), 'manual', timestamp];
   if (entity !== 'service-logs') { columns.push('updated_at'); values.push(timestamp); }
   run(db, `INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`, ...values);
-  return readEntity(db, entity, id)!;
+  return readEntity(db, entity, id, tenant.id)!;
 }
 
-function updateEntity(db: PatchnestDatabase, entity: Entity, id: string, body: JsonObject): Row {
+function updateEntity(db: PatchnestDatabase, entity: Entity, id: string, body: JsonObject,
+  tenant: TenantSelection, tenancy: TenancyService): Row {
   if (entity === 'service-logs') fail('Service logs are immutable; add a new entry', 405);
   const table = entity;
-  const current = get(db, `SELECT * FROM ${table} WHERE id = ?`, id);
+  const current = get(db, `SELECT * FROM ${table} WHERE id = ? AND tenant_id = ?`, id, tenant.id);
   if (!current) fail('Not found', 404);
   const data = parseFields(entity, body, false);
   if (!Object.keys(data).length) fail('No fields to update');
-  assertReferences(db, entity, data, current);
+  const site = recordSite(db, tenancy, tenant, entity, data, current);
+  if (site.id !== current.site_id) {
+    const dependent = entity === 'racks' ? get(db, 'SELECT 1 AS x FROM devices WHERE rack_id = ? AND tenant_id = ? LIMIT 1', id, tenant.id) :
+      entity === 'vlans' ? get(db, 'SELECT 1 AS x FROM devices WHERE vlan_id = ? AND tenant_id = ? LIMIT 1', id, tenant.id) :
+      entity === 'devices' ? (current.agent_id ? { x: 1 } : undefined) ||
+        get(db, `SELECT 1 AS x FROM cables WHERE tenant_id = ? AND (from_device_id = ? OR to_device_id = ?) LIMIT 1`, tenant.id, id, id) ||
+        get(db, 'SELECT 1 AS x FROM service_logs WHERE device_id = ? AND tenant_id = ? LIMIT 1', id, tenant.id) : undefined;
+    if (dependent) fail('Remove linked records before moving this item to another site', 409);
+    data.site_id = site.id;
+  }
+  if (entity === 'racks' && (data.site_id || data.site)) data.site = site.name;
+  if (entity === 'vlans' && (data.site_id || data.site)) data.site = site.id;
+  assertReferences(db, entity, data, tenant.id, site.id, current);
   if (entity === 'devices' && current.source === 'agent') data.source = 'manual';
   data.updated_at = now();
   const columns = Object.keys(data);
-  run(db, `UPDATE ${table} SET ${columns.map((column) => `${column} = ?`).join(',')} WHERE id = ?`, ...Object.values(data), id);
-  return readEntity(db, entity, id)!;
+  run(db, `UPDATE ${table} SET ${columns.map((column) => `${column} = ?`).join(',')} WHERE id = ? AND tenant_id = ?`,
+    ...Object.values(data), id, tenant.id);
+  return readEntity(db, entity, id, tenant.id)!;
 }
 
-function deleteEntity(db: PatchnestDatabase, entity: Entity, id: string): void {
+function deleteEntity(db: PatchnestDatabase, entity: Entity, id: string, tenantId: string): void {
   const table = entity === 'service-logs' ? 'service_logs' : entity;
-  const result = db.prepare(`DELETE FROM ${table} WHERE id = ?`).run(id);
+  const result = db.prepare(`DELETE FROM ${table} WHERE id = ? AND tenant_id = ?`).run(id, tenantId);
   if (result.changes === 0) fail('Not found', 404);
 }
 
-function summary(db: PatchnestDatabase): Row {
-  const devices = all(db, 'SELECT status, agent_id, last_seen_at, source FROM devices');
+function summary(db: PatchnestDatabase, tenantId: string, siteId: string | null): Row {
+  const scope = (alias: string) => `${alias}.tenant_id = ?${siteId ? ` AND ${alias}.site_id = ?` : ''}`;
+  const args: Scalar[] = siteId ? [tenantId, siteId] : [tenantId];
+  const devices = all(db, `SELECT status, agent_id, last_seen_at, source FROM devices d WHERE ${scope('d')}`, ...args);
   const online = devices.filter((d) => d.status === 'online' && (!d.agent_id || isFresh(d.last_seen_at))).length;
   const offline = devices.filter((d) => d.status === 'offline' || (d.agent_id && d.status === 'online' && !isFresh(d.last_seen_at))).length;
-  const agents = all(db, 'SELECT last_seen_at FROM agents');
+  const agents = all(db, `SELECT last_seen_at FROM agents a WHERE ${scope('a')}`, ...args);
   const rack = get(db, `SELECT COUNT(*) AS total, COALESCE(SUM(height_u),0) AS total_u,
-    COALESCE(SUM(power_capacity_watts),0) AS power_capacity FROM racks`)!;
+    COALESCE(SUM(power_capacity_watts),0) AS power_capacity FROM racks r WHERE ${scope('r')}`, ...args)!;
   const used = get(db, `SELECT COALESCE(SUM(CASE WHEN rack_id IS NOT NULL THEN rack_height_u ELSE 0 END),0) AS occupied_u,
-    COALESCE(SUM(CASE WHEN rack_id IS NOT NULL THEN power_draw_watts ELSE 0 END),0) AS power_draw FROM devices`)!;
+    COALESCE(SUM(CASE WHEN rack_id IS NOT NULL THEN power_draw_watts ELSE 0 END),0) AS power_draw
+    FROM devices d WHERE ${scope('d')}`, ...args)!;
   return {
     devices: { total: devices.length, online, offline, unknown: devices.length - online - offline },
     agents: { total: agents.length, online: agents.filter((a) => isFresh(a.last_seen_at)).length },
     racks: { total: rack.total, occupiedUnits: used.occupied_u, totalUnits: rack.total_u },
-    cables: { total: get(db, 'SELECT COUNT(*) AS n FROM cables')!.n },
-    vlans: { total: get(db, 'SELECT COUNT(*) AS n FROM vlans')!.n },
+    cables: { total: get(db, `SELECT COUNT(*) AS n FROM cables c WHERE ${scope('c')}`, ...args)!.n },
+    vlans: { total: get(db, `SELECT COUNT(*) AS n FROM vlans v WHERE ${scope('v')}`, ...args)!.n },
     power: { drawWatts: used.power_draw, capacityWatts: rack.power_capacity },
     demoRecords: devices.filter((d) => d.source === 'demo').length,
-    lastScanAt: get(db, 'SELECT MAX(received_at) AS value FROM agent_runs')?.value ?? null,
+    lastScanAt: get(db, `SELECT MAX(ar.received_at) AS value FROM agent_runs ar
+      JOIN agents a ON a.id = ar.agent_id WHERE ${scope('a')}`, ...args)?.value ?? null,
   };
 }
 
-function registerCrud(app: FastifyInstance, db: PatchnestDatabase, entity: Entity): void {
+function registerCrud(app: FastifyInstance, db: PatchnestDatabase, entity: Entity,
+  tenancy: TenancyService): void {
   const base = `/api/${entity}`;
-  app.get(base, async (request) => listEntity(db, entity, request.query as JsonObject));
+  app.get(base, async (request) => listEntity(db, entity, request.query as JsonObject,
+    await tenancy.select(request), tenancy));
   app.get(`${base}/:id`, async (request) => {
     const { id } = request.params as { id: string };
-    return readEntity(db, entity, id) ?? fail('Not found', 404);
+    const tenant = await tenancy.select(request);
+    return readEntity(db, entity, id, tenant.id) ?? fail('Not found', 404);
   });
   app.post(base, async (request, reply) => {
-    const item = insertEntity(db, entity, bodyObject(request.body));
-    reply.code(201);
-    return item;
+    const tenant = await tenancy.select(request);
+    if (tenant.role === 'member' || tenant.role === 'owner') {
+      const item = insertEntity(db, entity, bodyObject(request.body), tenant, tenancy);
+      reply.code(201);
+      return item;
+    }
+    fail('Workspace write access is required', 403);
   });
   if (entity !== 'service-logs') app.patch(`${base}/:id`, async (request) => {
     const { id } = request.params as { id: string };
-    return updateEntity(db, entity, id, bodyObject(request.body));
+    const tenant = await tenancy.select(request);
+    return updateEntity(db, entity, id, bodyObject(request.body), tenant, tenancy);
   });
   app.delete(`${base}/:id`, async (request, reply) => {
     const { id } = request.params as { id: string };
-    deleteEntity(db, entity, id);
+    const tenant = await tenancy.select(request);
+    deleteEntity(db, entity, id, tenant.id);
     reply.code(204).send();
   });
 }
@@ -473,6 +589,11 @@ function serveBuiltWeb(app: FastifyInstance, webDist: string): void {
 export async function buildServer(options: ServerOptions = {}): Promise<FastifyInstance> {
   const ownedDb = !options.db;
   const db = options.db ?? openDatabase(options.dbPath);
+  const tenancyMode = options.tenancyMode ?? process.env.PATCHNEST_TENANCY_MODE ?? 'private';
+  if (tenancyMode !== 'private' && tenancyMode !== 'managed') throw new Error('PATCHNEST_TENANCY_MODE must be private or managed');
+  if (tenancyMode === 'private' && Number(get(db, 'SELECT COUNT(*) AS n FROM tenants')?.n ?? 0) > 1) {
+    throw new Error('Multiple tenants exist; start with PATCHNEST_TENANCY_MODE=managed');
+  }
   const app = Fastify({
     logger: options.logger ?? false, bodyLimit: 5 * 1024 * 1024,
     trustProxy: options.trustProxy ?? process.env.PATCHNEST_TRUST_PROXY ?? false,
@@ -500,11 +621,12 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     db, adminToken, credentialKey,
     publicUrl: options.publicOrigin ?? process.env.PATCHNEST_PUBLIC_ORIGIN,
     allowLegacyBearer: options.allowLegacyBearer ?? process.env.PATCHNEST_ENABLE_LEGACY_TOKEN_AUTH === '1',
-    env: options.authEnv,
+    env: { ...(options.authEnv ?? process.env), PATCHNEST_TENANCY_MODE: tenancyMode },
     entraProvider: options.entraProvider,
     ldapConfig: options.ldapConfig,
     ldapAuthenticator: options.ldapAuthenticator,
   });
+  const tenancy = registerTenancyRoutes(app, { db, auth, mode: tenancyMode });
   app.addHook('onRequest', async (request) => {
     const path = request.url.split('?', 1)[0];
     if (!path.startsWith('/api/') || path === '/api/health' || path.startsWith('/api/auth/') || path === '/api/agents/register' ||
@@ -514,8 +636,14 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     await auth.authorizeAdmin(request);
   });
   app.get('/api/health', async () => ({ status: 'ok', time: now() }));
-  app.get('/api/summary', async () => summary(db));
-  for (const entity of ['racks', 'devices', 'cables', 'vlans', 'service-logs'] as Entity[]) registerCrud(app, db, entity);
+  app.get('/api/summary', async (request) => {
+    const tenant = await tenancy.select(request);
+    const query = request.query as JsonObject;
+    const siteId = query.siteId === undefined || query.siteId === '' ? null :
+      tenancy.site(tenant.id, stringValue(query.siteId, 'siteId', 100)).id;
+    return summary(db, tenant.id, siteId);
+  });
+  for (const entity of ['racks', 'devices', 'cables', 'vlans', 'service-logs'] as Entity[]) registerCrud(app, db, entity, tenancy);
   app.get('/api/agent-releases', async () => {
     try {
       const items = await releaseCatalog.list();
@@ -524,15 +652,24 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
       fail('Official Patchnest releases are temporarily unavailable', 503);
     }
   });
-  app.get('/api/agents', async () => {
-    const rows = all(db, `SELECT a.*, COUNT(d.id) AS device_count FROM agents a
-      LEFT JOIN devices d ON d.agent_id = a.id GROUP BY a.id ORDER BY a.name COLLATE NOCASE`);
+  app.get('/api/agents', async (request) => {
+    const tenant = await tenancy.select(request);
+    const query = request.query as JsonObject;
+    const siteId = query.siteId === undefined || query.siteId === '' ? null :
+      tenancy.site(tenant.id, stringValue(query.siteId, 'siteId', 100)).id;
+    const rows = all(db, `SELECT a.*,s.name AS site_name,COUNT(d.id) AS device_count FROM agents a
+      LEFT JOIN devices d ON d.agent_id = a.id AND d.tenant_id = a.tenant_id
+      LEFT JOIN sites s ON s.id = a.site_id WHERE a.tenant_id = ?
+      ${siteId ? 'AND a.site_id = ?' : ''} GROUP BY a.id ORDER BY a.name COLLATE NOCASE`,
+    ...(siteId ? [tenant.id, siteId] : [tenant.id]));
     return { items: rows.map(mapAgent), total: rows.length };
   });
   app.get('/api/agents/:id', async (request) => {
+    const tenant = await tenancy.select(request);
     const { id } = request.params as { id: string };
-    const row = get(db, `SELECT a.*, COUNT(d.id) AS device_count FROM agents a
-      LEFT JOIN devices d ON d.agent_id = a.id WHERE a.id = ? GROUP BY a.id`, id);
+    const row = get(db, `SELECT a.*,s.name AS site_name,COUNT(d.id) AS device_count FROM agents a
+      LEFT JOIN devices d ON d.agent_id = a.id AND d.tenant_id = a.tenant_id
+      LEFT JOIN sites s ON s.id = a.site_id WHERE a.id = ? AND a.tenant_id = ? GROUP BY a.id`, id, tenant.id);
     return row ? mapAgent(row) : fail('Not found', 404);
   });
   app.get('/api/agents/:id/update', async (request, reply) => {
@@ -550,8 +687,9 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     return { desiredVersion };
   });
   app.patch('/api/agents/:id/update', async (request) => {
+    const tenant = await tenancy.select(request);
     const { id } = request.params as { id: string };
-    if (!get(db, 'SELECT id FROM agents WHERE id = ?', id)) fail('Agent not found', 404);
+    if (!get(db, 'SELECT id FROM agents WHERE id = ? AND tenant_id = ?', id, tenant.id)) fail('Agent not found', 404);
     const body = bodyObject(request.body);
     for (const key of Object.keys(body)) if (!['autoUpdate', 'desiredVersion'].includes(key)) fail(`Unknown field: ${key}`);
     if (typeof body.autoUpdate !== 'boolean') fail('autoUpdate must be a boolean');
@@ -565,10 +703,11 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
       if (!releases.some((release) => release.version === desiredVersion)) fail('Release is not available with all agent binaries and checksums');
     }
     const timestamp = now();
-    run(db, 'UPDATE agents SET auto_update = ?, desired_version = ?, desired_version_at = ? WHERE id = ?',
-      body.autoUpdate ? 1 : 0, desiredVersion, desiredVersion ? timestamp : null, id);
-    const row = get(db, `SELECT a.*, COUNT(d.id) AS device_count FROM agents a
-      LEFT JOIN devices d ON d.agent_id = a.id WHERE a.id = ? GROUP BY a.id`, id);
+    run(db, 'UPDATE agents SET auto_update = ?, desired_version = ?, desired_version_at = ? WHERE id = ? AND tenant_id = ?',
+      body.autoUpdate ? 1 : 0, desiredVersion, desiredVersion ? timestamp : null, id, tenant.id);
+    const row = get(db, `SELECT a.*,s.name AS site_name,COUNT(d.id) AS device_count FROM agents a
+      LEFT JOIN devices d ON d.agent_id = a.id AND d.tenant_id = a.tenant_id
+      LEFT JOIN sites s ON s.id = a.site_id WHERE a.id = ? AND a.tenant_id = ? GROUP BY a.id`, id, tenant.id);
     return mapAgent(row!);
   });
   app.post('/api/agents/:id/status', async (request) => {
@@ -577,8 +716,10 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     const body = bodyObject(request.body);
     for (const key of Object.keys(body)) {
       if (!['version', 'os', 'arch', 'hostname', 'installType', 'networks', 'scanInterval', 'updateCheckInterval',
-        'updateEnabled', 'updateState', 'updateError'].includes(key)) fail(`Unknown field: ${key}`);
+        'updateEnabled', 'updateState', 'updateError', 'siteId', 'siteName', 'tenantId'].includes(key)) fail(`Unknown field: ${key}`);
     }
+    if (body.siteId !== undefined && body.siteId !== previous.site_id) fail('Agent site does not match enrollment', 409);
+    if (body.tenantId !== undefined && body.tenantId !== previous.tenant_id) fail('Agent tenant does not match enrollment', 409);
     const version = stringValue(body.version, 'version', 50);
     if (!/^[0-9A-Za-z][0-9A-Za-z.+-]{0,49}$/.test(version)) fail('version is invalid');
     const os = stringValue(body.os, 'os', 30);
@@ -611,37 +752,48 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
   });
   app.get('/api/agents/:id/config', async (request) => {
     const { id } = request.params as { id: string };
-    const agent = get(db, 'SELECT token_hash FROM agents WHERE id = ?', id);
+    const agent = get(db, 'SELECT token_hash,tenant_id FROM agents WHERE id = ?', id);
     if (!agent) fail('Agent not found', 404);
     const header = request.headers.authorization;
     const bearer = header?.startsWith('Bearer ') ? header.slice(7) : '';
     const agentAuthenticated = Boolean(bearer && equalSecrets(hashToken(bearer), String(agent.token_hash)));
-    if (!agentAuthenticated) await auth.authorizeAdmin(request);
+    if (!agentAuthenticated) {
+      const tenant = await tenancy.select(request);
+      if (agent.tenant_id !== tenant.id) fail('Agent not found', 404);
+    }
     const config = readAgentConfig(db, id, credentialKey);
     return agentAuthenticated ? config : redactAgentConfig(config);
   });
   app.patch('/api/agents/:id/config', async (request) => {
+    const tenant = await tenancy.select(request);
     const { id } = request.params as { id: string };
-    if (!get(db, 'SELECT id FROM agents WHERE id = ?', id)) fail('Agent not found', 404);
+    if (!get(db, 'SELECT id FROM agents WHERE id = ? AND tenant_id = ?', id, tenant.id)) fail('Agent not found', 404);
     return redactAgentConfig(writeAgentConfig(db, id, request.body, credentialKey));
   });
   app.get('/api/agents/:id/topology', async (request) => {
+    const tenant = await tenancy.select(request);
     const { id } = request.params as { id: string };
-    if (!get(db, 'SELECT id FROM agents WHERE id = ?', id)) fail('Agent not found', 404);
+    if (!get(db, 'SELECT id FROM agents WHERE id = ? AND tenant_id = ?', id, tenant.id)) fail('Agent not found', 404);
     return listSwitches(db, id);
   });
   app.delete('/api/agents/:id', async (request, reply) => {
+    const tenant = await tenancy.select(request);
     const { id } = request.params as { id: string };
-    run(db, "UPDATE devices SET status = 'offline' WHERE agent_id = ?", id);
-    const result = db.prepare('DELETE FROM agents WHERE id = ?').run(id);
+    if (!get(db, 'SELECT id FROM agents WHERE id = ? AND tenant_id = ?', id, tenant.id)) fail('Not found', 404);
+    run(db, "UPDATE devices SET status = 'offline' WHERE agent_id = ? AND tenant_id = ?", id, tenant.id);
+    const result = db.prepare('DELETE FROM agents WHERE id = ? AND tenant_id = ?').run(id, tenant.id);
     if (!result.changes) fail('Not found', 404);
     reply.code(204).send();
   });
   app.post('/api/agents/register', async (request, reply) => {
     const configuredKey = options.bootstrapKey ?? process.env.PATCHNEST_BOOTSTRAP_KEY;
-    if (!configuredKey) fail('Agent registration is disabled until PATCHNEST_BOOTSTRAP_KEY is set', 503);
     const suppliedKey = request.headers['x-bootstrap-key'];
-    if (typeof suppliedKey !== 'string' || !equalSecrets(suppliedKey, configuredKey)) fail('Invalid bootstrap key', 401);
+    if (typeof suppliedKey !== 'string' || !suppliedKey) fail('Invalid bootstrap key', 401);
+    const site = get(db, `SELECT id,tenant_id,name FROM sites WHERE enrollment_key_hash = ?`, hashToken(suppliedKey));
+    const legacy = tenancyMode === 'private' && Boolean(configuredKey && equalSecrets(suppliedKey, configuredKey));
+    const enrollment = site ?? (legacy ? get(db, 'SELECT id,tenant_id,name FROM sites WHERE id = ? AND tenant_id = ?',
+      DEFAULT_SITE_ID, DEFAULT_TENANT_ID) : undefined);
+    if (!enrollment) fail('Invalid bootstrap key', 401);
     const body = bodyObject(request.body);
     const name = stringValue(body.name, 'name', 120);
     const hostname = stringValue(body.hostname, 'hostname', 255);
@@ -650,14 +802,15 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     if (!name || !hostname || !platform) fail('name, hostname and platform are required');
     const id = randomUUID();
     const token = randomBytes(32).toString('base64url');
-    run(db, `INSERT INTO agents (id,name,hostname,platform,version,token_hash,created_at)
-      VALUES (?,?,?,?,?,?,?)`, id, name, hostname, platform, version, hashToken(token), now());
+    run(db, `INSERT INTO agents (id,tenant_id,site_id,name,hostname,platform,version,token_hash,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?)`, id, String(enrollment.tenant_id), String(enrollment.id), name, hostname, platform,
+      version, hashToken(token), now());
     reply.code(201);
-    return { agentId: id, token };
+    return { agentId: id, token, siteId: enrollment.id, siteName: enrollment.name, tenantId: enrollment.tenant_id };
   });
   app.post('/api/agents/:id/observations', async (request) => {
     const { id } = request.params as { id: string };
-    const agent = get(db, 'SELECT token_hash FROM agents WHERE id = ?', id);
+    const agent = get(db, 'SELECT token_hash,tenant_id,site_id FROM agents WHERE id = ?', id);
     if (!agent) fail('Agent not found', 404);
     const authorization = request.headers.authorization;
     if (!authorization?.startsWith('Bearer ') || !equalSecrets(hashToken(authorization.slice(7)), String(agent.token_hash))) {
@@ -686,19 +839,23 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
       };
     });
     const receivedAt = now();
+    const tenantId = String(agent.tenant_id), siteId = String(agent.site_id);
     db.exec('BEGIN IMMEDIATE');
     try {
       for (const host of hosts) {
-        let device = host.mac ? get(db, `SELECT * FROM devices WHERE source != 'demo' AND (mac = ? OR observed_mac = ?)
-          ORDER BY source = 'manual' DESC LIMIT 1`, host.mac, host.mac) : undefined;
+        let device = host.mac ? get(db, `SELECT * FROM devices WHERE tenant_id = ? AND site_id = ?
+          AND source != 'demo' AND (mac = ? OR observed_mac = ?)
+          ORDER BY source = 'manual' DESC LIMIT 1`, tenantId, siteId, host.mac, host.mac) : undefined;
         if (!device) device = host.mac
-          ? get(db, `SELECT * FROM devices WHERE agent_id = ? AND (observed_ip = ? OR ip = ?)
+          ? get(db, `SELECT * FROM devices WHERE tenant_id = ? AND site_id = ? AND agent_id = ? AND (observed_ip = ? OR ip = ?)
               AND (mac = ? OR observed_mac = ? OR (mac = '' AND observed_mac = '')) LIMIT 1`,
-              id, host.ip, host.ip, host.mac, host.mac)
-          : get(db, 'SELECT * FROM devices WHERE agent_id = ? AND (observed_ip = ? OR ip = ?) LIMIT 1', id, host.ip, host.ip);
+              tenantId, siteId, id, host.ip, host.ip, host.mac, host.mac)
+          : get(db, `SELECT * FROM devices WHERE tenant_id = ? AND site_id = ? AND agent_id = ?
+              AND (observed_ip = ? OR ip = ?) LIMIT 1`, tenantId, siteId, id, host.ip, host.ip);
         if (!device) {
-          const candidates = all(db, `SELECT * FROM devices WHERE source = 'manual' AND ip = ?
-            AND mac = '' AND observed_mac = '' LIMIT 2`, host.ip);
+          const candidates = all(db, `SELECT * FROM devices WHERE tenant_id = ? AND site_id = ?
+            AND source = 'manual' AND ip = ? AND mac = '' AND observed_mac = '' LIMIT 2`,
+          tenantId, siteId, host.ip);
           if (candidates.length === 1) device = candidates[0];
         }
         if (device) {
@@ -706,26 +863,28 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
           run(db, `UPDATE devices SET name = ?, hostname = ?, ip = ?, mac = ?, os = ?,
             observed_ip = ?, observed_mac = ?, observed_hostname = ?, observed_os = ?, status = 'online',
             ports_json = ?, services_json = ?, agent_id = ?, first_seen_at = COALESCE(first_seen_at, ?),
-            last_seen_at = ?, updated_at = ? WHERE id = ?`,
+            last_seen_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND site_id = ?`,
             manual ? String(device.name) : (host.hostname || host.ip),
             manual ? String(device.hostname) : host.hostname,
             manual ? String(device.ip) : host.ip,
             manual ? String(device.mac) : (host.mac || String(device.mac ?? '')),
             manual ? String(device.os) : host.os,
             host.ip, host.mac || String(device.observed_mac ?? ''), host.hostname, host.os,
-            JSON.stringify(host.ports), JSON.stringify(host.services), id, receivedAt, receivedAt, receivedAt, String(device.id));
+            JSON.stringify(host.ports), JSON.stringify(host.services), id, receivedAt, receivedAt, receivedAt,
+            String(device.id), tenantId, siteId);
         } else {
-          run(db, `INSERT INTO devices (id,name,hostname,ip,mac,os,status,ports_json,services_json,source,
+          run(db, `INSERT INTO devices (id,tenant_id,site_id,name,hostname,ip,mac,os,status,ports_json,services_json,source,
             agent_id,observed_ip,observed_mac,observed_hostname,observed_os,
             first_seen_at,last_seen_at,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,'online',?,?,'agent',?,?,?,?,?,?,?,?,?)`,
-            randomUUID(), host.hostname || host.ip, host.hostname, host.ip, host.mac, host.os,
+            VALUES (?,?,?,?,?,?,?,?,'online',?,?,'agent',?,?,?,?,?,?,?,?,?)`,
+            randomUUID(), tenantId, siteId, host.hostname || host.ip, host.hostname, host.ip, host.mac, host.os,
             JSON.stringify(host.ports), JSON.stringify(host.services), id, host.ip, host.mac, host.hostname, host.os,
             receivedAt, receivedAt, receivedAt, receivedAt);
         }
       }
       saveSwitches(db, id, observedAt, receivedAt, switches);
-      run(db, 'UPDATE agents SET last_seen_at = ? WHERE id = ?', receivedAt, id);
+      run(db, 'UPDATE agents SET last_seen_at = ? WHERE id = ? AND tenant_id = ? AND site_id = ?',
+        receivedAt, id, tenantId, siteId);
       run(db, 'INSERT INTO agent_runs (id,agent_id,observed_at,received_at,host_count,switch_count) VALUES (?,?,?,?,?,?)',
         randomUUID(), id, observedAt, receivedAt, hosts.length, switches.length);
       db.exec('COMMIT');
@@ -736,8 +895,9 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     return { accepted: true, count: hosts.length, switchCount: switches.length, observedAt };
   });
   app.get('/api/agents/:id/runs', async (request) => {
+    const tenant = await tenancy.select(request);
     const { id } = request.params as { id: string };
-    if (!get(db, 'SELECT id FROM agents WHERE id = ?', id)) fail('Agent not found', 404);
+    if (!get(db, 'SELECT id FROM agents WHERE id = ? AND tenant_id = ?', id, tenant.id)) fail('Agent not found', 404);
     const rows = all(db, 'SELECT id, observed_at, received_at, host_count, switch_count FROM agent_runs WHERE agent_id = ? ORDER BY received_at DESC LIMIT 100', id);
     return { items: rows.map((r) => ({ id: r.id, observedAt: r.observed_at, receivedAt: r.received_at,
       hostCount: r.host_count, switchCount: r.switch_count })), total: rows.length };

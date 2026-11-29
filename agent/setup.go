@@ -32,6 +32,7 @@ func configureAgentConfig(path string) error {
 	reader := bufio.NewReader(os.Stdin)
 	fmt.Println("Patchnest agent setup")
 	fmt.Println("Use CIDRs for networks you own or are authorized to scan.")
+	fmt.Println("After saving, use the enrollment key shown for this site in Patchnest.")
 	for {
 		if c.ServerURL, err = setupPrompt(reader, "Patchnest server URL", c.ServerURL); err != nil { return err }
 		if c.Name, err = setupPrompt(reader, "Agent name", c.Name); err != nil { return err }

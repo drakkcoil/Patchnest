@@ -66,7 +66,11 @@ func ensureRegistration(ctx context.Context, api *apiClient, c *config, saved *r
 	*saved = registered
 	c.BootstrapKey = ""
 	os.Unsetenv("PATCHNEST_BOOTSTRAP_KEY")
-	log.Printf("registered agent %s", saved.AgentID)
+	if saved.SiteName != "" {
+		log.Printf("registered agent %s at site %q", saved.AgentID, saved.SiteName)
+	} else {
+		log.Printf("registered agent %s", saved.AgentID)
+	}
 	return nil
 }
 

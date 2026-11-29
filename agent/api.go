@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-var version = "0.3.0"
+var version = "0.4.0"
 
 type apiClient struct {
 	baseURL string
@@ -22,8 +22,11 @@ type apiClient struct {
 }
 
 type registration struct {
-	AgentID string `json:"agentId"`
-	Token   string `json:"token"`
+	AgentID  string `json:"agentId"`
+	Token    string `json:"token"`
+	SiteID   string `json:"siteId,omitempty"`
+	SiteName string `json:"siteName,omitempty"`
+	TenantID string `json:"tenantId,omitempty"`
 }
 
 type observation struct {
@@ -57,7 +60,7 @@ func newAPIClient(serverURL string) *apiClient {
 func (a *apiClient) register(ctx context.Context, name, bootstrapKey string) (registration, error) {
 	var result registration
 	if bootstrapKey == "" {
-		return result, fmt.Errorf("first registration requires PATCHNEST_BOOTSTRAP_KEY or bootstrap_key in config")
+		return result, fmt.Errorf("first registration requires a site enrollment key in PATCHNEST_BOOTSTRAP_KEY or bootstrap_key in config")
 	}
 	hostname, err := localHostname()
 	if err != nil {

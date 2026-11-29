@@ -14,11 +14,12 @@ It is an early, self-hosted product for homelabs and small infrastructure teams.
 - **Network plan:** Record VLAN IDs, subnets, gateways, sites, and notes.
 - **Local discovery:** Run a small Windows or Linux collector on chosen private CIDRs. It uses bounded TCP probes, reverse DNS, and the local neighbor table, then sends observations over an authenticated outbound connection. Manually entered names, models, rack placement, and notes survive later observations.
 - **Switch discovery:** Configure each agent's SNMP targets in the web app. SNMP v1/v2c/v3 can collect system identity, interfaces, LLDP/CDP neighbors, and bridge forwarding tables, depending on what the switch exposes. View reported topology and MAC-to-port records without overwriting manually documented cables.
-- **Agent management:** Install from guided Linux or Windows setup, see each agent's version and configuration in the web app, and choose automatic updates or a specific official release. Each installation controls whether remote updates are allowed.
+- **Agent management:** Enroll a Windows or Linux agent at each site with that site's key, see each agent's version and configuration in the web app, and choose automatic updates or a specific official release. Each installation controls whether remote updates are allowed.
+- **Workspaces and sites:** Private hosting uses one workspace with as many sites as needed. Managed hosting can separate customer workspaces, members, inventory, and site-bound agents in one deployment.
 - **Administrator sign-in:** Create the first local account with a one-time server token, then sign in with a password and an HttpOnly browser session. Add an authenticator app or passkeys from account settings. Microsoft Entra ID and LDAP are optional providers.
 - **Data portability:** Export the visible workspace as JSON. Sample records are clearly labeled as demo data.
 
-Switch discovery depends on device MIB support and read-only SNMP access. Neighbor reports and learned MAC entries are observations; they do not prove a physical cable path. Floor plans, QR labels, multi-tenant access, and automated reconciliation are future work.
+Switch discovery depends on device MIB support and read-only SNMP access. Neighbor reports and learned MAC entries are observations; they do not prove a physical cable path. Floor plans, QR labels, and automated reconciliation are future work.
 
 ## Quick start
 
@@ -29,16 +30,24 @@ git clone https://github.com/drakkcoil/Patchnest.git
 cd Patchnest
 cp .env.example .env
 # Edit .env: set separate long random secrets for the admin token,
-# agent bootstrap key, and credential key (at least 32 characters).
+# default-site bootstrap key, and credential key (at least 32 characters).
 npm install
 npm run dev
 ```
 
 Open **http://127.0.0.1:4100**. At first setup, enter `PATCHNEST_ADMIN_TOKEN` from `.env` and choose a local administrator username and password. The token is used to create that account; subsequent browser visits use account sign-in and an HttpOnly session cookie. In account settings, you can add an authenticator app and save the one-time recovery codes, or add a passkey. Keep `PATCHNEST_CREDENTIAL_KEY` stable so existing authenticator secrets and saved SNMP credentials remain readable.
 
-`PATCHNEST_BOOTSTRAP_KEY` is separate. Agents use it only for first enrollment, then receive their own token. Once a local administrator exists or an SSO provider is configured, the admin bearer token no longer opens the dashboard API by default. Existing token-based integrations can opt back in with `PATCHNEST_ENABLE_LEGACY_TOKEN_AUTH=1`; that mode bypasses account MFA, so use it only during a planned migration.
+`PATCHNEST_BOOTSTRAP_KEY` is separate. In private hosting, it enrolls agents into the default site. For additional sites, create a site and use its enrollment key. Managed multi-tenant hosting accepts site keys only. Once enrolled, each agent has its own token. Once a local administrator exists or an SSO provider is configured, the admin bearer token no longer opens the dashboard API by default. Existing token-based integrations can opt back in with `PATCHNEST_ENABLE_LEGACY_TOKEN_AUTH=1`; that mode bypasses account MFA, so use it only during a planned migration.
 
 To explore with clearly labeled sample records, add `PATCHNEST_DEMO=1` to `.env` before starting. Run `npm run demo:clear` to remove those records. Patchnest stores SQLite data at `./data/patchnest.sqlite` by default.
+
+### Private or managed hosting
+
+`PATCHNEST_TENANCY_MODE=private` is the default. It keeps one workspace and lets you create multiple sites from the web app. Deploy one agent at each site that needs network discovery, using the enrollment key shown when that site is created or rotated. The key can enroll more than one agent until you rotate it; rotation does not revoke agents that already have their own tokens. Existing inventory and old free-text site labels are migrated into the default workspace and site records.
+
+Set `PATCHNEST_TENANCY_MODE=managed` before onboarding customers to enable separate workspaces in one deployment. The first local account becomes the platform administrator and can create customer workspaces. Workspace owners can create sites and one-use invitations; invited people can create a local account or join after Entra/LDAP sign-in. A signed-in user can select only workspaces where they have membership, and the API scopes inventory and agents to the selected workspace. Managed agent enrollment accepts site keys only. A database containing multiple workspaces cannot start in private mode, which prevents accidentally hiding customer data.
+
+Managed mode currently uses one server-wide Entra configuration and one LDAP directory configuration. Customer access is granted through workspace invitations. The SQLite database and encryption key are shared across workspaces, so back up and protect the whole deployment as one service.
 
 ### Connect from another machine
 
@@ -56,7 +65,7 @@ See [API setup](apps/api/README.md) and [agent setup](agent/README.md) for confi
 
 ### Install a network agent
 
-Open the **Agents** page in Patchnest for the installer links. On Windows, run the matching `Patchnest-Agent-Setup-amd64.exe` or `Patchnest-Agent-Setup-arm64.exe` from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest). The setup wizard collects the Patchnest URL, allowed network ranges, agent name, scan interval, and first-use bootstrap key. On Linux, download and run `install-linux.sh` from the same release with `sudo`; it guides you through those settings and installs a systemd service.
+Create the destination site in Patchnest and copy its enrollment key when it is shown. Open the **Agents** page for installer links. On Windows, run the matching `Patchnest-Agent-Setup-amd64.exe` or `Patchnest-Agent-Setup-arm64.exe` from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest). The wizard collects the Patchnest URL, allowed network ranges, agent name, scan interval, and site enrollment key. On Linux, download and run `install-linux.sh` from the same release with `sudo`; it guides you through those settings and installs a systemd service. Deploy an agent on a host at each site whose networks you want to discover.
 
 Once enrolled, the Agents page shows reported platform, version, authorized networks, scan interval, and update status. Choose **Automatic updates** or request a specific release there. The installed agent checks periodically and only applies a newer official release when local remote updates are enabled. Release binaries are checked against `SHA256SUMS` before replacement. See [agent setup](agent/README.md) for offline installation, reconfiguration, and service details.
 

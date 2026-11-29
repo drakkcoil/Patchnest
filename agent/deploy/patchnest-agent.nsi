@@ -1,5 +1,5 @@
 ; Build from the repository root:
-; makensis /DARCH=amd64 /DVERSION=0.3.0 agent/deploy/patchnest-agent.nsi
+; makensis /DARCH=amd64 /DVERSION=0.4.0 agent/deploy/patchnest-agent.nsi
 !ifndef ARCH
   !error "Pass /DARCH=amd64 or /DARCH=arm64"
 !endif
@@ -137,7 +137,7 @@ Function DiscoveryPage
   ${NSD_CreateText} 0 12u 100% 12u "$Networks"
   Pop $NetworksInput
 
-  ${NSD_CreateLabel} 0 32u 100% 11u "Bootstrap key (leave blank for an already enrolled agent)"
+  ${NSD_CreateLabel} 0 32u 100% 11u "Site enrollment key (from Sites; blank if already enrolled)"
   Pop $0
   ${NSD_CreatePassword} 0 44u 100% 12u "$BootstrapKey"
   Pop $BootstrapInput
@@ -168,7 +168,7 @@ Function DiscoveryLeave
   IfFileExists "$COMMONPROGRAMDATA\Patchnest Agent\state.json" hasState needsKey
 needsKey:
     ${If} $BootstrapKey == ""
-      MessageBox MB_ICONEXCLAMATION "Enter a bootstrap key from the Agents page to enroll this computer."
+      MessageBox MB_ICONEXCLAMATION "Enter the enrollment key for this site from Patchnest Sites."
       Abort
     ${EndIf}
 hasState:
