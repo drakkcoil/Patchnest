@@ -107,9 +107,8 @@ function readCookie(request: FastifyRequest, name: string): string | null {
   return null;
 }
 function appendCookie(reply: FastifyReply, cookie: string): void {
-  const existing = reply.getHeader('set-cookie');
-  if (!existing) reply.header('Set-Cookie', cookie);
-  else reply.header('Set-Cookie', Array.isArray(existing) ? [...existing, cookie] : [String(existing), cookie]);
+  // Fastify appends Set-Cookie headers itself. Re-sending existing values duplicates them.
+  reply.header('Set-Cookie', cookie);
 }
 function writeCookie(reply: FastifyReply, name: string, value: string, maxAge: number, secure: boolean, path: string): void {
   appendCookie(reply, `${name}=${value}; Path=${path}; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secure ? '; Secure' : ''}`);
@@ -742,7 +741,9 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
     } else validateOrigin(request);
     clearCookie(reply, 'patchnest_session', secureCookie(request), '/api');
     for (const kind of Object.keys(flowCookies) as FlowKind[]) {
-      clearCookie(reply, flowCookies[kind], secureCookie(request), '/api/auth');
+      if (readCookie(request, flowCookies[kind]) !== null) {
+        clearCookie(reply, flowCookies[kind], secureCookie(request), '/api/auth');
+      }
     }
     return { ok: true };
   });

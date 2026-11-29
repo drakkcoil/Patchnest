@@ -68,6 +68,7 @@ func TestAgentStatusAndUpdateRequestUseBearerToken(t *testing.T) {
 	defer server.Close()
 	t.Setenv("PATCHNEST_INSTALL_TYPE", "systemd")
 	c := config{ServerURL: server.URL, CACertFile: testCACertFile(t, server), Networks: []string{"192.168.1.0/24"}, ScanInterval: "15m", AllowRemoteUpdates: true}
+	if err := c.validate(); err != nil { t.Fatal(err) }
 	client, err := newAPIClient(server.URL, c.CACertFile)
 	if err != nil { t.Fatal(err) }
 	saved := registration{AgentID: "agent-1", Token: "saved-token", SiteID: "site-1", SiteName: "Toronto", TenantID: "tenant-1"}
@@ -77,9 +78,41 @@ func TestAgentStatusAndUpdateRequestUseBearerToken(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	if posted.Version != version || posted.InstallType != "systemd" || !posted.UpdateEnabled || posted.UpdateCheckInterval != "2m0s" ||
+		posted.TotalAuthorizedHosts != 254 || posted.MaxHosts != defaultMaxHosts ||
 		posted.SiteID != "site-1" || posted.SiteName != "Toronto" || posted.TenantID != "tenant-1" {
 		t.Fatalf("wrong agent details: %+v", posted)
 	}
+}
+
+func TestAgentStatusFallsBackForOlderServer(t *testing.T) {
+	var mu sync.Mutex
+	attempts := 0
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/agents/agent-1/status" || r.Header.Get("Authorization") != "Bearer token" {
+			t.Errorf("unexpected status request %s", r.URL.Path)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil { t.Errorf("decode status: %v", err) }
+		mu.Lock()
+		attempts++
+		mu.Unlock()
+		if _, present := body["totalAuthorizedHosts"]; present {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"Unknown field: totalAuthorizedHosts"}`))
+			return
+		}
+		if _, present := body["maxHosts"]; present { t.Error("legacy retry retained maxHosts") }
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	c := config{ServerURL: server.URL, CACertFile: testCACertFile(t, server), Networks: []string{"192.168.1.0/24"}}
+	if err := c.validate(); err != nil { t.Fatal(err) }
+	client, err := newAPIClient(server.URL, c.CACertFile)
+	if err != nil { t.Fatal(err) }
+	if err := client.reportStatus(context.Background(), registration{AgentID: "agent-1", Token: "token"}, statusFor(c, "idle", "")); err != nil { t.Fatal(err) }
+	mu.Lock()
+	defer mu.Unlock()
+	if attempts != 2 { t.Fatalf("status attempts = %d, want metadata then legacy retry", attempts) }
 }
 
 func TestRegisterOnlyDoesNotScan(t *testing.T) {

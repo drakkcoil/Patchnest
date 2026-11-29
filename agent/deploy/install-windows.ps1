@@ -5,6 +5,7 @@ param(
     [string]$CACertFile,
     [string[]]$Networks,
     [string]$NetworksCsv,
+    [string]$MaxHosts,
     [string]$Name,
     [string]$ScanInterval,
     [ValidateSet('enabled', 'disabled')][string]$Updates,
@@ -32,6 +33,7 @@ if ($FromEnvironment) {
     $ServerUrl = $env:PATCHNEST_SETUP_SERVER_URL
     $CACertFile = $env:PATCHNEST_SETUP_CA_CERT_FILE
     $NetworksCsv = $env:PATCHNEST_SETUP_NETWORKS
+    $MaxHosts = $env:PATCHNEST_SETUP_MAX_HOSTS
     $Name = $env:PATCHNEST_SETUP_NAME
     $ScanInterval = $env:PATCHNEST_SETUP_INTERVAL
     $Updates = $env:PATCHNEST_SETUP_UPDATES
@@ -55,14 +57,56 @@ function Assert-ServerUrl([string]$Value) {
 }
 
 function Parse-Networks([string]$Value) {
-    $entries = @($Value -split '[,;\s]+' | Where-Object { $_ })
-    if ($entries.Count -eq 0) { throw 'Enter at least one IPv4 CIDR, such as 192.168.1.0/24.' }
+    $entries = @(($Value -replace '\s*-\s*', '-') -split '[,;\s]+' | Where-Object { $_ })
+    if ($entries.Count -eq 0) {
+        throw 'Enter an IPv4 CIDR, inclusive range, or host, such as 10.1.0.0/16, 10.1.5.10-10.1.5.50, or 10.1.5.90.'
+    }
     foreach ($entry in $entries) {
-        if ($entry -notmatch '^([^/]+)/([0-9]|[12][0-9]|3[0-2])$') { throw "Invalid IPv4 CIDR: $entry" }
-        $address = $null
-        if (-not [Net.IPAddress]::TryParse($Matches[1], [ref]$address) -or
-            $address.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork) {
-            throw "Invalid IPv4 CIDR: $entry"
+        if ($entry.Contains('-')) {
+            if ($entry -notmatch '^([^-]+)-([^-]+)$') {
+                throw "Invalid IPv4 range '$entry'. Use start-end, for example 10.1.5.10-10.1.5.50."
+            }
+            $first = $Matches[1]
+            $last = $Matches[2]
+            $endpointNumbers = @()
+            foreach ($endpoint in @($first, $last)) {
+                if ($endpoint -notmatch '^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$') {
+                    throw "Invalid IPv4 range '$entry'. Both endpoints must be full IPv4 addresses."
+                }
+                $number = [uint64]0
+                foreach ($octet in $endpoint.Split('.')) {
+                    if ([int]$octet -gt 255) { throw "Invalid IPv4 range '$entry'. Each octet must be 0 to 255." }
+                    $number = $number * 256 + [uint64]$octet
+                }
+                $endpointNumbers += $number
+            }
+            if ($endpointNumbers[0] -gt $endpointNumbers[1]) {
+                throw "IPv4 range '$entry' is reversed; the start must be before or equal to the end."
+            }
+            continue
+        }
+        if (-not $entry.Contains('/')) {
+            if ($entry -notmatch '^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$') {
+                throw "Invalid IPv4 host '$entry'. Use a full address, for example 10.1.5.90."
+            }
+            foreach ($octet in $entry.Split('.')) {
+                if ([int]$octet -gt 255) {
+                    throw "Invalid IPv4 host '$entry'. Each octet must be 0 to 255."
+                }
+            }
+            continue
+        }
+        if ($entry -notmatch '^([^/]+)/([0-9]|[12][0-9]|3[0-2])$') {
+            throw "Invalid IPv4 CIDR '$entry'. Use address/prefix, for example 10.1.0.0/16."
+        }
+        $addressText = $Matches[1]
+        if ($addressText -notmatch '^(?:0|[1-9][0-9]{0,2})(?:\.(?:0|[1-9][0-9]{0,2})){3}$') {
+            throw "Invalid IPv4 CIDR '$entry'. Use a full IPv4 address."
+        }
+        foreach ($octet in $addressText.Split('.')) {
+            if ([int]$octet -gt 255) {
+                throw "Invalid IPv4 CIDR '$entry'. Each octet must be 0 to 255."
+            }
         }
     }
     return @($entries | Select-Object -Unique)
@@ -304,6 +348,7 @@ if ($keepExisting) {
     $ServerUrl = [string]$existingConfig.server_url
     $CACertFile = if ($existingConfig.PSObject.Properties['ca_cert_file']) { [string]$existingConfig.ca_cert_file } else { '' }
     $Networks = @($existingConfig.networks)
+    $MaxHosts = if ($existingConfig.PSObject.Properties['max_hosts']) { [string]$existingConfig.max_hosts } else { '1024' }
     $Name = [string]$existingConfig.name
     $ScanInterval = [string]$existingConfig.scan_interval
     $Updates = if ($existingUpdateSetting) { 'enabled' } else { 'disabled' }
@@ -326,7 +371,17 @@ if ($Networks -and $Networks.Count -gt 0) {
 } else {
     $networkText = '192.168.1.0/24'
 }
-$Networks = Parse-Networks (Prompt-Setting 'Allowed IPv4 CIDRs (include switch management IPs)' $networkText)
+$Networks = Parse-Networks (Prompt-Setting 'Authorized IPv4 CIDRs, ranges, or individual IPs' $networkText)
+if ([string]::IsNullOrWhiteSpace($MaxHosts)) {
+    $MaxHosts = if ($existingConfig -and $existingConfig.PSObject.Properties['max_hosts']) {
+        [string]$existingConfig.max_hosts
+    } else { '1024' }
+}
+$MaxHosts = Prompt-Setting 'Addresses per scan (1-4096)' $MaxHosts
+$maxHostsValue = 0
+if (-not [int]::TryParse($MaxHosts, [ref]$maxHostsValue) -or $maxHostsValue -lt 1 -or $maxHostsValue -gt 4096) {
+    throw 'Addresses per scan must be a whole number from 1 to 4,096.'
+}
 if ([string]::IsNullOrWhiteSpace($Name)) {
     $Name = if ($existingConfig) { [string]$existingConfig.name } else { $env:COMPUTERNAME }
 }
@@ -361,6 +416,7 @@ if ($needsRegistration -and [string]::IsNullOrWhiteSpace($bootstrap)) {
     finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
 }
 
+$hadConfig = Test-Path -LiteralPath $configPath
 New-Item -ItemType Directory -Force -Path $installDir, $dataDir, $binDir | Out-Null
 $hadService = [bool](Get-Service -Name $serviceName -ErrorAction SilentlyContinue)
 $hadTask = [bool](Get-ScheduledTask -TaskName $legacyTaskName -ErrorAction SilentlyContinue)
@@ -415,6 +471,7 @@ try {
     if ($CACertFile) { $config['ca_cert_file'] = $installedCACert }
     $config['name'] = $Name
     $config['networks'] = @($Networks)
+    $config['max_hosts'] = $maxHostsValue
     $config['scan_interval'] = $ScanInterval
     $config['state_file'] = $statePath
     $config['allow_remote_updates'] = ($Updates -eq 'enabled')
@@ -427,6 +484,8 @@ try {
     $installStage = 'protect agent files'
     Write-Host "Install: $installStage"
     Protect-Paths
+    $installStage = 'validate agent configuration'
+    Write-Host "Install: $installStage"
     Invoke-AgentForInstall -Arguments @('-config', $configPath, '-check-config') `
         -FailureSummary 'Agent configuration validation failed:' -Secret $bootstrap
     if ($needsRegistration) {
@@ -459,7 +518,8 @@ try {
     if (Test-Path -LiteralPath $runnerPath) { Remove-Item -LiteralPath $runnerPath -Force -ErrorAction SilentlyContinue }
     Remove-Item -LiteralPath $configBackup, $stateBackup, $binaryBackup, $caBackup -Force -ErrorAction SilentlyContinue
     Write-Host "Patchnest Agent installed. The '$serviceName' Windows service is running."
-    Write-Host "Configured networks: $($Networks -join ', ')"
+    Write-Host "Authorized networks: $($Networks -join ', ')"
+    Write-Host "Each scan checks at most $maxHostsValue addresses and rotates through larger ranges."
     Write-Host "Web updates: $Updates"
 } catch {
     $installError = $_
@@ -478,6 +538,9 @@ try {
         if (Test-Path $configBackup) {
             try { Copy-Item -LiteralPath $configBackup -Destination $configPath -Force }
             catch { Write-Warning "Rollback could not restore configuration: $($_.Exception.Message)" }
+        } elseif (-not $hadConfig -and (Test-Path -LiteralPath $configPath)) {
+            try { Remove-Item -LiteralPath $configPath -Force }
+            catch { Write-Warning "Rollback could not remove the new configuration: $($_.Exception.Message)" }
         }
         if (Test-Path $stateBackup) {
             try { Copy-Item -LiteralPath $stateBackup -Destination $statePath -Force }

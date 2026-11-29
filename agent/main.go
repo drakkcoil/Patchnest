@@ -46,7 +46,10 @@ func main() {
 		log.Fatal(err)
 	}
 	if *checkConfig {
-		fmt.Printf("Configuration is valid: %d allowed addresses, scan every %s, update check every %s\n", len(c.targets), c.interval, c.updateInterval)
+		perScan := uint64(c.MaxHosts)
+		if c.totalHosts < perScan { perScan = c.totalHosts }
+		fmt.Printf("Configuration is valid: %d allowed addresses, up to %d per scan, scan every %s, update check every %s\n",
+			c.totalHosts, perScan, c.interval, c.updateInterval)
 		return
 	}
 	if *showServerURL {
@@ -103,12 +106,14 @@ func registerOnlyRun(ctx context.Context, c config) error {
 
 type scanResult struct {
 	hostCount int
+	nextCursor uint64
 	err error
 }
 
 func scanAndReport(ctx context.Context, c config, api *apiClient, saved registration) scanResult {
-	log.Printf("scanning %d configured addresses", len(c.targets))
-	hosts, err := scanHosts(ctx, c)
+	targets, nextCursor := networkWindow(c.ranges, c.totalHosts, saved.ScanCursor, c.MaxHosts)
+	log.Printf("scanning %d of %d authorized addresses", len(targets), c.totalHosts)
+	hosts, err := scanHosts(ctx, c, targets)
 	if err != nil { return scanResult{err: err} }
 	var switches []switchObservation
 	remote, configErr := api.fetchConfig(ctx, saved)
@@ -118,7 +123,7 @@ func scanAndReport(ctx context.Context, c config, api *apiClient, saved registra
 		switches = scanSwitches(ctx, c, remote.SNMP)
 	}
 	err = api.submit(ctx, saved, hosts, switches)
-	return scanResult{hostCount: len(hosts), err: err}
+	return scanResult{hostCount: len(hosts), nextCursor: nextCursor, err: err}
 }
 
 func run(ctx context.Context, c config, once bool) error {
@@ -137,7 +142,10 @@ func run(ctx context.Context, c config, once bool) error {
 	}
 	if once {
 		_ = api.reportStatus(ctx, saved, statusFor(c, "idle", ""))
-		return scanAndReport(ctx, c, api, saved).err
+		result := scanAndReport(ctx, c, api, saved)
+		if result.err != nil { return result.err }
+		saved.ScanCursor = result.nextCursor
+		return saveRegistration(c.StateFile, saved)
 	}
 	var updateState updateRuntime
 	if err := api.checkManagedUpdate(ctx, saved, c, &updateState); err != nil {
@@ -154,7 +162,9 @@ func run(ctx context.Context, c config, once bool) error {
 		scanCtx, cancel := context.WithCancel(ctx)
 		scanCancel = cancel
 		scanDone = make(chan scanResult, 1)
-		go func(done chan<- scanResult) { done <- scanAndReport(scanCtx, c, api, saved) }(scanDone)
+		go func(done chan<- scanResult, identity registration) {
+			done <- scanAndReport(scanCtx, c, api, identity)
+		}(scanDone, saved)
 	}
 	startScan()
 	defer func() {
@@ -174,6 +184,13 @@ func run(ctx context.Context, c config, once bool) error {
 			if result.err != nil && !errors.Is(result.err, context.Canceled) {
 				log.Printf("observation failed: %v", result.err)
 			} else if result.err == nil {
+				next := saved
+				next.ScanCursor = result.nextCursor
+				if err := saveRegistration(c.StateFile, next); err != nil {
+					log.Printf("save scan position: %v", err)
+				} else {
+					saved = next
+				}
 				log.Printf("reported %d responding hosts", result.hostCount)
 			}
 			scanDone = nil

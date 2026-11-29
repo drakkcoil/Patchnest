@@ -34,7 +34,7 @@ func configureAgentConfig(path string) error {
 	if len(c.Networks) == 0 { c.Networks = suggestedNetworks() }
 	reader := bufio.NewReader(os.Stdin)
 	fmt.Println("Patchnest agent setup")
-	fmt.Println("Use CIDRs for networks you own or are authorized to scan.")
+	fmt.Println("Use IPv4 CIDRs, single addresses, or inclusive start-end ranges you are authorized to scan.")
 	fmt.Println("After saving, use the enrollment key shown for this site in Patchnest.")
 	for {
 		if c.ServerURL, err = setupPrompt(reader, "Patchnest server URL", c.ServerURL); err != nil { return err }
@@ -45,7 +45,7 @@ func configureAgentConfig(path string) error {
 		}
 		if c.Name, err = setupPrompt(reader, "Agent name", c.Name); err != nil { return err }
 		var networks string
-		if networks, err = setupPrompt(reader, "Allowed IPv4 CIDRs (comma separated)", strings.Join(c.Networks, ", ")); err != nil { return err }
+		if networks, err = setupPrompt(reader, "Allowed IPv4 CIDRs, addresses, or ranges (comma separated)", strings.Join(c.Networks, ", ")); err != nil { return err }
 		c.Networks = splitCSV(networks)
 		if c.ScanInterval, err = setupPrompt(reader, "Scan interval (e.g. 15m)", c.ScanInterval); err != nil { return err }
 		var maxHosts string

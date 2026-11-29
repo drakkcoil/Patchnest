@@ -32,64 +32,131 @@ var knownServices = map[int]string{
 	3389: "rdp", 8080: "http-alt", 8443: "https-alt", 9100: "printer",
 }
 
-func expandNetworks(cidrs []string, maxHosts int, allowPublic bool) ([]net.IP, error) {
-	seen := make(map[uint32]bool)
-	targets := make([]net.IP, 0)
-	for _, value := range cidrs {
-		ip, subnet, err := net.ParseCIDR(strings.TrimSpace(value))
-		if err != nil || ip.To4() == nil {
-			return nil, fmt.Errorf("network %q must be an IPv4 CIDR", value)
-		}
-		ones, bits := subnet.Mask.Size()
-		if bits != 32 || ones < 0 {
-			return nil, fmt.Errorf("network %q must be an IPv4 CIDR", value)
-		}
-		size := uint64(1) << uint(32-ones)
-		if size > uint64(maxHosts)+2 {
-			return nil, fmt.Errorf("network %q exceeds max_hosts (%d)", value, maxHosts)
-		}
-		start := binary.BigEndian.Uint32(subnet.IP.To4())
-		end := start + uint32(size-1)
-		if !allowPublic && (!isLocalIPv4(start) || !isLocalIPv4(end)) {
-			return nil, fmt.Errorf("network %q is outside private/local IPv4 ranges; use allow_public_cidrs only for a network you control", value)
-		}
-		for offset := uint64(0); offset < size; offset++ {
-			// Exclude the network and broadcast addresses for ordinary subnets.
-			if size > 2 && (offset == 0 || offset == size-1) {
-				continue
-			}
-			address := start + uint32(offset)
-			if seen[address] {
-				continue
-			}
-			seen[address] = true
-			if len(targets) >= maxHosts {
-				return nil, fmt.Errorf("configured networks exceed max_hosts (%d)", maxHosts)
-			}
-			v := make(net.IP, 4)
-			binary.BigEndian.PutUint32(v, address)
-			targets = append(targets, v)
-		}
-	}
-	if len(targets) == 0 {
-		return nil, errors.New("networks contain no scannable addresses")
-	}
-	return targets, nil
+// addressRange is an inclusive, non-overlapping range of scannable IPv4 hosts.
+// Keeping ranges instead of expanded addresses lets a site authorize a broad
+// subnet without allocating or probing the whole subnet in one scan.
+type addressRange struct {
+	start uint32
+	end   uint32
 }
 
-func isLocalIPv4(value uint32) bool {
-	ip := make(net.IP, 4)
-	binary.BigEndian.PutUint32(ip, value)
-	if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback() {
-		return true
+func parseNetworkRanges(networks []string, allowPublic bool) ([]addressRange, uint64, error) {
+	ranges := make([]addressRange, 0, len(networks))
+	for _, value := range networks {
+		entry := strings.TrimSpace(value)
+		var start, end uint32
+		if strings.Contains(entry, "-") {
+			parts := strings.Split(entry, "-")
+			if len(parts) != 2 {
+				return nil, 0, fmt.Errorf("network %q must be an IPv4 CIDR, address, or start-end range", value)
+			}
+			first, ok := parseIPv4Address(strings.TrimSpace(parts[0]))
+			if !ok { return nil, 0, fmt.Errorf("network %q has an invalid IPv4 range start", value) }
+			last, ok := parseIPv4Address(strings.TrimSpace(parts[1]))
+			if !ok { return nil, 0, fmt.Errorf("network %q has an invalid IPv4 range end", value) }
+			if first > last { return nil, 0, fmt.Errorf("network %q has a reversed IPv4 range", value) }
+			start, end = first, last
+		} else if strings.Contains(entry, "/") {
+			ip, subnet, err := net.ParseCIDR(entry)
+			if err != nil || ip.To4() == nil {
+				return nil, 0, fmt.Errorf("network %q must be an IPv4 CIDR, address, or start-end range", value)
+			}
+			ones, bits := subnet.Mask.Size()
+			if bits != 32 || ones < 0 {
+				return nil, 0, fmt.Errorf("network %q must be an IPv4 CIDR, address, or start-end range", value)
+			}
+			size := uint64(1) << uint(32-ones)
+			start = binary.BigEndian.Uint32(subnet.IP.To4())
+			end = uint32(uint64(start) + size - 1)
+			// CIDR network and broadcast addresses are not probe targets.
+			// Explicit ranges, including .0/.255 endpoints, remain inclusive.
+			if size > 2 { start++; end-- }
+		} else {
+			address, ok := parseIPv4Address(entry)
+			if !ok { return nil, 0, fmt.Errorf("network %q must be an IPv4 CIDR, address, or start-end range", value) }
+			start, end = address, address
+		}
+		if !allowPublic && !isLocalIPv4Range(start, end) {
+			return nil, 0, fmt.Errorf("network %q is outside private/local IPv4 ranges; use allow_public_cidrs only for a network you control", value)
+		}
+		ranges = append(ranges, addressRange{start: start, end: end})
 	}
-	// Carrier-grade NAT is common on managed private networks and VPNs.
-	return value&0xffc00000 == 0x64400000 // 100.64.0.0/10
+	sort.Slice(ranges, func(i, j int) bool {
+		if ranges[i].start == ranges[j].start { return ranges[i].end < ranges[j].end }
+		return ranges[i].start < ranges[j].start
+	})
+	merged := make([]addressRange, 0, len(ranges))
+	for _, item := range ranges {
+		last := len(merged) - 1
+		if last >= 0 && uint64(item.start) <= uint64(merged[last].end)+1 {
+			if item.end > merged[last].end { merged[last].end = item.end }
+		} else {
+			merged = append(merged, item)
+		}
+	}
+	var total uint64
+	for _, item := range merged { total += uint64(item.end)-uint64(item.start)+1 }
+	if total == 0 { return nil, 0, errors.New("networks contain no scannable addresses") }
+	return merged, total, nil
 }
 
-func scanHosts(ctx context.Context, c config) ([]host, error) {
+// networkWindow selects at most budget addresses and returns the next offset
+// into the normalized scope. The caller persists the offset after a successful
+// report, so a restarted agent resumes where the previous run stopped.
+func networkWindow(ranges []addressRange, total, cursor uint64, budget int) ([]net.IP, uint64) {
+	if total == 0 || budget <= 0 { return nil, 0 }
+	count := uint64(budget)
+	if count > total { count = total }
+	position := cursor % total
+	index := 0
+	for index < len(ranges) {
+		length := uint64(ranges[index].end)-uint64(ranges[index].start)+1
+		if position < length { break }
+		position -= length
+		index++
+	}
+	targets := make([]net.IP, 0, int(count))
+	for scanned := uint64(0); scanned < count; scanned++ {
+		if index >= len(ranges) { index = 0; position = 0 }
+		address := ranges[index].start + uint32(position)
+		ip := make(net.IP, 4)
+		binary.BigEndian.PutUint32(ip, address)
+		targets = append(targets, ip)
+		position++
+		if position > uint64(ranges[index].end)-uint64(ranges[index].start) {
+			index++
+			position = 0
+		}
+	}
+	return targets, (cursor%total + count) % total
+}
+
+func parseIPv4Address(text string) (uint32, bool) {
+	ip := net.ParseIP(text)
+	if ip == nil || ip.To4() == nil || ip.To4().String() != text { return 0, false }
+	return binary.BigEndian.Uint32(ip.To4()), true
+}
+
+func isLocalIPv4Range(start, end uint32) bool {
+	// A range must fit entirely inside one permitted block. Merely checking
+	// its endpoints would allow a span from 10/8 to 192.168/16 that includes
+	// public addresses between them.
+	for _, block := range [...]addressRange{
+		{0x0a000000, 0x0affffff}, // 10/8
+		{0x64400000, 0x647fffff}, // 100.64/10 (carrier-grade NAT)
+		{0x7f000000, 0x7fffffff}, // loopback
+		{0xa9fe0000, 0xa9feffff}, // link-local
+		{0xac100000, 0xac1fffff}, // 172.16/12
+		{0xc0a80000, 0xc0a8ffff}, // 192.168/16
+	} {
+		if start >= block.start && end <= block.end { return true }
+	}
+	return false
+}
+
+func scanHosts(ctx context.Context, c config, targets []net.IP) ([]host, error) {
 	jobs := make(chan net.IP)
-	found := make(chan host, len(c.targets))
+	found := make(chan host, len(targets))
 	var workers sync.WaitGroup
 	for i := 0; i < c.Concurrency; i++ {
 		workers.Add(1)
@@ -106,7 +173,7 @@ func scanHosts(ctx context.Context, c config) ([]host, error) {
 		}()
 	}
 sendJobs:
-	for _, ip := range c.targets {
+	for _, ip := range targets {
 		select {
 		case <-ctx.Done():
 			break sendJobs
@@ -129,7 +196,7 @@ sendJobs:
 	}
 	// A valid neighbor entry also proves the host answered on the local link,
 	// even when all configured TCP ports are filtered.
-	for _, ip := range c.targets {
+	for _, ip := range targets {
 		address := ip.String()
 		if mac := neighbors[address]; mac != "" && !seen[address] {
 			hosts = append(hosts, host{IP: address, MAC: mac})

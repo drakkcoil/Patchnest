@@ -41,6 +41,8 @@ export interface ServerOptions {
 }
 
 const activeWindowMs = 30 * 60 * 1000;
+const maxDeviceFreshnessMs = 7 * 24 * 60 * 60 * 1000;
+const scanRuntimeAllowanceMs = 5 * 60 * 1000;
 const now = () => new Date().toISOString();
 const hashToken = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -87,6 +89,40 @@ function parseJsonList(value: unknown): unknown[] {
 function isFresh(value: unknown): boolean {
   return typeof value === 'string' && Number.isFinite(Date.parse(value)) && Date.now() - Date.parse(value) < activeWindowMs;
 }
+function scanIntervalMs(value: string): number | null {
+  const units: Record<string, number> = { ns: 0.000001, us: 0.001, 'µs': 0.001, 'μs': 0.001,
+    ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
+  let matched = '', duration = 0;
+  for (const part of value.matchAll(/(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|s|m|h)/g)) {
+    matched += part[0];
+    duration += Number(part[1]) * units[part[2]];
+  }
+  return matched === value && Number.isFinite(duration) && duration >= 60_000 ? duration : null;
+}
+function deviceFreshness(totalHosts: number, maxHosts: number, interval: string): { windowMs: number; capped: boolean } {
+  const intervalMs = scanIntervalMs(interval);
+  if (intervalMs === null) fail('scanInterval is invalid');
+  // The agent waits scanInterval after each scan completes. Leave time for each pass to run.
+  const expectedMs = (Math.ceil(totalHosts / maxHosts) + 1) * (intervalMs + scanRuntimeAllowanceMs);
+  return { windowMs: Math.max(activeWindowMs, Math.min(expectedMs, maxDeviceFreshnessMs)),
+    capped: expectedMs > maxDeviceFreshnessMs };
+}
+function effectiveDeviceStatus(row: Row): unknown {
+  if (row.status !== 'online' || !row.agent_id) return row.status;
+  if (!isFresh(row.agent_last_seen_at)) return 'unknown';
+  const seen = typeof row.last_seen_at === 'string' ? Date.parse(row.last_seen_at) : NaN;
+  const windowMs = typeof row.device_freshness_ms === 'number' ? row.device_freshness_ms : activeWindowMs;
+  if (Number.isFinite(seen) && Date.now() - seen < windowMs) return 'online';
+  return row.device_freshness_capped ? 'unknown' : 'offline';
+}
+const effectiveDeviceStatusSql = `CASE
+  WHEN d.status != 'online' OR d.agent_id IS NULL THEN d.status
+  WHEN a.last_seen_at IS NULL OR julianday(a.last_seen_at) IS NULL OR
+    (julianday(?) - julianday(a.last_seen_at)) * 86400000 >= ? THEN 'unknown'
+  WHEN d.last_seen_at IS NOT NULL AND
+    (julianday(?) - julianday(d.last_seen_at)) * 86400000 < COALESCE(a.device_freshness_ms, ?) THEN 'online'
+  WHEN COALESCE(a.device_freshness_capped, 0) = 1 THEN 'unknown'
+  ELSE 'offline' END`;
 function get(db: PatchnestDatabase, sql: string, ...args: Scalar[]): Row | undefined {
   return db.prepare(sql).get(...args) as Row | undefined;
 }
@@ -107,8 +143,7 @@ function mapRack(row: Row): Row {
   };
 }
 function mapDevice(row: Row): Row {
-  let status = row.status;
-  if (row.agent_id && status === 'online' && !isFresh(row.last_seen_at)) status = 'offline';
+  const status = effectiveDeviceStatus(row);
   return {
     id: row.id, name: row.name, hostname: row.hostname, ip: row.ip, mac: row.mac,
     vendor: row.vendor, model: row.model, serial: row.serial, os: row.os, type: row.type,
@@ -156,6 +191,9 @@ function mapAgent(row: Row): Row {
     lastSeenAt: row.last_seen_at, createdAt: row.created_at, deviceCount: row.device_count ?? 0,
     arch: row.architecture || null, installType: row.install_type || null,
     networks: parseJsonList(row.configured_networks_json), scanInterval: row.scan_interval || null,
+    totalAuthorizedHosts: row.total_authorized_hosts ?? null, maxHosts: row.max_hosts ?? null,
+    deviceFreshnessMs: row.device_freshness_ms ?? activeWindowMs,
+    deviceFreshnessCapped: Boolean(row.device_freshness_capped),
     updateCheckInterval: row.update_check_interval || null,
     updateEnabled: Boolean(row.update_enabled), updateState: row.update_state || 'idle',
     updateError: row.update_error || null, updateStatusAt: row.update_status_at || null,
@@ -177,7 +215,8 @@ function safeUpdateError(value: string): string {
     .replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 500);
 }
 
-const deviceSelect = `SELECT d.*, r.name AS rack_name, v.name AS vlan_name, a.name AS agent_name, s.name AS site_name
+const deviceSelect = `SELECT d.*, r.name AS rack_name, v.name AS vlan_name, a.name AS agent_name,
+  a.last_seen_at AS agent_last_seen_at, a.device_freshness_ms, a.device_freshness_capped, s.name AS site_name
   FROM devices d LEFT JOIN racks r ON r.id = d.rack_id
   LEFT JOIN vlans v ON v.id = d.vlan_id LEFT JOIN agents a ON a.id = d.agent_id
   LEFT JOIN sites s ON s.id = d.site_id`;
@@ -217,20 +256,17 @@ function listEntity(db: PatchnestDatabase, entity: Entity, query: JsonObject,
   let order = '';
   let mapper: (row: Row) => Row;
   if (entity === 'devices') {
-    sql = deviceSelect; countSql = 'SELECT COUNT(*) AS n FROM devices d'; order = ' ORDER BY d.name COLLATE NOCASE'; mapper = mapDevice;
+    sql = deviceSelect; countSql = 'SELECT COUNT(*) AS n FROM devices d LEFT JOIN agents a ON a.id = d.agent_id';
+    order = ' ORDER BY d.name COLLATE NOCASE'; mapper = mapDevice;
     if (q) { where.push('(d.name LIKE ? OR d.hostname LIKE ? OR d.ip LIKE ? OR d.mac LIKE ?)'); args.push(...Array(4).fill(`%${q}%`)); }
     if (source) { where.push('d.source = ?'); args.push(source); }
     if (typeof query.rackId === 'string') { where.push('d.rack_id = ?'); args.push(query.rackId); }
     if (typeof query.vlanId === 'string') { where.push('d.vlan_id = ?'); args.push(query.vlanId); }
     if (typeof query.type === 'string') { where.push('d.type = ?'); args.push(query.type); }
-    if (query.status === 'online') {
-      where.push("(d.status = 'online' AND (d.agent_id IS NULL OR d.last_seen_at >= ?))");
-      args.push(new Date(Date.now() - activeWindowMs).toISOString());
-    } else if (query.status === 'offline') {
-      where.push("(d.status = 'offline' OR (d.agent_id IS NOT NULL AND d.status = 'online' AND (d.last_seen_at IS NULL OR d.last_seen_at < ?)))");
-      args.push(new Date(Date.now() - activeWindowMs).toISOString());
-    } else if (query.status === 'unknown') {
-      where.push("d.status = 'unknown'");
+    if (query.status === 'online' || query.status === 'offline' || query.status === 'unknown') {
+      const timestamp = now();
+      where.push(`(${effectiveDeviceStatusSql}) = ?`);
+      args.push(timestamp, activeWindowMs, timestamp, activeWindowMs, query.status);
     }
   } else if (entity === 'racks') {
     sql = rackSelect; countSql = 'SELECT COUNT(*) AS n FROM racks r'; order = ' ORDER BY r.name COLLATE NOCASE'; mapper = mapRack;
@@ -511,9 +547,11 @@ function deleteEntity(db: PatchnestDatabase, entity: Entity, id: string, tenantI
 function summary(db: PatchnestDatabase, tenantId: string, siteId: string | null): Row {
   const scope = (alias: string) => `${alias}.tenant_id = ?${siteId ? ` AND ${alias}.site_id = ?` : ''}`;
   const args: Scalar[] = siteId ? [tenantId, siteId] : [tenantId];
-  const devices = all(db, `SELECT status, agent_id, last_seen_at, source FROM devices d WHERE ${scope('d')}`, ...args);
-  const online = devices.filter((d) => d.status === 'online' && (!d.agent_id || isFresh(d.last_seen_at))).length;
-  const offline = devices.filter((d) => d.status === 'offline' || (d.agent_id && d.status === 'online' && !isFresh(d.last_seen_at))).length;
+  const devices = all(db, `SELECT d.status, d.agent_id, d.last_seen_at, d.source,
+    a.last_seen_at AS agent_last_seen_at, a.device_freshness_ms, a.device_freshness_capped
+    FROM devices d LEFT JOIN agents a ON a.id = d.agent_id WHERE ${scope('d')}`, ...args);
+  const online = devices.filter((d) => effectiveDeviceStatus(d) === 'online').length;
+  const offline = devices.filter((d) => effectiveDeviceStatus(d) === 'offline').length;
   const agents = all(db, `SELECT last_seen_at FROM agents a WHERE ${scope('a')}`, ...args);
   const rack = get(db, `SELECT COUNT(*) AS total, COALESCE(SUM(height_u),0) AS total_u,
     COALESCE(SUM(power_capacity_watts),0) AS power_capacity FROM racks r WHERE ${scope('r')}`, ...args)!;
@@ -603,6 +641,13 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
   });
   if (options.tlsManager) {
     options.tlsManager.attachServer(app.server as import('node:https').Server);
+    let reportedPlainHttp = false;
+    app.server.on('tlsClientError', (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ERR_SSL_HTTP_REQUEST' && !reportedPlainHttp) {
+        reportedPlainHttp = true;
+        app.log.warn('Plain HTTP reached the Patchnest HTTPS listener. Update the reverse proxy upstream from http:// to https:// and configure upstream certificate trust.');
+      }
+    });
     app.addHook('onSend', async (_request, reply) => {
       if (options.tlsManager?.hasPublicCertificate()) {
         reply.header('Strict-Transport-Security', 'max-age=31536000');
@@ -783,7 +828,8 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     const previous = authenticatedAgent(db, id, request.headers.authorization);
     const body = bodyObject(request.body);
     for (const key of Object.keys(body)) {
-      if (!['version', 'os', 'arch', 'hostname', 'installType', 'networks', 'scanInterval', 'updateCheckInterval',
+      if (!['version', 'os', 'arch', 'hostname', 'installType', 'networks', 'scanInterval',
+        'totalAuthorizedHosts', 'maxHosts', 'updateCheckInterval',
         'updateEnabled', 'updateState', 'updateError', 'siteId', 'siteName', 'tenantId'].includes(key)) fail(`Unknown field: ${key}`);
     }
     if (body.siteId !== undefined && body.siteId !== previous.site_id) fail('Agent site does not match enrollment', 409);
@@ -795,9 +841,14 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     const hostname = stringValue(body.hostname, 'hostname', 255);
     const installType = stringValue(body.installType, 'installType', 30);
     if (!['systemd', 'windows-service', 'windows-task', 'manual'].includes(installType)) fail('installType is invalid');
-    if (!Array.isArray(body.networks) || body.networks.length > 64) fail('networks must be an array of at most 64 CIDRs');
+    if (!Array.isArray(body.networks) || body.networks.length > 64) fail('networks must be an array of at most 64 IPv4 CIDRs, ranges, or addresses');
     const networks = body.networks.map((network, index) => stringValue(network, `networks[${index}]`, 50));
     const scanInterval = stringValue(body.scanInterval, 'scanInterval', 50);
+    const hasScopeMetadata = body.totalAuthorizedHosts !== undefined || body.maxHosts !== undefined;
+    const totalAuthorizedHosts = hasScopeMetadata ? integerValue(body.totalAuthorizedHosts, 'totalAuthorizedHosts', 1, 2 ** 32) : null;
+    const maxHosts = hasScopeMetadata ? integerValue(body.maxHosts, 'maxHosts', 1, 4096) : null;
+    const freshness = hasScopeMetadata ? deviceFreshness(totalAuthorizedHosts!, maxHosts!, scanInterval) :
+      { windowMs: activeWindowMs, capped: false };
     const updateCheckInterval = body.updateCheckInterval === undefined ? String(previous.update_check_interval || '') :
       stringValue(body.updateCheckInterval, 'updateCheckInterval', 50);
     if (updateCheckInterval && !/^(?:\d+(?:\.\d+)?(?:ns|us|µs|ms|s|m|h))+$/.test(updateCheckInterval))
@@ -811,9 +862,11 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     const lastUpdateAt = updateState === 'succeeded' &&
       (previous.update_state !== 'succeeded' || previous.version !== version) ? timestamp : previous.last_update_at;
     run(db, `UPDATE agents SET version = ?, hostname = ?, platform = ?, architecture = ?, install_type = ?,
-      configured_networks_json = ?, scan_interval = ?, update_check_interval = ?, update_enabled = ?, update_state = ?, update_error = ?,
+      configured_networks_json = ?, scan_interval = ?, total_authorized_hosts = ?, max_hosts = ?,
+      device_freshness_ms = ?, device_freshness_capped = ?, update_check_interval = ?, update_enabled = ?, update_state = ?, update_error = ?,
       update_status_at = ?, last_update_at = ?, last_seen_at = ? WHERE id = ?`,
-      version, hostname, os, arch, installType, JSON.stringify(networks), scanInterval, updateCheckInterval,
+      version, hostname, os, arch, installType, JSON.stringify(networks), scanInterval,
+      totalAuthorizedHosts, maxHosts, freshness.windowMs, freshness.capped ? 1 : 0, updateCheckInterval,
       body.updateEnabled ? 1 : 0, updateState, updateError, timestamp,
       lastUpdateAt ? String(lastUpdateAt) : null, timestamp, id);
     return { accepted: true, reportedAt: timestamp };

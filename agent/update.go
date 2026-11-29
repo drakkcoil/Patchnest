@@ -40,6 +40,8 @@ type agentStatus struct {
 	TenantID string `json:"tenantId,omitempty"`
 	Networks []string `json:"networks"`
 	ScanInterval string `json:"scanInterval"`
+	TotalAuthorizedHosts uint64 `json:"totalAuthorizedHosts,omitempty"`
+	MaxHosts int `json:"maxHosts,omitempty"`
 	UpdateCheckInterval string `json:"updateCheckInterval"`
 	UpdateEnabled bool `json:"updateEnabled"`
 	UpdateState string `json:"updateState"`
@@ -90,6 +92,7 @@ func statusFor(c config, state, detail string) agentStatus {
 		Version: version, OS: runtime.GOOS, Arch: runtime.GOARCH,
 		Hostname: hostname, InstallType: currentInstallType(),
 		Networks: append([]string(nil), c.Networks...), ScanInterval: interval,
+		TotalAuthorizedHosts: c.totalHosts, MaxHosts: c.MaxHosts,
 		UpdateCheckInterval: updateInterval,
 		UpdateEnabled: c.AllowRemoteUpdates && currentInstallType() != "manual",
 		UpdateState: state, UpdateError: detail,
@@ -102,19 +105,30 @@ func (a *apiClient) reportStatus(ctx context.Context, saved registration, status
 	status.SiteID = saved.SiteID
 	status.SiteName = saved.SiteName
 	status.TenantID = saved.TenantID
-	encoded, err := json.Marshal(status)
-	if err != nil { return err }
 	path := "/api/agents/" + url.PathEscape(saved.AgentID) + "/status"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+path, bytes.NewReader(encoded))
-	if err != nil { return err }
-	req.Header.Set("Authorization", "Bearer "+saved.Token)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "patchnest-agent/"+version)
-	response, err := a.client.Do(req)
-	if err != nil { return fmt.Errorf("report agent status: %w", err) }
-	defer response.Body.Close()
-	if response.StatusCode == http.StatusNotFound { return nil } // Older Patchnest API.
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
+	for attempt := 0; attempt < 2; attempt++ {
+		encoded, err := json.Marshal(status)
+		if err != nil { return err }
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, a.baseURL+path, bytes.NewReader(encoded))
+		if err != nil { return err }
+		req.Header.Set("Authorization", "Bearer "+saved.Token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "patchnest-agent/"+version)
+		response, err := a.client.Do(req)
+		if err != nil { return fmt.Errorf("report agent status: %w", err) }
+		if response.StatusCode == http.StatusNotFound { response.Body.Close(); return nil } // Older Patchnest API.
+		if response.StatusCode >= 200 && response.StatusCode < 300 { response.Body.Close(); return nil }
+		body, _ := io.ReadAll(io.LimitReader(response.Body, 1024))
+		response.Body.Close()
+		// A newer agent can enroll against an older server whose strict status
+		// validator does not recognize the scan-cycle metadata yet.
+		if attempt == 0 && response.StatusCode == http.StatusBadRequest &&
+			(strings.Contains(string(body), "Unknown field: totalAuthorizedHosts") ||
+				strings.Contains(string(body), "Unknown field: maxHosts")) {
+			status.TotalAuthorizedHosts = 0
+			status.MaxHosts = 0
+			continue
+		}
 		return fmt.Errorf("status server returned %s", response.Status)
 	}
 	return nil

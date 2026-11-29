@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -193,9 +194,25 @@ func validateSNMPTarget(local config, target snmpTarget) error {
 		return errors.New("SNMP target must be an IPv4 address")
 	}
 	allowed := false
-	for _, cidr := range local.Networks {
-		_, subnet, err := net.ParseCIDR(cidr)
-		if err == nil && subnet.Contains(ip) {
+	address := binary.BigEndian.Uint32(ip)
+	for _, network := range local.Networks {
+		entry := strings.TrimSpace(network)
+		if strings.Contains(entry, "-") {
+			parts := strings.Split(entry, "-")
+			if len(parts) == 2 {
+				start, startOK := parseIPv4Address(strings.TrimSpace(parts[0]))
+				end, endOK := parseIPv4Address(strings.TrimSpace(parts[1]))
+				if startOK && endOK && start <= address && address <= end {
+					allowed = true
+					break
+				}
+			}
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			_, subnet, err := net.ParseCIDR(entry)
+			if err == nil && subnet.Contains(ip) { allowed = true; break }
+		} else if single, ok := parseIPv4Address(entry); ok && single == address {
 			allowed = true
 			break
 		}

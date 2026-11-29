@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -71,4 +72,21 @@ func TestUpdateCheckIntervalBounds(t *testing.T) {
 	}
 	c.UpdateCheckInterval = "30s"
 	if err := c.validate(); err != nil { t.Fatalf("rejected minimum update interval: %v", err) }
+}
+
+func TestLargeAndExplicitNetworkScopesValidateWithinPerScanBudget(t *testing.T) {
+	c := config{ServerURL: "https://patchnest.example", Networks: []string{"10.1.0.0/16", "10.2.5.10-10.2.5.50", "10.2.6.1"}}
+	if err := c.validate(); err != nil { t.Fatal(err) }
+	if c.totalHosts != 65534+41+1 { t.Fatalf("total authorized hosts = %d", c.totalHosts) }
+	if c.MaxHosts != defaultMaxHosts { t.Fatalf("per-scan host budget = %d", c.MaxHosts) }
+	tooMany := make([]string, 65)
+	for index := range tooMany { tooMany[index] = "10.0.0.1" }
+	c.Networks = tooMany
+	if err := c.validate(); err == nil { t.Fatal("accepted more than 64 scopes") }
+	c.Networks = []string{"10.0.0.1-10.0.0.2                                          "}
+	if err := c.validate(); err != nil { t.Fatalf("whitespace should be trimmed before API length check: %v", err) }
+	c.Networks = []string{"10.0.0.1-10.0.0.2xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}
+	if err := c.validate(); err == nil || !strings.Contains(err.Error(), "50 characters") {
+		t.Fatalf("expected API length limit, got %v", err)
+	}
 }

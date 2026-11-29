@@ -16,7 +16,7 @@ npm run dev
 
 The API listens with HTTPS on `127.0.0.1:4100` by default and serves the buildless `apps/web` app on the same origin. Open `https://127.0.0.1:4100`, enter the configured admin token once to create the first local administrator, then use that account to sign in. A persistent self-signed certificate supports initial setup; replace or trust it before regular use. Local accounts can edit their profile, change their password, add an authenticator app, and add passkeys. The browser uses an HttpOnly, Secure session cookie after sign-in.
 
-For access from another machine, set `PATCHNEST_PUBLIC_ORIGIN` to the exact HTTPS browser origin and configure a trusted certificate in **Settings → HTTPS**. Route public port 443 to Patchnest's HTTPS listener. If a reverse proxy is used, preserve TLS on its connection to Patchnest. Keep `HOST=127.0.0.1` if the proxy runs on the API host. If the proxy runs elsewhere, bind the API to a reachable address and restrict direct access to its port. Set `PATCHNEST_TRUST_PROXY` to the proxy's exact source IP or CIDR so login throttling uses the forwarded client address. Leave it unset without a proxy; never trust all forwarded addresses on an exposed API. `PATCHNEST_ADMIN_TOKEN` is required for every startup, including loopback development. A non-loopback bind also requires `PATCHNEST_PUBLIC_ORIGIN`.
+For access from another machine, set `PATCHNEST_PUBLIC_ORIGIN` to the exact HTTPS browser origin and configure a trusted certificate in **Settings → HTTPS**. Route public port 443 to Patchnest's HTTPS listener. If a reverse proxy is used, preserve TLS on its connection to Patchnest: after upgrading from an HTTP release, change its upstream scheme from `http://` to `https://`, and enable upstream certificate verification with the issuing CA or the exported public self-signed certificate. Keep `HOST=127.0.0.1` if the proxy runs on the API host. If the proxy runs elsewhere, bind the API to a reachable address and restrict direct access to its port. Set `PATCHNEST_TRUST_PROXY` to the proxy's exact source IP or CIDR so login throttling uses the forwarded client address. Leave it unset without a proxy; never trust all forwarded addresses on an exposed API. `PATCHNEST_ADMIN_TOKEN` is required for every startup, including loopback development. A non-loopback bind also requires `PATCHNEST_PUBLIC_ORIGIN`.
 
 | Variable | Purpose |
 | --- | --- |
@@ -136,7 +136,7 @@ The response is `{ "agentId": "...", "token": "..." }`. Store the token securely
 }
 ```
 
-The response is `{ "accepted": true, "count": 1, "switchCount": 0, "observedAt": "..." }`. Empty `hosts` arrays are accepted. The API allows 10,000 hosts per request and a 5 MiB body. It matches devices by MAC address first, then by agent and IP address. For a manual device, discovery writes to `observed*` fields and keeps documented name, hostname, IP, MAC, OS, rack placement, model, and notes intact. Editing an agent-created device makes it a manual record with continued observations. Devices last observed more than 30 minutes ago show as offline. `GET /api/agents/:id/runs` returns recent scan history, including switch counts.
+The response is `{ "accepted": true, "count": 1, "switchCount": 0, "observedAt": "..." }`. Empty `hosts` arrays are accepted. The API allows 10,000 hosts per request and a 5 MiB body. It matches devices by MAC address first, then by agent and IP address. For a manual device, discovery writes to `observed*` fields and keeps documented name, hostname, IP, MAC, OS, rack placement, model, and notes intact. Editing an agent-created device makes it a manual record with continued observations. Device freshness follows the reporting agent's authorized address count, per-scan budget, and scan interval. It allows one full rotation plus scan-runtime margin (at least 30 minutes, capped at seven days). If a healthy agent has not seen a device within that window, the device shows offline. If the agent has not reported for 30 minutes, or its expected rotation exceeds seven days and the last observation is older than that cap, the device shows unknown while retaining `lastSeenAt`. Older agents without scope metadata keep the 30-minute device window. `GET /api/agents/:id/runs` returns recent scan history, including switch counts.
 
 ## Agent status and updates
 
@@ -144,20 +144,21 @@ An enrolled agent reports details to `POST /api/agents/:id/status` with its own 
 
 ```json
 {
-  "version": "0.5.0", "os": "linux", "arch": "amd64", "hostname": "probe-01",
+  "version": "0.5.1", "os": "linux", "arch": "amd64", "hostname": "probe-01",
   "installType": "systemd", "networks": ["192.168.1.0/24"], "scanInterval": "15m0s",
+  "totalAuthorizedHosts": 254, "maxHosts": 1024,
   "updateCheckInterval": "2m0s",
   "updateEnabled": true, "updateState": "idle"
 }
 ```
 
-`installType` is `systemd`, `windows-service`, legacy `windows-task`, or `manual`. `updateState` is `idle`, `downloading`, `applying`, `succeeded`, or `failed`; a failed update can include `updateError`. The API records server-side heartbeat and update timestamps. Administrator `GET /api/agents` and `GET /api/agents/:id` include these details, configured networks, and update policy. Tokens and local config paths are never returned.
+`totalAuthorizedHosts` is the unique scannable IPv4 address count after overlapping scopes are merged; `maxHosts` is the per-pass address budget. Both fields are required together when provided. `installType` is `systemd`, `windows-service`, legacy `windows-task`, or `manual`. `updateState` is `idle`, `downloading`, `applying`, `succeeded`, or `failed`; a failed update can include `updateError`. The API records server-side heartbeat and update timestamps. Administrator `GET /api/agents` and `GET /api/agents/:id` include these details, configured networks, computed device freshness, and update policy. Tokens and local config paths are never returned.
 
 Signed-in administrators can list official complete stable releases with `GET /api/agent-releases`. A release is listed only after all Linux and Windows agent binaries, both Windows setup installers, the Linux `install-linux.sh` script, and `SHA256SUMS` are uploaded to the official [Patchnest GitHub releases](https://github.com/drakkcoil/Patchnest/releases). The response includes their fixed official download URLs for the web app. The catalog is cached for ten minutes when populated and 30 seconds when empty; failed fetches are cached for 30 seconds. The GitHub request has a six-second timeout.
 
-Use `PATCH /api/agents/:id/update` with an authenticated administrator session to set the policy. `{"autoUpdate":true,"desiredVersion":null}` tracks the newest listed stable release. `{"autoUpdate":false,"desiredVersion":"0.5.0"}` requests and pins a specific listed release. `{"autoUpdate":false,"desiredVersion":null}` turns updates off and clears a pin. Versions are plain `X.Y.Z`, without a leading `v`. Arbitrary download URLs and unlisted releases are rejected.
+Use `PATCH /api/agents/:id/update` with an authenticated administrator session to set the policy. `{"autoUpdate":true,"desiredVersion":null}` tracks the newest listed stable release. `{"autoUpdate":false,"desiredVersion":"0.5.1"}` requests and pins a specific listed release. `{"autoUpdate":false,"desiredVersion":null}` turns updates off and clears a pin. Versions are plain `X.Y.Z`, without a leading `v`. Arbitrary download URLs and unlisted releases are rejected.
 
-The agent polls `GET /api/agents/:id/update` with its own bearer token and receives `{ "desiredVersion": "0.5.0" }` or `null`. It constructs download URLs under the fixed official repository and verifies the matching `SHA256SUMS` entry before replacing its binary. The local `allow_remote_updates` setting must also be enabled; this is a separate control from the server policy. The agent reports its configured update check interval. A long scan can delay a check.
+The agent polls `GET /api/agents/:id/update` with its own bearer token and receives `{ "desiredVersion": "0.5.1" }` or `null`. It constructs download URLs under the fixed official repository and verifies the matching `SHA256SUMS` entry before replacing its binary. The local `allow_remote_updates` setting must also be enabled; this is a separate control from the server policy. The agent reports its configured update check interval. A long scan can delay a check.
 
 ## SNMP discovery settings and switch topology
 
@@ -180,7 +181,7 @@ An authenticated administrator can configure each agent in the Agents page or wi
 }
 ```
 
-Versions `1`, `2c`, and `3` are accepted. Versions 1 and 2c require `community`; version 3 supports `noAuthNoPriv`, `authNoPriv`, and `authPriv`. Authentication protocols are `MD5`, `SHA`, `SHA224`, `SHA256`, `SHA384`, and `SHA512`; privacy protocols are `DES`, `AES`, `AES192`, `AES256`, `AES192C`, and `AES256C`. MD5, DES, and SNMP v1/v2c are for legacy equipment; prefer SNMPv3 with authentication and privacy where available. Target addresses must be IPv4. The agent additionally limits targets to its locally approved CIDRs. A configuration can contain at most 32 targets.
+Versions `1`, `2c`, and `3` are accepted. Versions 1 and 2c require `community`; version 3 supports `noAuthNoPriv`, `authNoPriv`, and `authPriv`. Authentication protocols are `MD5`, `SHA`, `SHA224`, `SHA256`, `SHA384`, and `SHA512`; privacy protocols are `DES`, `AES`, `AES192`, `AES256`, `AES192C`, and `AES256C`. MD5, DES, and SNMP v1/v2c are for legacy equipment; prefer SNMPv3 with authentication and privacy where available. Target addresses must be IPv4. The agent additionally limits targets to its locally approved CIDRs, explicit ranges, and individual addresses. A configuration can contain at most 32 targets.
 
 The administrator's `GET` response omits `community`, `authPassword`, and `privPassword`, returning `hasCommunity`, `hasAuthPassword`, and `hasPrivPassword` flags instead. Omitting a secret, or sending an empty string, during a `PATCH` preserves its existing value for the same target `id` and version. The matching agent uses its own bearer token on `GET /api/agents/:id/config` to receive the full configuration over HTTPS. An agent token cannot modify settings or read another agent's settings. Credentials are encrypted with AES-256-GCM in SQLite using `PATCHNEST_CREDENTIAL_KEY`; losing this key makes stored settings unreadable.
 

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -44,7 +43,8 @@ type config struct {
 	interval time.Duration
 	updateInterval time.Duration
 	timeout  time.Duration
-	targets  []net.IP
+	ranges   []addressRange
+	totalHosts uint64
 	path string
 }
 
@@ -151,7 +151,16 @@ func (c *config) validate() error {
 		return errors.New("name must be at most 120 characters")
 	}
 	if len(c.Networks) == 0 {
-		return errors.New("networks must contain at least one explicit IPv4 CIDR")
+		return errors.New("networks must contain at least one explicit IPv4 CIDR, address, or range")
+	}
+	if len(c.Networks) > 64 {
+		return errors.New("networks may contain at most 64 IPv4 CIDRs, addresses, or ranges")
+	}
+	for index, network := range c.Networks {
+		c.Networks[index] = strings.TrimSpace(network)
+		if len(c.Networks[index]) > 50 {
+			return fmt.Errorf("networks[%d] must be at most 50 characters", index)
+		}
 	}
 	if len(c.Ports) == 0 {
 		c.Ports = append([]int(nil), defaultPorts...)
@@ -202,6 +211,6 @@ func (c *config) validate() error {
 			return errors.New("dial_timeout must be between 50ms and 5s")
 		}
 	}
-	c.targets, err = expandNetworks(c.Networks, c.MaxHosts, c.AllowPublicCIDRs)
+	c.ranges, c.totalHosts, err = parseNetworkRanges(c.Networks, c.AllowPublicCIDRs)
 	return err
 }

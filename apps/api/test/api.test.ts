@@ -102,6 +102,66 @@ test('agent token is required and observations preserve manual rack metadata', a
   assert.equal((await app.inject({ method: 'GET', url: `/api/devices/${device.id}` })).json().observedByAgent, true);
 });
 
+test('rotating scan freshness follows the agent cycle and treats stopped or oversized scans as unknown', async () => {
+  const { app, db } = await fixture();
+  const registration = (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' },
+    payload: { name: 'wide-scope', platform: 'linux', hostname: 'wide-scope' } })).json();
+  const auth = { authorization: `Bearer ${registration.token}` };
+  const statusPath = `/api/agents/${registration.agentId}/status`;
+  const status = { version: '0.6.0', os: 'linux', arch: 'amd64', hostname: 'wide-scope',
+    installType: 'systemd', networks: ['10.20.0.0/16'], scanInterval: '15m0s',
+    totalAuthorizedHosts: 65_534, maxHosts: 1024, updateEnabled: false, updateState: 'idle' };
+  assert.equal((await app.inject({ method: 'POST', url: statusPath, headers: auth,
+    payload: { ...status, maxHosts: undefined } })).statusCode, 400);
+  assert.equal((await app.inject({ method: 'POST', url: statusPath, headers: auth, payload: status })).statusCode, 200);
+  const details = (await app.inject({ method: 'GET', url: `/api/agents/${registration.agentId}` })).json();
+  assert.equal(details.totalAuthorizedHosts, 65_534);
+  assert.equal(details.maxHosts, 1024);
+  assert.ok(details.deviceFreshnessMs > 20 * 60 * 60 * 1000);
+  assert.equal(details.deviceFreshnessCapped, false);
+
+  const observation = await app.inject({ method: 'POST', url: `/api/agents/${registration.agentId}/observations`,
+    headers: auth, payload: { observedAt: new Date().toISOString(), hosts: [{ ip: '10.20.1.5' }] } });
+  assert.equal(observation.statusCode, 200);
+  const device = (await app.inject({ method: 'GET', url: '/api/devices?source=agent' })).json().items[0];
+  const backdate = (hours: number) => db.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ?')
+    .run(new Date(Date.now() - hours * 60 * 60 * 1000).toISOString(), device.id);
+
+  backdate(1);
+  assert.equal((await app.inject({ method: 'GET', url: `/api/devices/${device.id}` })).json().status, 'online');
+  assert.equal((await app.inject({ method: 'GET', url: '/api/devices?status=online' })).json().total, 1);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/summary' })).json().devices.online, 1);
+
+  backdate(25);
+  assert.equal((await app.inject({ method: 'GET', url: `/api/devices/${device.id}` })).json().status, 'offline');
+  assert.equal((await app.inject({ method: 'GET', url: '/api/devices?status=offline' })).json().total, 1);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/summary' })).json().devices.offline, 1);
+
+  backdate(1);
+  db.prepare('UPDATE agents SET last_seen_at = ? WHERE id = ?')
+    .run(new Date(Date.now() - 31 * 60 * 1000).toISOString(), registration.agentId);
+  const stopped = (await app.inject({ method: 'GET', url: `/api/devices/${device.id}` })).json();
+  assert.equal(stopped.status, 'unknown');
+  assert.ok(stopped.lastSeenAt);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/devices?status=unknown' })).json().total, 1);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/summary' })).json().devices.unknown, 1);
+
+  const hugeScope = { ...status, networks: ['10.0.0.0/8'], totalAuthorizedHosts: 16_777_214 };
+  assert.equal((await app.inject({ method: 'POST', url: statusPath, headers: auth, payload: hugeScope })).statusCode, 200);
+  const capped = (await app.inject({ method: 'GET', url: `/api/agents/${registration.agentId}` })).json();
+  assert.equal(capped.deviceFreshnessMs, 7 * 24 * 60 * 60 * 1000);
+  assert.equal(capped.deviceFreshnessCapped, true);
+  backdate(8 * 24);
+  assert.equal((await app.inject({ method: 'GET', url: `/api/devices/${device.id}` })).json().status, 'unknown');
+  assert.equal((await app.inject({ method: 'GET', url: '/api/devices?status=offline' })).json().total, 0);
+
+  const { totalAuthorizedHosts: _total, maxHosts: _budget, ...legacyStatus } = status;
+  assert.equal((await app.inject({ method: 'POST', url: statusPath, headers: auth, payload: legacyStatus })).statusCode, 200);
+  backdate(1);
+  assert.equal((await app.inject({ method: 'GET', url: `/api/devices/${device.id}` })).json().status, 'offline');
+});
+
 test('admin token protects inventory while health and agent enrollment stay separately authenticated', async () => {
   const db = openDatabase(':memory:');
   const app = await buildServer({ db, bootstrapKey: 'test-bootstrap', adminToken: 'test-admin', serveWeb: false });

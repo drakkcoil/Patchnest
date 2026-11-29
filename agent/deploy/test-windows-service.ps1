@@ -13,6 +13,29 @@ $installedBinary = Join-Path $binDir 'patchnest-agent.exe'
 $installScript = Join-Path $PSScriptRoot 'install-windows.ps1'
 $uninstallScript = Join-Path $PSScriptRoot 'uninstall-windows.ps1'
 $badBinary = Join-Path $env:TEMP 'patchnest-agent-invalid.exe'
+$broadConfigPath = Join-Path $env:TEMP ("patchnest-broad-scope-$([guid]::NewGuid().ToString('N')).json")
+
+function Assert-InstallerScopeParser {
+    $tokens = $null
+    $parseErrors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseFile($installScript, [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count) { throw "The Windows installer has a syntax error: $($parseErrors -join '; ')" }
+    $functionAst = $ast.Find({ param($node)
+        $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Parse-Networks'
+    }, $true)
+    if (-not $functionAst) { throw 'The installer network parser was not found.' }
+    . ([scriptblock]::Create($functionAst.Extent.Text))
+    $parsed = @(Parse-Networks '10.1.0.0/16, 172.16.5.0-172.16.5.255, 192.168.5.90')
+    if ($parsed.Count -ne 3 -or $parsed[1] -ne '172.16.5.0-172.16.5.255') {
+        throw "The installer did not accept mixed CIDR, inclusive range, and host scope: $($parsed -join ', ')"
+    }
+    foreach ($entry in @('10.1.5.50-10.1.5.10', '10.1.5.10-10.1.5.999',
+            '10.1.5.10-', '10.1.0.0/33', '192.168.5.999')) {
+        $rejected = $false
+        try { Parse-Networks $entry | Out-Null } catch { $rejected = $true }
+        if (-not $rejected) { throw "The installer accepted invalid network scope: $entry" }
+    }
+}
 
 function Get-RecoveryConfiguration {
     $actions = (& sc.exe qfailure $serviceName) -join "`n"
@@ -47,6 +70,7 @@ $smokeError = $null
 $cleanupError = $null
 try {
     Write-Host "SMOKE: $stage"
+    Assert-InstallerScopeParser
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
     # Existing registration keeps this test independent of an external API.
     [IO.File]::WriteAllText($configPath, (@{
@@ -58,6 +82,15 @@ try {
         allow_remote_updates = $false
     } | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
     [IO.File]::WriteAllText($statePath, '{"agentId":"ci-agent","token":"ci-token"}', [Text.UTF8Encoding]::new($false))
+
+    $stage = 'validate bounded broad scope without scanning'
+    Write-Host "SMOKE: $stage"
+    $broadConfig = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+    $broadConfig.networks = @('10.1.0.0/16', '172.16.5.0-172.16.5.255', '192.168.5.90')
+    $broadConfig | Add-Member -NotePropertyName max_hosts -NotePropertyValue 512
+    [IO.File]::WriteAllText($broadConfigPath, ($broadConfig | ConvertTo-Json -Depth 5), [Text.UTF8Encoding]::new($false))
+    & $BinaryPath -config $broadConfigPath -check-config
+    if ($LASTEXITCODE -ne 0) { throw 'The agent rejected mixed broad CIDR, inclusive range, and host scope.' }
 
     # A harmless task with the old name verifies that upgrades remove it.
     $stage = 'register legacy scheduled task'
@@ -105,9 +138,15 @@ try {
     $stage = 'attempt invalid binary upgrade'
     Write-Host "SMOKE: $stage"
     $originalHash = (Get-FileHash -LiteralPath $installedBinary -Algorithm SHA256).Hash
+    $originalConfigHash = (Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash
     [IO.File]::WriteAllText($badBinary, 'not a Windows executable')
     $upgradeFailed = $false
-    try { & $installScript -BinaryPath $badBinary -KeepExisting -NoPrompt }
+    try {
+        & $installScript -BinaryPath $badBinary -ServerUrl 'https://127.0.0.1:1' `
+            -NetworksCsv '10.1.0.0/16,172.16.5.0-172.16.5.255,192.168.5.90' `
+            -MaxHosts 512 -Name 'Changed during failed upgrade' -ScanInterval '1h' `
+            -Updates disabled -Reconfigure -NoPrompt
+    }
     catch { $upgradeFailed = $true }
     if (-not $upgradeFailed) { throw 'The installer accepted an invalid upgrade executable.' }
 
@@ -115,6 +154,9 @@ try {
     Write-Host "SMOKE: $stage"
     if ((Get-FileHash -LiteralPath $installedBinary -Algorithm SHA256).Hash -ne $originalHash) {
         throw 'The installer did not restore the original executable after a failed upgrade.'
+    }
+    if ((Get-FileHash -LiteralPath $configPath -Algorithm SHA256).Hash -ne $originalConfigHash) {
+        throw 'The installer did not restore the original configuration after a failed upgrade.'
     }
     $restored = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$serviceName'"
     if ($restored.PathName -ine $expectedPath -or
@@ -146,6 +188,7 @@ try {
     }
     try {
         Remove-Item -LiteralPath $badBinary -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $broadConfigPath -Force -ErrorAction SilentlyContinue
         $installDir = Join-Path $env:ProgramFiles 'Patchnest Agent'
         if (Test-Path -LiteralPath $installDir) { Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction Stop }
     } catch {

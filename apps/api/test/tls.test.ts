@@ -27,7 +27,7 @@ async function fixture(origin = 'https://127.0.0.1:4100', tenancyMode: 'private'
     key: readFileSync(join(dir, config.keyFile), 'utf8') };
 }
 
-function requestWith(client: typeof http | typeof https, options: http.RequestOptions): Promise<{ status: number; body: string; headers: http.IncomingHttpHeaders }> {
+function requestWith(client: typeof http | typeof https, options: http.RequestOptions, payload?: string): Promise<{ status: number; body: string; headers: http.IncomingHttpHeaders }> {
   return new Promise((resolve, reject) => {
     const request = client.request(options, (response) => {
       const chunks: Buffer[] = [];
@@ -35,18 +35,57 @@ function requestWith(client: typeof http | typeof https, options: http.RequestOp
       response.on('end', () => resolve({ status: response.statusCode ?? 0, body: Buffer.concat(chunks).toString(), headers: response.headers }));
     });
     request.on('error', reject);
+    if (payload) request.write(payload);
     request.end();
   });
 }
 
 test('the live API accepts verified HTTPS and does not serve plaintext HTTP', async () => {
   const { app, cert } = await fixture();
+  const tlsErrors: string[] = [];
+  app.server.on('tlsClientError', (error: NodeJS.ErrnoException) => tlsErrors.push(error.code ?? ''));
   const address = await app.listen({ host: '127.0.0.1', port: 0 });
   const port = Number(new URL(address).port);
   const response = await requestWith(https, { hostname: '127.0.0.1', port, path: '/api/health', ca: cert });
   assert.equal(response.status, 200);
   assert.equal(JSON.parse(response.body).status, 'ok');
   await assert.rejects(requestWith(http, { hostname: '127.0.0.1', port, path: '/api/health' }));
+  assert.ok(tlsErrors.includes('ERR_SSL_HTTP_REQUEST'));
+});
+
+test('live HTTPS sign-out clears the cookie and revokes the session', async () => {
+  const { app, cert } = await fixture();
+  const address = await app.listen({ host: '127.0.0.1', port: 0 });
+  const port = Number(new URL(address).port);
+  const origin = 'https://127.0.0.1:4100';
+  const base = { hostname: '127.0.0.1', port, ca: cert };
+  const payload = JSON.stringify({ username: 'admin', password: 'a very strong password', token: 'test-admin' });
+  const setup = await requestWith(https, { ...base, path: '/api/auth/local/setup', method: 'POST',
+    headers: { Origin: origin, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } }, payload);
+  assert.equal(setup.status, 201, setup.body);
+  const sessionCookie = setup.headers['set-cookie']?.find((line) => line.startsWith('patchnest_session='))?.split(';', 1)[0];
+  assert.ok(sessionCookie);
+  const logout = await requestWith(https, { ...base, path: '/api/auth/logout', method: 'POST',
+    headers: { Origin: origin, Cookie: sessionCookie } });
+  assert.equal(logout.status, 200, logout.body);
+  assert.deepEqual(JSON.parse(logout.body), { ok: true });
+  assert.equal(logout.headers['set-cookie']?.length, 1);
+  assert.ok(logout.headers['set-cookie']?.some((line) => line.startsWith('patchnest_session=') && line.includes('Max-Age=0')));
+  const revoked = await requestWith(https, { ...base, path: '/api/auth/check',
+    headers: { Cookie: sessionCookie } });
+  assert.equal(revoked.status, 401);
+
+  const loginPayload = JSON.stringify({ username: 'admin', password: 'a very strong password' });
+  const login = await requestWith(https, { ...base, path: '/api/auth/local/login', method: 'POST',
+    headers: { Origin: origin, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(loginPayload) } }, loginPayload);
+  assert.equal(login.status, 200, login.body);
+  const secondSession = login.headers['set-cookie']?.find((line) => line.startsWith('patchnest_session='))?.split(';', 1)[0];
+  assert.ok(secondSession);
+  const logoutWithFlow = await requestWith(https, { ...base, path: '/api/auth/logout', method: 'POST',
+    headers: { Origin: origin, Cookie: `${secondSession}; patchnest_totp=transient-flow` } });
+  assert.equal(logoutWithFlow.status, 200, logoutWithFlow.body);
+  assert.equal(logoutWithFlow.headers['set-cookie']?.length, 2, JSON.stringify(logoutWithFlow.headers['set-cookie']));
+  assert.ok(logoutWithFlow.headers['set-cookie']?.some((line) => line.startsWith('patchnest_totp=') && line.includes('Max-Age=0')));
 });
 
 test('TLS settings require a platform administrator and reject a mismatched key', async () => {

@@ -86,6 +86,7 @@ body {
     transform: translateX(-100%);
     transition: transform 0.2s;
     box-shadow: 20px 0 60px #0008;
+    overflow-y: auto;
   }
   .sidebar.open {
     transform: translateX(0);
@@ -116,7 +117,14 @@ body {
 @media (max-width: 650px) {
   .topbar {
     height: 62px;
+    padding: 0 17px;
   }
+  .breadcrumb > span,
+  .breadcrumb > svg { display: none; }
+  .breadcrumb { gap: 8px; white-space: nowrap; }
+  .top-actions { gap: 8px; min-width: 0; }
+  .account-control--header { max-width: 160px; }
+  .account-control--header .account-control-copy small { display: none; }
   .top-actions .live,
   .top-divider,
   .top-actions .icon-button {
@@ -182,6 +190,28 @@ body {
   .modal-head {
     padding: 20px 18px 16px;
   }
+}
+@media (max-width: 480px) {
+  .topbar .site-filter { display: none; }
+  .mobile-site-select { display: block; margin: 0 4px 20px; }
+  .mobile-site-select .site-filter { width: 100%; max-width: none; }
+  .mobile-site-select .site-filter select { max-width: none; flex: 1; }
+  .account-control--header { max-width: 170px; }
+  .account-control--header .account-control-copy strong,
+  .account-control--header .account-control-copy small { display: none; }
+  .account-control--header .account-control-mobile-id {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #eaf5e8;
+    font-size: 11px;
+    font-weight: 750;
+  }
+}
+@media (max-width: 360px) {
+  .account-control--header { max-width: 136px; }
+  .account-control--header .account-control-arrow { display: none; }
 }
 .service-log {
   padding: 11px 0;
@@ -1172,6 +1202,10 @@ body {
   font-size: 16px;
   line-height: 1.6;
 }
+.workspace-access-identity { display: grid; gap: 3px; margin-top: 22px; padding: 13px 15px; border: 1px solid #496b57; border-radius: 11px; background: #223b30; }
+.workspace-access-identity span { color: #a3c3aa; font-size: 10px; font-weight: 800; letter-spacing: .1em; text-transform: uppercase; }
+.workspace-access-identity strong { overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
+.workspace-access-identity small { overflow: hidden; text-overflow: ellipsis; color: #afc7b4; font-size: 12px; }
 .workspace-access-card > .btn {
   margin: 14px 10px 0 0;
 }

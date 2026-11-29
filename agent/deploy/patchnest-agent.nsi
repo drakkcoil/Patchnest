@@ -1,5 +1,5 @@
 ; Build from the repository root:
-; makensis /DARCH=amd64 /DVERSION=0.5.0 agent/deploy/patchnest-agent.nsi
+; makensis /DARCH=amd64 /DVERSION=0.5.1 agent/deploy/patchnest-agent.nsi
 !ifndef ARCH
   !error "Pass /DARCH=amd64 or /DARCH=arm64"
 !endif
@@ -40,6 +40,7 @@ Page custom DiscoveryPage DiscoveryLeave
 Var ServerUrl
 Var CACertFile
 Var Networks
+Var MaxHosts
 Var AgentName
 Var ScanInterval
 Var BootstrapKey
@@ -47,7 +48,9 @@ Var UpdatesValue
 Var KeepExisting
 Var ServerUrlInput
 Var CACertInput
+Var CACertBrowseInput
 Var NetworksInput
+Var MaxHostsInput
 Var AgentNameInput
 Var ScanIntervalInput
 Var BootstrapInput
@@ -60,6 +63,7 @@ Function .onInit
   StrCpy $ServerUrl "https://"
   StrCpy $CACertFile ""
   StrCpy $Networks "192.168.1.0/24"
+  StrCpy $MaxHosts "1024"
   ReadEnvStr $AgentName "COMPUTERNAME"
   StrCpy $ScanInterval "15m"
   StrCpy $BootstrapKey ""
@@ -139,11 +143,28 @@ Function TLSPage
 
   ${NSD_CreateLabel} 0 0 100% 26u "Private CA or self-signed server certificate (PEM file; optional)"
   Pop $0
-  ${NSD_CreateText} 0 30u 100% 12u "$CACertFile"
+  ${NSD_CreateText} 0 30u 80% 12u "$CACertFile"
   Pop $CACertInput
+  ${NSD_CreateBrowseButton} 82% 30u 18% 12u "&Browse..."
+  Pop $CACertBrowseInput
+  ${NSD_OnClick} $CACertBrowseInput BrowseCACert
   ${NSD_CreateLabel} 0 54u 100% 40u "Leave blank if your server uses a publicly trusted certificate. For a private certificate, select its public PEM certificate file. The installer stores a copy for the Windows service. Never select a private key."
   Pop $0
   nsDialogs::Show
+FunctionEnd
+
+Function BrowseCACert
+  Pop $0 ; button handle from nsDialogs
+  ${NSD_GetText} $CACertInput $1
+  ${If} $1 == ""
+    StrCpy $1 "$DOCUMENTS"
+  ${EndIf}
+  nsDialogs::SelectFileDialog open "$1" "Certificate files (*.pem;*.crt;*.cer)|*.pem;*.crt;*.cer|PEM files (*.pem)|*.pem"
+  Pop $1
+  ${If} $1 != ""
+    StrCpy $CACertFile "$1"
+    ${NSD_SetText} $CACertInput "$1"
+  ${EndIf}
 FunctionEnd
 
 Function TLSLeave
@@ -157,33 +178,42 @@ tlsCertFound:
 FunctionEnd
 
 Function DiscoveryPage
-  !insertmacro MUI_HEADER_TEXT "Discover your network" "Set the scan scope and enroll this agent. Switch discovery options are managed in the web app."
+  !insertmacro MUI_HEADER_TEXT "Choose authorized networks" "Large ranges are scanned in rotating batches, with a bounded number of addresses per pass."
   nsDialogs::Create 1018
   Pop $0
   ${If} $0 == error
     Abort
   ${EndIf}
 
-  ${NSD_CreateLabel} 0 0 100% 11u "Network CIDRs (comma separated; include switch management IPs)"
+  ${NSD_CreateLabel} 0 0 100% 11u "IPv4 CIDRs, ranges, or hosts (comma separated)"
   Pop $0
   ${NSD_CreateText} 0 12u 100% 12u "$Networks"
   Pop $NetworksInput
 
-  ${NSD_CreateLabel} 0 32u 100% 11u "Site enrollment key (from Sites; blank if already enrolled)"
+  ${NSD_CreateLabel} 0 30u 100% 26u "Examples: 10.1.0.0/16, 10.1.5.10-10.1.5.50, 10.1.5.90. Include switch IPs; large scopes rotate using the budget below."
   Pop $0
-  ${NSD_CreatePassword} 0 44u 100% 12u "$BootstrapKey"
+
+  ${NSD_CreateLabel} 0 59u 40% 11u "Addresses per scan"
+  Pop $0
+  ${NSD_CreateNumber} 0 71u 38% 12u "$MaxHosts"
+  Pop $MaxHostsInput
+
+  ${NSD_CreateLabel} 42% 59u 58% 11u "Site enrollment key (from Sites)"
+  Pop $0
+  ${NSD_CreatePassword} 42% 71u 58% 12u "$BootstrapKey"
   Pop $BootstrapInput
 
-  ${NSD_CreateCheckbox} 0 68u 100% 12u "Allow verified agent updates from the Patchnest web app"
+  ${NSD_CreateCheckbox} 0 91u 100% 12u "Allow verified agent updates from the Patchnest web app"
   Pop $UpdatesInput
   ${NSD_SetState} $UpdatesInput 1
-  ${NSD_CreateLabel} 0 92u 100% 26u "The agent runs as a Windows service. Configure SNMP, LLDP/CDP, and switch-port discovery from its page in Patchnest."
+  ${NSD_CreateLabel} 0 110u 100% 24u "Windows service. Existing registrations can leave the key blank; set switch discovery in Patchnest."
   Pop $0
   nsDialogs::Show
 FunctionEnd
 
 Function DiscoveryLeave
   ${NSD_GetText} $NetworksInput $Networks
+  ${NSD_GetText} $MaxHostsInput $MaxHosts
   ${NSD_GetText} $BootstrapInput $BootstrapKey
   ${NSD_GetState} $UpdatesInput $0
   ${If} $0 == 1
@@ -193,7 +223,13 @@ Function DiscoveryLeave
   ${EndIf}
   ${If} $KeepExisting != "1"
     ${If} $Networks == ""
-      MessageBox MB_ICONEXCLAMATION "Enter at least one network CIDR."
+      MessageBox MB_ICONEXCLAMATION "Enter an IPv4 CIDR, range, or address. Example: 10.1.0.0/16, 10.1.5.10-10.1.5.50, 10.1.5.90."
+      Abort
+    ${EndIf}
+    ${If} $MaxHosts == ""
+    ${OrIf} $MaxHosts < 1
+    ${OrIf} $MaxHosts > 4096
+      MessageBox MB_ICONEXCLAMATION "Addresses per scan must be a number from 1 to 4,096."
       Abort
     ${EndIf}
   ${EndIf}
@@ -221,6 +257,7 @@ Section "Install"
   System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_SERVER_URL", "$ServerUrl").r0'
   System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_CA_CERT_FILE", "$CACertFile").r0'
   System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_NETWORKS", "$Networks").r0'
+  System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_MAX_HOSTS", "$MaxHosts").r0'
   System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_NAME", "$AgentName").r0'
   System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_INTERVAL", "$ScanInterval").r0'
   System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_UPDATES", "$UpdatesValue").r0'

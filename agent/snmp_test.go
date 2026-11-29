@@ -74,6 +74,20 @@ func TestSNMPSettingsRespectLocalTargetScope(t *testing.T) {
 	if err := validateSNMPTarget(local, target); err == nil { t.Fatal("expected missing privacy password refusal") }
 }
 
+func TestSNMPTargetCanUseExplicitRange(t *testing.T) {
+	local := config{Networks: []string{"10.1.5.10-10.1.5.50", "192.168.40.0/24", "10.1.6.0"}}
+	target := snmpTarget{Host: "10.1.5.10", Port: 161, Version: "2c", Community: "secret",
+		TimeoutMs: 1000, Collect: snmpCollect{System: true}}
+	for _, address := range []string{"10.1.5.10", "10.1.5.50", "192.168.40.2", "10.1.6.0"} {
+		target.Host = address
+		if err := validateSNMPTarget(local, target); err != nil { t.Errorf("range target %s rejected: %v", address, err) }
+	}
+	for _, address := range []string{"10.1.5.9", "10.1.5.51"} {
+		target.Host = address
+		if err := validateSNMPTarget(local, target); err == nil { t.Errorf("out-of-range target %s accepted", address) }
+	}
+}
+
 func TestSNMPv3ClientUsesConfiguredAlgorithms(t *testing.T) {
 	target := snmpTarget{
 		Host: "192.168.1.1", Port: 1161, Version: "3", Username: "operator",
