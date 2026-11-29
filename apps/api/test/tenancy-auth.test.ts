@@ -25,7 +25,7 @@ function sessionCookie(headers: Record<string, unknown>): string {
 test('managed invite creates a scoped local user and cannot be reused', async () => {
   const db = openDatabase(':memory:');
   const app = await buildServer({
-    db, adminToken: 'test-admin', publicOrigin: 'http://localhost:4100', serveWeb: false,
+    db, adminToken: 'test-admin', publicOrigin: 'https://localhost:4100', serveWeb: false,
     tenancyMode: 'managed', authEnv: {},
   });
   resources.push({ app, db });
@@ -49,7 +49,7 @@ test('managed invite creates a scoped local user and cannot be reused', async ()
     .run('invite-1', tenantId, codeHash, 'member', timestamp, new Date(Date.now() + 60_000).toISOString(), operator.id);
 
   const join = await app.inject({
-    method: 'POST', url: '/api/auth/local/join', headers: { origin: 'http://localhost:4100' },
+    method: 'POST', url: '/api/auth/local/join', headers: { origin: 'https://localhost:4100' },
     payload: { code: inviteCode, username: 'alice', password: 'another-long-password' },
   });
   assert.equal(join.statusCode, 201, join.body);
@@ -63,7 +63,7 @@ test('managed invite creates a scoped local user and cannot be reused', async ()
     headers: { cookie: sessionCookie(join.headers) } })).statusCode, 200);
 
   const reused = await app.inject({
-    method: 'POST', url: '/api/auth/local/join', headers: { origin: 'http://localhost:4100' },
+    method: 'POST', url: '/api/auth/local/join', headers: { origin: 'https://localhost:4100' },
     payload: { code: inviteCode, username: 'bob', password: 'another-long-password' },
   });
   assert.equal(reused.statusCode, 400);

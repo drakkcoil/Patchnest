@@ -15,6 +15,7 @@ test('Entra configuration requires one tenant and explicit allowed user IDs', ()
   assert.throws(() => createEntraProvider({ ...options, allowedObjectIds: [] }), /allowedObjectIds/);
   assert.throws(() => createEntraProvider({ ...options, allowedObjectIds: ['all'] }), /allowed object ID/);
   assert.throws(() => createEntraProvider({ ...options, redirectUri: 'http://patchnest.example/callback' }), /HTTPS/);
+  assert.throws(() => createEntraProvider({ ...options, redirectUri: 'http://localhost/callback' }), /HTTPS/);
   assert.throws(() => createEntraProvider({ ...options, redirectUri: 'https://patchnest.example/callback?next=evil' }), /HTTPS/);
   assert.doesNotThrow(() => createEntraProvider(options));
 });

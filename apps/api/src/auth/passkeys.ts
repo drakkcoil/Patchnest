@@ -26,9 +26,8 @@ function checkRelyingParty(rp: PasskeyRelyingParty): string {
   let url: URL;
   try { url = new URL(rp.origin); }
   catch { throw new Error('Invalid passkey origin'); }
-  if (url.username || url.password || url.search || url.hash || url.pathname !== '/' ||
-      (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) {
-    throw new Error('Passkeys require an HTTPS origin or localhost');
+  if (url.username || url.password || url.search || url.hash || url.pathname !== '/' || url.protocol !== 'https:') {
+    throw new Error('Passkeys require an HTTPS origin');
   }
   if (rp.rpID !== url.hostname && !url.hostname.endsWith(`.${rp.rpID}`)) {
     throw new Error('Passkey RP ID must match the configured origin');

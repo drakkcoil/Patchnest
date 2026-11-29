@@ -26,7 +26,7 @@ test('fresh local setup has no token prompt, then requires a session', async () 
     assert.equal((await app.inject({ method: 'POST', url: '/api/auth/local/setup',
       payload: { username: 'admin', password: 'an-adequately-long-password' } })).statusCode, 403);
     const setup = await app.inject({ method: 'POST', url: '/api/auth/local/setup',
-      headers: { host: 'localhost:4100', origin: 'http://localhost:4100' },
+      headers: { host: 'localhost:4100', origin: 'https://localhost:4100' },
       payload: { username: 'admin', password: 'an-adequately-long-password' } });
     assert.equal(setup.statusCode, 201, setup.body);
     assert.equal((await app.inject({ method: 'GET', url: '/api/summary' })).statusCode, 401);
@@ -40,23 +40,23 @@ test('session mutation requires an exact local Origin or same-origin fetch metad
   const app = await buildServer({ db, serveWeb: false });
   try {
     const setup = await app.inject({ method: 'POST', url: '/api/auth/local/setup',
-      headers: { host: 'localhost:4100', origin: 'http://localhost:4100' },
+      headers: { host: 'localhost:4100', origin: 'https://localhost:4100' },
       payload: { username: 'admin', password: 'an-adequately-long-password' } });
     const session = cookie(setup, 'patchnest_session');
     const base = { cookie: session, host: 'localhost:4100' };
     assert.equal((await app.inject({ method: 'POST', url: '/api/racks',
-      headers: { ...base, origin: 'http://localhost:5173' }, payload: { name: 'Blocked' } })).statusCode, 403);
+      headers: { ...base, origin: 'https://localhost:5173' }, payload: { name: 'Blocked' } })).statusCode, 403);
     assert.equal((await app.inject({ method: 'POST', url: '/api/racks',
       headers: base, payload: { name: 'Missing origin' } })).statusCode, 403);
     assert.equal((await app.inject({ method: 'POST', url: '/api/racks',
-      headers: { ...base, origin: 'http://localhost:4100' }, payload: { name: 'Allowed' } })).statusCode, 201);
+      headers: { ...base, origin: 'https://localhost:4100' }, payload: { name: 'Allowed' } })).statusCode, 201);
   } finally { await app.close(); db.close(); }
 });
 
 test('an external-only provider does not force local setup or allow anonymous inventory', async () => {
   const db = openDatabase(':memory:');
   const app = Fastify();
-  const auth = registerAuthRoutes(app, { db, publicUrl: 'http://localhost:4100',
+  const auth = registerAuthRoutes(app, { db, publicUrl: 'https://localhost:4100',
     entraProvider: {
       async start() { throw new Error('not used'); },
       async complete() { throw new Error('not used'); },

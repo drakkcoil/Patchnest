@@ -14,25 +14,36 @@ cp .env.example .env
 npm run dev
 ```
 
-The API listens on `127.0.0.1:4100` by default and serves the buildless `apps/web` app on the same origin. Open `http://127.0.0.1:4100`, enter the configured admin token once to create the first local administrator, then use that account to sign in. Local accounts can add an authenticator app and passkeys. The browser uses an HttpOnly session cookie after sign-in.
+The API listens with HTTPS on `127.0.0.1:4100` by default and serves the buildless `apps/web` app on the same origin. Open `https://127.0.0.1:4100`, enter the configured admin token once to create the first local administrator, then use that account to sign in. A persistent self-signed certificate supports initial setup; replace or trust it before regular use. Local accounts can edit their profile, change their password, add an authenticator app, and add passkeys. The browser uses an HttpOnly, Secure session cookie after sign-in.
 
-For access from another machine, put a TLS reverse proxy in front of the API and set `PATCHNEST_PUBLIC_ORIGIN` to the exact HTTPS browser origin. Keep `HOST=127.0.0.1` if the proxy runs on the API host. If the proxy runs elsewhere, bind the API to a reachable address and restrict direct access to its port. Set `PATCHNEST_TRUST_PROXY` to the proxy's exact source IP or CIDR so login throttling uses the forwarded client address. Leave it unset without a proxy; never trust all forwarded addresses on an exposed API. `PATCHNEST_ADMIN_TOKEN` is required for every startup, including loopback development. A non-loopback bind also requires `PATCHNEST_PUBLIC_ORIGIN`.
+For access from another machine, set `PATCHNEST_PUBLIC_ORIGIN` to the exact HTTPS browser origin and configure a trusted certificate in **Settings → HTTPS**. Route public port 443 to Patchnest's HTTPS listener. If a reverse proxy is used, preserve TLS on its connection to Patchnest. Keep `HOST=127.0.0.1` if the proxy runs on the API host. If the proxy runs elsewhere, bind the API to a reachable address and restrict direct access to its port. Set `PATCHNEST_TRUST_PROXY` to the proxy's exact source IP or CIDR so login throttling uses the forwarded client address. Leave it unset without a proxy; never trust all forwarded addresses on an exposed API. `PATCHNEST_ADMIN_TOKEN` is required for every startup, including loopback development. A non-loopback bind also requires `PATCHNEST_PUBLIC_ORIGIN`.
 
 | Variable | Purpose |
 | --- | --- |
 | `PORT` | Listen port; default `4100` |
 | `HOST` | Listen address; default `127.0.0.1` |
+| `PATCHNEST_TLS_DIR` | Persistent certificate and ACME account directory; default `<repo>/data/tls`. Back it up and keep private keys readable only by the service account. |
+| `PATCHNEST_TLS_CERT_FILE`, `PATCHNEST_TLS_KEY_FILE` | Optional matching PEM certificate chain and private key for the first start. A platform administrator can later replace them in Settings. |
+| `PATCHNEST_ACME_HTTP_HOST`, `PATCHNEST_ACME_HTTP_PORT` | Let's Encrypt HTTP-01 challenge listener; defaults `0.0.0.0:80`. Forward public port 80 here if a reverse proxy or container is used. |
 | `PATCHNEST_DB_PATH` | SQLite file; default `<repo>/data/patchnest.sqlite`, independent of working directory |
 | `PATCHNEST_TENANCY_MODE` | `private` (default) for one workspace; `managed` for separate customer workspaces. A database with multiple workspaces refuses to start in private mode. |
 | `PATCHNEST_BOOTSTRAP_KEY` | In private mode, enrolls agents into the default site. Other sites and all managed workspaces use site enrollment keys. |
 | `PATCHNEST_ADMIN_TOKEN` | Long random token required at startup and used for first local administrator setup. Before local setup and without SSO, existing token-based API access remains available. After setup or when SSO is configured, bearer access is disabled unless legacy mode is enabled. |
 | `PATCHNEST_CREDENTIAL_KEY` | At least 32 random characters; encrypts SNMP credentials and local TOTP secrets in SQLite. Keep it stable and back it up separately. Required for authenticator setup and saving discovery settings. |
-| `PATCHNEST_PUBLIC_ORIGIN` | Exact browser origin, such as `https://patchnest.example.com` or local `http://127.0.0.1:4100`. No path, query, or trailing slash. Required for a non-loopback bind; remote origins must use HTTPS and require an admin token. |
+| `PATCHNEST_PUBLIC_ORIGIN` | Exact HTTPS browser origin, such as `https://patchnest.example.com` or local `https://127.0.0.1:4100`. No path, query, or trailing slash. Required for a non-loopback bind. |
 | `PATCHNEST_TRUST_PROXY` | Optional exact source IP or CIDR of your reverse proxy (for example, `127.0.0.1` when it runs on the same host). Enables per-client login throttling from forwarded addresses. Leave unset without a proxy; do not trust all clients. |
 | `PATCHNEST_ENABLE_LEGACY_TOKEN_AUTH=1` | Re-enables admin bearer-token access after local setup or alongside SSO for older API clients. This bypasses account MFA; leave unset unless needed during migration. |
 | `PATCHNEST_DEMO=1` | Add labeled demo records at startup |
 
 The agent bootstrap key is independent of the admin token. Each enrolled agent receives a random token; only its SHA-256 hash is stored in SQLite. Remove an agent with `DELETE /api/agents/:id` to revoke that token.
+
+### HTTPS certificates
+
+Patchnest always serves the app and API over HTTPS. For first setup it generates a persistent self-signed certificate, suitable for a local bootstrap visit only. Trust that certificate locally or install a trusted one before connecting remote browsers or agents. A platform administrator can open **Settings → HTTPS** to paste a PEM certificate chain and matching private key. Patchnest validates the pair and switches the live TLS context without a restart. The private key is never returned by the settings API.
+
+For automatic Let's Encrypt certificates, first set `PATCHNEST_PUBLIC_ORIGIN` to the public HTTPS name and arrange for public ports 443 and 80 to reach Patchnest. Port 443 carries the app and API. Port 80 serves only the HTTP-01 challenge and redirects ordinary GET/HEAD traffic to HTTPS; it never serves account or inventory data. If the service cannot bind privileged port 80, set `PATCHNEST_ACME_HTTP_PORT` to an unprivileged local port and forward public port 80 to it. The name must resolve publicly to this deployment and match the configured public origin. Let's Encrypt cannot issue certificates for `localhost` or private-only host names; use a certificate from your own trusted CA for those. The browser asks for explicit acceptance of the Let's Encrypt subscriber agreement before requesting a certificate. Patchnest renews managed certificates automatically and shows issuance/renewal status in Settings.
+
+`GET /api/server/tls` returns the active mode, public origin, certificate subject, issuer, validity dates, fingerprint, DNS names, and Let's Encrypt status. A signed-in platform administrator can `PUT /api/server/tls` with `{ "mode": "manual", "certificatePem": "...", "privateKeyPem": "..." }` to install a certificate, or `{ "mode": "letsencrypt", "domain": "patchnest.example.com", "email": "admin@example.com", "termsAgreed": true }` to start issuance. Let's Encrypt requests return 202 while issuance runs; `POST /api/server/tls/renew` requests a renewal. These endpoints require the normal same-origin browser session and do not accept an agent token.
 
 ### Workspaces and sites
 
@@ -55,7 +66,7 @@ Set all four variables to enable one tenant and a specific list of allowed peopl
 | `PATCHNEST_ENTRA_CLIENT_SECRET` | Application client secret |
 | `PATCHNEST_ENTRA_ALLOWED_OBJECT_IDS` | Comma-separated Entra **user object IDs** (GUIDs); at least one is required |
 
-Register the redirect URI as the exact `PATCHNEST_PUBLIC_ORIGIN` plus `/api/auth/entra/callback`. For example, `https://patchnest.example.com/api/auth/entra/callback`. The provider checks the tenant and user object ID; an email address or group membership alone does not grant access. Use HTTPS outside localhost.
+Register the redirect URI as the exact `PATCHNEST_PUBLIC_ORIGIN` plus `/api/auth/entra/callback`. For example, `https://patchnest.example.com/api/auth/entra/callback`. The provider checks the tenant and user object ID; an email address or group membership alone does not grant access. HTTPS is required everywhere, including localhost.
 
 ### Optional LDAP
 
@@ -81,7 +92,7 @@ The directory connection must be TLS-protected; the API rejects cleartext LDAP. 
 
 `GET /api/health` returns `{ "status": "ok", "time": "..." }`. `GET /api/auth/options` tells the browser whether first-time setup is required and which sign-in methods are configured. `GET /api/auth/check` checks the current signed-in browser session. Agent enrollment and observations use their own credentials and do not need an administrator session.
 
-The first local account requires the configured admin token plus a username and password of at least 12 characters. Passwords are stored as scrypt hashes. An enabled authenticator uses six-digit, 30-second TOTP codes; save the one-time recovery codes when they are shown. `PATCHNEST_CREDENTIAL_KEY` protects the stored TOTP secret. Passkeys require HTTPS or a localhost secure context and are bound to the configured public origin. Keep the same browser hostname when registering and using a passkey; `localhost` and `127.0.0.1` are distinct origins.
+The first local account requires the configured admin token plus a username and password of at least 12 characters. Passwords are stored as scrypt hashes. Signed-in local users can `PATCH /api/auth/profile` with `displayName` and optional `email`, or `POST /api/auth/local/password` with `currentPassword` and `newPassword`. Password changes revoke the account's other sessions. SSO profile and password changes stay with the identity provider. An enabled authenticator uses six-digit, 30-second TOTP codes; save the one-time recovery codes when they are shown. `PATCHNEST_CREDENTIAL_KEY` protects the stored TOTP secret. Passkeys require HTTPS and are bound to the configured public origin. Keep the same browser hostname when registering and using a passkey; `localhost` and `127.0.0.1` are distinct origins.
 
 After local setup or when SSO is configured, normal inventory requests use a signed-in session. The original admin bearer token stops authorizing dashboard APIs by default. Set `PATCHNEST_ENABLE_LEGACY_TOKEN_AUTH=1` only while migrating integrations that still need it, because bearer access skips MFA.
 
@@ -133,7 +144,7 @@ An enrolled agent reports details to `POST /api/agents/:id/status` with its own 
 
 ```json
 {
-  "version": "0.4.2", "os": "linux", "arch": "amd64", "hostname": "probe-01",
+  "version": "0.5.0", "os": "linux", "arch": "amd64", "hostname": "probe-01",
   "installType": "systemd", "networks": ["192.168.1.0/24"], "scanInterval": "15m0s",
   "updateCheckInterval": "2m0s",
   "updateEnabled": true, "updateState": "idle"
@@ -144,9 +155,9 @@ An enrolled agent reports details to `POST /api/agents/:id/status` with its own 
 
 Signed-in administrators can list official complete stable releases with `GET /api/agent-releases`. A release is listed only after all Linux and Windows agent binaries, both Windows setup installers, the Linux `install-linux.sh` script, and `SHA256SUMS` are uploaded to the official [Patchnest GitHub releases](https://github.com/drakkcoil/Patchnest/releases). The response includes their fixed official download URLs for the web app. The catalog is cached for ten minutes when populated and 30 seconds when empty; failed fetches are cached for 30 seconds. The GitHub request has a six-second timeout.
 
-Use `PATCH /api/agents/:id/update` with an authenticated administrator session to set the policy. `{"autoUpdate":true,"desiredVersion":null}` tracks the newest listed stable release. `{"autoUpdate":false,"desiredVersion":"0.4.2"}` requests and pins a specific listed release. `{"autoUpdate":false,"desiredVersion":null}` turns updates off and clears a pin. Versions are plain `X.Y.Z`, without a leading `v`. Arbitrary download URLs and unlisted releases are rejected.
+Use `PATCH /api/agents/:id/update` with an authenticated administrator session to set the policy. `{"autoUpdate":true,"desiredVersion":null}` tracks the newest listed stable release. `{"autoUpdate":false,"desiredVersion":"0.5.0"}` requests and pins a specific listed release. `{"autoUpdate":false,"desiredVersion":null}` turns updates off and clears a pin. Versions are plain `X.Y.Z`, without a leading `v`. Arbitrary download URLs and unlisted releases are rejected.
 
-The agent polls `GET /api/agents/:id/update` with its own bearer token and receives `{ "desiredVersion": "0.4.2" }` or `null`. It constructs download URLs under the fixed official repository and verifies the matching `SHA256SUMS` entry before replacing its binary. The local `allow_remote_updates` setting must also be enabled; this is a separate control from the server policy. The agent reports its configured update check interval. A long scan can delay a check.
+The agent polls `GET /api/agents/:id/update` with its own bearer token and receives `{ "desiredVersion": "0.5.0" }` or `null`. It constructs download URLs under the fixed official repository and verifies the matching `SHA256SUMS` entry before replacing its binary. The local `allow_remote_updates` setting must also be enabled; this is a separate control from the server policy. The agent reports its configured update check interval. A long scan can delay a check.
 
 ## SNMP discovery settings and switch topology
 

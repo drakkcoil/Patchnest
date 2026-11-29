@@ -50,7 +50,7 @@ try {
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
     # Existing registration keeps this test independent of an external API.
     [IO.File]::WriteAllText($configPath, (@{
-        server_url = 'http://127.0.0.1:1'
+        server_url = 'https://127.0.0.1:1'
         name = 'Windows CI agent'
         networks = @('127.0.0.1/32')
         scan_interval = '1h'

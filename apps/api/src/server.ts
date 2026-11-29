@@ -12,6 +12,7 @@ import { registerAuthRoutes } from './auth/routes.js';
 import type { EntraProvider } from './auth/entra.js';
 import type { LdapConfig, LdapIdentity } from './auth/ldap.js';
 import { registerTenancyRoutes, type TenantSelection, type TenancyMode, type TenancyService } from './tenancy.js';
+import { TlsManager } from './tls.js';
 
 type Row = Record<string, unknown>;
 type JsonObject = Record<string, unknown>;
@@ -36,6 +37,7 @@ export interface ServerOptions {
   webDist?: string;
   logger?: boolean;
   releaseProvider?: () => Promise<AgentRelease[]>;
+  tlsManager?: TlsManager;
 }
 
 const activeWindowMs = 30 * 60 * 1000;
@@ -597,7 +599,16 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
   const app = Fastify({
     logger: options.logger ?? false, bodyLimit: 5 * 1024 * 1024,
     trustProxy: options.trustProxy ?? process.env.PATCHNEST_TRUST_PROXY ?? false,
+    ...(options.tlsManager ? { https: options.tlsManager.httpsOptions() } : {}),
   });
+  if (options.tlsManager) {
+    options.tlsManager.attachServer(app.server as import('node:https').Server);
+    app.addHook('onSend', async (_request, reply) => {
+      if (options.tlsManager?.hasPublicCertificate()) {
+        reply.header('Strict-Transport-Security', 'max-age=31536000');
+      }
+    });
+  }
   if (ownedDb) app.addHook('onClose', async () => db.close());
   app.setErrorHandler((error, _request, reply) => {
     const message = error instanceof Error ? error.message : 'Internal Server Error';
@@ -627,6 +638,41 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     ldapAuthenticator: options.ldapAuthenticator,
   });
   const tenancy = registerTenancyRoutes(app, { db, auth, mode: tenancyMode });
+  if (options.tlsManager) {
+    const tlsManager = options.tlsManager;
+    async function requirePlatformAdmin(request: import('fastify').FastifyRequest): Promise<void> {
+      await auth.authorizeAdmin(request);
+      const user = await auth.currentUser(request);
+      if (!user) fail('A signed-in account is required', 401);
+      if (!user.isPlatformAdmin) fail('Platform administrator access is required', 403);
+    }
+    app.get('/api/server/tls', async (request) => {
+      await requirePlatformAdmin(request);
+      return tlsManager.status();
+    });
+    app.put('/api/server/tls', async (request, reply) => {
+      await requirePlatformAdmin(request);
+      const input = bodyObject(request.body);
+      if (input.mode === 'manual') {
+        for (const key of Object.keys(input)) if (!['mode', 'certificatePem', 'privateKeyPem'].includes(key)) fail(`Unknown field: ${key}`);
+        return tlsManager.installManual(stringValue(input.certificatePem, 'certificatePem', 65536),
+          stringValue(input.privateKeyPem, 'privateKeyPem', 32768));
+      }
+      if (input.mode === 'letsencrypt') {
+        for (const key of Object.keys(input)) if (!['mode', 'domain', 'email', 'termsAgreed'].includes(key)) fail(`Unknown field: ${key}`);
+        const result = await tlsManager.configureLetsEncrypt(stringValue(input.domain, 'domain', 253),
+          stringValue(input.email, 'email', 254), input.termsAgreed === true);
+        reply.code(202);
+        return result;
+      }
+      fail('mode must be manual or letsencrypt');
+    });
+    app.post('/api/server/tls/renew', async (request, reply) => {
+      await requirePlatformAdmin(request);
+      reply.code(202);
+      return tlsManager.queueRenewal();
+    });
+  }
   app.addHook('onRequest', async (request) => {
     const path = request.url.split('?', 1)[0];
     if (!path.startsWith('/api/') || path === '/api/health' || path.startsWith('/api/auth/') || path === '/api/agents/register' ||

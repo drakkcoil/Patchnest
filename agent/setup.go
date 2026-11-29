@@ -23,6 +23,9 @@ func configureAgentConfig(path string) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read existing configuration: %w", err)
 	}
+	if c.CACertFile != "" && !filepath.IsAbs(c.CACertFile) {
+		c.CACertFile = filepath.Join(filepath.Dir(absolute), c.CACertFile)
+	}
 	c.BootstrapKey = ""
 	if c.Name == "" { c.Name, _ = os.Hostname() }
 	if c.ScanInterval == "" { c.ScanInterval = defaultScanInterval.String() }
@@ -35,6 +38,11 @@ func configureAgentConfig(path string) error {
 	fmt.Println("After saving, use the enrollment key shown for this site in Patchnest.")
 	for {
 		if c.ServerURL, err = setupPrompt(reader, "Patchnest server URL", c.ServerURL); err != nil { return err }
+		if c.CACertFile, err = setupPrompt(reader, "Private CA certificate PEM file (optional)", c.CACertFile); err != nil { return err }
+		if c.CACertFile != "" && !filepath.IsAbs(c.CACertFile) {
+			c.CACertFile, err = filepath.Abs(c.CACertFile)
+			if err != nil { return err }
+		}
 		if c.Name, err = setupPrompt(reader, "Agent name", c.Name); err != nil { return err }
 		var networks string
 		if networks, err = setupPrompt(reader, "Allowed IPv4 CIDRs (comma separated)", strings.Join(c.Networks, ", ")); err != nil { return err }

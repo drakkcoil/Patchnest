@@ -27,11 +27,13 @@ work_dir="$(mktemp -d)"
 candidate_config=""
 candidate_binary=""
 candidate_state=""
+candidate_ca=""
 cleanup() {
   rm -rf "$work_dir"
   if [[ -n "$candidate_config" ]]; then rm -f "$candidate_config"; fi
   if [[ -n "$candidate_binary" ]]; then rm -f "$candidate_binary"; fi
   if [[ -n "$candidate_state" ]]; then rm -f "$candidate_state"; fi
+  if [[ -n "$candidate_ca" ]]; then rm -f "$candidate_ca"; fi
 }
 trap cleanup EXIT
 binary="${arguments[0]:-}"
@@ -116,16 +118,27 @@ install -d -o "$agent_user" -g "$agent_user" -m 0700 "$bin_dir"
 
 if [[ -n "$supplied_config" ]]; then
   cp "$supplied_config" "$work_dir/config.json"
+  config_origin="$supplied_config"
   reconfigure_config=true
 elif [[ -f "$config_path" ]]; then
   cp "$config_path" "$work_dir/config.json"
+  config_origin="$config_path"
   reconfigure_config=$reconfigure
   if [[ "$reconfigure_config" == false && -t 0 ]]; then
     read -r -p "Keep the current agent settings? [Y/n] " answer
     case "${answer,,}" in n|no) reconfigure_config=true ;; esac
   fi
 else
+  config_origin=""
   reconfigure_config=true
+fi
+
+# A supplied config may use a CA path relative to its original directory.
+if [[ -n "$config_origin" ]] && grep -q '"ca_cert_file"' "$work_dir/config.json"; then
+  original_ca="$("$binary" -config "$config_origin" -show-ca-cert-file)"
+  if [[ -n "$original_ca" ]]; then
+    "$binary" -config "$work_dir/config.json" -set-ca-cert-file "$original_ca"
+  fi
 fi
 
 if [[ "$reconfigure_config" == true ]]; then
@@ -140,6 +153,12 @@ if [[ "$reconfigure_config" == true ]]; then
   fi
 fi
 if [[ ! -f "$work_dir/config.json" ]]; then echo "Agent configuration is missing." >&2; exit 1; fi
+ca_source="$("$binary" -config "$work_dir/config.json" -show-ca-cert-file)"
+if [[ -n "$ca_source" ]]; then
+  candidate_ca="$(mktemp "$config_dir/.patchnest-ca.XXXXXX")"
+  install -o root -g "$agent_user" -m 0640 "$ca_source" "$candidate_ca"
+  "$binary" -config "$work_dir/config.json" -set-ca-cert-file "$candidate_ca"
+fi
 candidate_config="$(mktemp "$config_dir/.patchnest-config.XXXXXX")"
 install -o root -g "$agent_user" -m 0640 "$work_dir/config.json" "$candidate_config"
 "$binary" -config "$candidate_config" -check-config
@@ -172,7 +191,16 @@ if [[ ! -f "$state_path" || "$new_server" != "$old_server" ]]; then
   unset PATCHNEST_BOOTSTRAP_KEY
 fi
 
+if [[ -n "$candidate_ca" ]]; then
+  "$binary" -config "$candidate_config" -set-ca-cert-file "$config_dir/server-ca.pem"
+  chown root:"$agent_user" "$candidate_config"
+  chmod 0640 "$candidate_config"
+fi
 if systemctl is-active --quiet patchnest-agent.service; then systemctl stop patchnest-agent.service; fi
+if [[ -n "$candidate_ca" ]]; then
+  mv -f "$candidate_ca" "$config_dir/server-ca.pem"
+  candidate_ca=""
+fi
 mv -f "$candidate_binary" "$target"
 candidate_binary=""
 mv -f "$candidate_config" "$config_path"

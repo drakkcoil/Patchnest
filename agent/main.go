@@ -23,6 +23,8 @@ func main() {
 	configure := flag.Bool("configure", false, "interactively create or update the agent configuration")
 	checkConfig := flag.Bool("check-config", false, "validate the agent configuration and exit")
 	showServerURL := flag.Bool("show-server-url", false, "validate configuration and print its server URL")
+	showCACertFile := flag.Bool("show-ca-cert-file", false, "validate configuration and print its CA certificate file")
+	setCACertFilePath := flag.String("set-ca-cert-file", "", "set the installer candidate's CA certificate file")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 	if *showVersion {
@@ -31,6 +33,10 @@ func main() {
 	}
 	if *configure {
 		if err := configureAgentConfig(*configPath); err != nil { log.Fatal(err) }
+		return
+	}
+	if *setCACertFilePath != "" {
+		if err := setCACertFile(*configPath, *setCACertFilePath); err != nil { log.Fatal(err) }
 		return
 	}
 	log.SetPrefix("patchnest-agent: ")
@@ -45,6 +51,10 @@ func main() {
 	}
 	if *showServerURL {
 		fmt.Println(c.ServerURL)
+		return
+	}
+	if *showCACertFile {
+		fmt.Println(c.CACertFile)
 		return
 	}
 	if handled, err := runPlatformService(c); err != nil {
@@ -80,7 +90,8 @@ func ensureRegistration(ctx context.Context, api *apiClient, c *config, saved *r
 }
 
 func registerOnlyRun(ctx context.Context, c config) error {
-	api := newAPIClient(c.ServerURL)
+	api, err := newAPIClient(c.ServerURL, c.CACertFile)
+	if err != nil { return err }
 	saved, err := loadRegistration(c.StateFile)
 	if err != nil { return err }
 	if err := ensureRegistration(ctx, api, &c, &saved); err != nil { return err }
@@ -108,7 +119,8 @@ func scanAndReport(ctx context.Context, c config, api *apiClient, saved registra
 }
 
 func run(ctx context.Context, c config, once bool) error {
-	api := newAPIClient(c.ServerURL)
+	api, err := newAPIClient(c.ServerURL, c.CACertFile)
+	if err != nil { return err }
 	saved, err := loadRegistration(c.StateFile)
 	if err != nil { return err }
 	if c.interval <= 0 { c.interval = defaultScanInterval }

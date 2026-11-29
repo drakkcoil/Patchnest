@@ -46,9 +46,7 @@ function cleanRedirectUri(value: string): string {
   let uri: URL;
   try { uri = new URL(value); }
   catch { throw new Error('Entra redirectUri must be an absolute URL'); }
-  const local = ['localhost', '127.0.0.1', '[::1]'].includes(uri.hostname);
-  if ((uri.protocol !== 'https:' && !(local && uri.protocol === 'http:')) ||
-      uri.username || uri.password || uri.search || uri.hash || !uri.hostname) {
+  if (uri.protocol !== 'https:' || uri.username || uri.password || uri.search || uri.hash || !uri.hostname) {
     throw new Error('Entra redirectUri must be an HTTPS URL without credentials, query, or fragment');
   }
   if (value.length > 2048) throw new Error('Entra redirectUri is too long');

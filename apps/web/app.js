@@ -3,7 +3,7 @@ import { renderCableMap } from "./cable-map.js";
 const API_BASE =
   window.PATCHNEST_API_BASE ||
   (location.port === "5173" || location.port === "8080"
-    ? "http://localhost:4100"
+    ? "https://localhost:4100"
     : "");
 const app = document.getElementById("app");
 const icons = {
@@ -44,6 +44,7 @@ const icons = {
   info: '<circle cx="12" cy="12" r="10"/><path d="M12 10v7M12 7h.01"/>',
   link: '<path d="M10 13a5 5 0 0 0 7 .5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>',
   check: '<path d="m4 12 5 5L20 6"/>',
+  lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 15v2"/>',
   cube: '<path d="M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10"/>',
   clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
 };
@@ -438,6 +439,11 @@ const state = {
   noWorkspaceAccess: false,
   passkeys: [],
   securityLoading: false,
+  tlsSettings: null,
+  tlsLoading: false,
+  tlsError: null,
+  tlsModeChoice: null,
+  tlsPollTimer: null,
   search: "",
   filter: "all",
   selectedRackId: null,
@@ -471,7 +477,10 @@ const navPrimary = [
 async function api(path, options = {}) {
   const { tenantScoped = true, tenantId, ...fetchOptions } = options;
   const activeTenant = tenantId || (tenantScoped ? state.selectedTenantId : null);
-  const response = await fetch(`${API_BASE}${path}`, {
+  const target = new URL(`${API_BASE}${path}`, location.href);
+  if (target.protocol !== "https:")
+    throw new Error("Patchnest requires HTTPS. Open the secure app URL to connect.");
+  const response = await fetch(target, {
     ...fetchOptions,
     credentials: API_BASE ? "include" : "same-origin",
     cache: "no-store",
@@ -536,8 +545,8 @@ async function loadAgentTopology(id) {
 async function loadAgentReleases(force = false) {
   if (state.releasesLoaded && !force) return;
   if (state.demo) {
-    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.4.2/";
-    state.agentReleases = [{ version: "0.4.2", tag: "v0.4.2", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.4.2", assets: {
+    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.5.0/";
+    state.agentReleases = [{ version: "0.5.0", tag: "v0.5.0", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.5.0", assets: {
       "Patchnest-Agent-Setup-amd64.exe": `${base}Patchnest-Agent-Setup-amd64.exe`,
       "Patchnest-Agent-Setup-arm64.exe": `${base}Patchnest-Agent-Setup-arm64.exe`,
       "install-linux.sh": `${base}install-linux.sh`,
@@ -683,6 +692,10 @@ async function loadAll(silent = false) {
   } finally {
     state.loading = false;
     render();
+    if (!state.noWorkspaceAccess && state.page === "settings") {
+      void loadSecurity();
+      void loadTlsSettings();
+    }
     if (!state.noWorkspaceAccess && state.page === "agents" && state.selectedAgentId)
       void loadAgentTopology(state.selectedAgentId);
     if (!state.noWorkspaceAccess && state.page === "agents") void loadAgentReleases(true);
@@ -1195,13 +1208,49 @@ function interfaceName(interfaces, index) {
   const port = interfaces.find((item) => String(item.ifIndex) === String(index));
   return port?.name || (index != null ? `ifIndex ${index}` : "—");
 }
+function renderAccountSettings() {
+  const user = state.authUser;
+  if (!user) return "";
+  const local = user.provider === "local";
+  const provider = user.provider === "entra" ? "Microsoft Entra ID" : user.provider === "ldap" ? "LDAP directory" : "Local account";
+  return `<section class="panel account-panel" aria-label="Your account"><div class="account-panel-head"><span class="account-panel-icon">${svg("devices", 22)}</span><div><p class="eyebrow">YOUR ACCOUNT</p><h2>Make this workspace yours.</h2><p>Your profile and sign-in details in one place.</p></div><span class="account-provider">${esc(provider)}</span></div><div class="account-profile-meta"><div><small>USERNAME</small><strong>${esc(user.username || "—")}</strong></div><div><small>SIGN-IN METHOD</small><strong>${esc(provider)}</strong></div></div>${local ? `<form id="account-profile-form" class="account-profile-form"><div class="form-grid"><div class="field"><label for="account-display-name">Display name</label><input id="account-display-name" name="displayName" value="${esc(user.displayName || "")}" minlength="3" maxlength="120" autocomplete="name" required><small>Shown to your teammates in Patchnest.</small></div><div class="field"><label for="account-email">Email address</label><input id="account-email" name="email" type="email" value="${esc(user.email || "")}" autocomplete="email" placeholder="you@example.com"><small>Optional account contact address.</small></div></div><div id="profile-error" class="auth-error" role="alert" hidden></div><div class="form-actions"><button type="submit" class="btn primary">Save profile</button></div></form><details class="account-password"><summary><span class="account-password-lock">${svg("lock", 17)}</span><span><strong>Change password</strong><small>Use a new password with at least 12 characters.</small></span>${svg("down", 16)}</summary><form id="account-password-form"><div class="form-grid"><div class="field"><label for="account-current-password">Current password</label><input id="account-current-password" name="currentPassword" type="password" autocomplete="current-password" required></div><div class="field"><label for="account-new-password">New password</label><input id="account-new-password" name="newPassword" type="password" autocomplete="new-password" minlength="12" required></div><div class="field full"><label for="account-confirm-password">Confirm new password</label><input id="account-confirm-password" name="confirmPassword" type="password" autocomplete="new-password" minlength="12" required></div></div><div id="password-error" class="auth-error" role="alert" hidden></div><div class="form-actions"><button type="submit" class="btn primary">Update password</button></div></form></details>` : `<div class="account-managed-note">${svg("info", 18)}<span>Your profile and password are managed by ${esc(provider)}. Update them through your organization’s identity provider.</span></div>`}</section>`;
+}
+function tlsDate(value) {
+  if (!value) return "Not available";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Not available" : date.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+function renderTlsSettings() {
+  if (!state.authUser?.isPlatformAdmin || state.demo) return "";
+  const tls = state.tlsSettings;
+  if (!tls) {
+    return `<section class="panel tls-panel"><div class="tls-hero"><span class="tls-hero-icon">${svg("lock", 26)}</span><div><p class="eyebrow">HTTPS & CERTIFICATES</p><h2>Protect every connection.</h2><p>${esc(state.tlsError || "Loading certificate status…")}</p></div><button class="btn quiet" data-action="tls-refresh">${svg("activity", 16)}Retry</button></div></section>`;
+  }
+  const mode = state.tlsModeChoice || (tls.mode === "manual" ? "manual" : "letsencrypt");
+  const cert = tls.certificate || {};
+  const acme = tls.letsEncrypt || {};
+  const certValid = Boolean(cert.validTo && Date.parse(cert.validTo) > Date.now());
+  const certLabel = tls.mode === "letsencrypt" ? "Let's Encrypt" : tls.mode === "manual" ? "Uploaded certificate" : "Local certificate";
+  const acmeStatus = String(acme.status || "").toLowerCase();
+  const statusLabel = tls.mode === "self-signed" ? "Local certificate" : tls.mode === "letsencrypt" && acmeStatus === "error" ? "Needs attention" : tls.mode === "letsencrypt" && acmeStatus === "pending" ? "Issuing certificate" : certValid ? "HTTPS active" : "Certificate pending";
+  const statusClass = statusLabel === "HTTPS active" ? "good" : statusLabel === "Needs attention" ? "bad" : "pending";
+  const currentOrigin = tls.publicOrigin || location.origin;
+  let publicHostname = "";
+  try { publicHostname = new URL(currentOrigin).hostname; } catch { /* Keep the hostname field blank. */ }
+  const certDetails = cert.subject || cert.validTo ? `<div class="tls-cert-details"><div><small>CERTIFICATE</small><strong>${esc(cert.subject || "Unknown subject")}</strong></div><div><small>ISSUER</small><strong>${esc(cert.issuer || "Unknown issuer")}</strong></div><div><small>EXPIRES</small><strong>${esc(tlsDate(cert.validTo))}</strong></div>${cert.dnsNames?.length ? `<div><small>HOSTNAMES</small><strong>${esc(cert.dnsNames.join(", "))}</strong></div>` : ""}</div>` : `<div class="tls-cert-empty">${svg("info", 17)}Certificate details will appear here once issuance completes.</div>`;
+  const acmeAlert = tls.mode === "letsencrypt" && acme.lastError ? `<div class="tls-alert" role="status"><strong>Last issuance attempt failed</strong><span>${esc(acme.lastError)}</span></div>` : "";
+  const localCertNotice = tls.mode === "self-signed" ? `<div class="tls-notice">${svg("info", 18)}<span>Complete first certificate setup on the server or a verified local connection. Trust or verify this local certificate before uploading a private key, then choose Let's Encrypt or your own certificate.</span></div>` : "";
+  const acmeForm = `<form id="tls-letsencrypt-form" class="tls-config-form"><div class="tls-form-heading"><span class="tls-form-icon">${svg("activity", 19)}</span><div><strong>Automatic certificate</strong><p>Patchnest requests and renews a trusted certificate for your public hostname.</p></div></div><div class="form-grid"><div class="field"><label for="tls-domain">Public hostname</label><input id="tls-domain" name="domain" value="${esc(acme.domain || publicHostname)}" placeholder="patchnest.example.com" autocomplete="url" required><small>This hostname must match the public app address. Point its DNS to this server first.</small></div><div class="field"><label for="tls-email">Renewal email</label><input id="tls-email" name="email" type="email" value="${esc(acme.email || "")}" placeholder="admin@example.com" autocomplete="email" required><small>Used by the certificate authority for important notices.</small></div></div><div class="tls-steps"><span>1 <strong>DNS</strong> points here</span><span>2 <strong>Port 80</strong> allows the ACME challenge</span><span>3 <strong>Port 443</strong> serves Patchnest</span></div><p class="tls-explain">Port 80 serves only certificate challenges and redirects visitors to HTTPS. App, API, and agent traffic uses HTTPS. Let's Encrypt cannot issue for localhost or private IPs; upload a certificate for internal hosts.</p><label class="tls-terms"><input type="checkbox" name="acceptTerms" required><span>I agree to the current <a href="https://letsencrypt.org/repository/" target="_blank" rel="noopener">Let's Encrypt Subscriber Agreement</a>.</span></label><div id="tls-error" class="auth-error" role="alert" hidden></div><div class="form-actions"><button type="submit" class="btn primary">${svg("check", 16)}Save & request certificate</button></div></form>`;
+  const manualForm = `<form id="tls-manual-form" class="tls-config-form"><div class="tls-form-heading"><span class="tls-form-icon">${svg("lock", 19)}</span><div><strong>Your certificate</strong><p>Upload a PEM certificate chain and its matching private key.</p></div></div><div class="tls-upload-grid"><label class="tls-upload"><span>${svg("download", 18)}</span><strong>Certificate chain</strong><small>.pem or .crt · include intermediate certificates</small><input type="file" name="certificateFile" accept=".pem,.crt,.cer,text/plain"></label><label class="tls-upload"><span>${svg("lock", 18)}</span><strong>Private key</strong><small>.pem or .key · must match the certificate</small><input type="file" name="privateKeyFile" accept=".pem,.key,text/plain"></label></div><details class="tls-paste"><summary>Paste PEM text instead ${svg("down", 15)}</summary><div class="form-grid"><div class="field full"><label for="tls-cert-pem">Certificate chain PEM</label><textarea id="tls-cert-pem" name="certificatePem" rows="5" spellcheck="false" autocomplete="off" placeholder="-----BEGIN CERTIFICATE-----"></textarea></div><div class="field full"><label for="tls-key-pem">Private key PEM</label><textarea id="tls-key-pem" name="privateKeyPem" rows="5" spellcheck="false" autocomplete="off" placeholder="-----BEGIN PRIVATE KEY-----"></textarea></div></div></details><p class="tls-explain">Use this option for internal hostnames, private PKI, or certificates from another provider. Your private key is submitted to this Patchnest server over HTTPS and is never displayed again.</p><div id="tls-error" class="auth-error" role="alert" hidden></div><div class="form-actions"><button type="submit" class="btn primary">${svg("check", 16)}Save certificate</button></div></form>`;
+  return `<section class="panel tls-panel" aria-label="HTTPS and certificates"><div class="tls-hero"><span class="tls-hero-icon">${svg("lock", 26)}</span><div><p class="eyebrow">HTTPS & CERTIFICATES</p><h2>One secure front door.</h2><p>Manage the certificate that protects your web app, API, and agent connections.</p></div><span class="tls-status ${statusClass}"><i></i>${esc(statusLabel)}</span></div><div class="tls-current"><div class="tls-origin"><small>PUBLIC APP ADDRESS</small><div><code>${esc(currentOrigin)}</code><button type="button" class="icon-button" data-action="tls-copy-origin" aria-label="Copy public app address" title="Copy public app address">${svg("copy", 16)}</button></div><span>${esc(certLabel)}${tls.mode === "letsencrypt" && acme.nextRenewalAt ? ` · Next renewal ${esc(tlsDate(acme.nextRenewalAt))}` : ""}</span></div><button type="button" class="btn quiet" data-action="tls-refresh" aria-label="Refresh certificate status">${svg("activity", 16)}Refresh status</button></div>${certDetails}${localCertNotice}${state.tlsError ? `<div class="tls-alert" role="alert"><strong>Could not refresh certificate status</strong><span>${esc(state.tlsError)}</span></div>` : ""}${acmeAlert}<div class="tls-config"><div class="tls-config-head"><div><p class="eyebrow">CERTIFICATE METHOD</p><h3>Choose how to secure Patchnest.</h3></div>${tls.mode === "letsencrypt" ? `<button type="button" class="btn quiet" data-action="tls-renew">${svg("activity", 15)}Renew now</button>` : ""}</div><div class="tls-mode-grid" role="group" aria-label="Certificate method"><button type="button" class="tls-mode ${mode === "letsencrypt" ? "selected" : ""}" data-action="tls-mode" data-mode="letsencrypt" aria-pressed="${mode === "letsencrypt"}"><span class="tls-mode-icon">${svg("activity", 21)}</span><strong>Let's Encrypt</strong><small>Automatic issuance and renewal for a public hostname.</small><span class="tls-mode-pill">Recommended</span></button><button type="button" class="tls-mode ${mode === "manual" ? "selected" : ""}" data-action="tls-mode" data-mode="manual" aria-pressed="${mode === "manual"}"><span class="tls-mode-icon">${svg("lock", 21)}</span><strong>Upload a certificate</strong><small>Use your own CA, private PKI, or an existing certificate.</small><span class="tls-mode-pill neutral">Manual</span></button></div>${mode === "letsencrypt" ? acmeForm : manualForm}</div></section>`;
+}
 function renderSettings() {
   const user = state.authUser;
   const isLocal = user?.provider === "local";
   const provider = user?.provider === "entra" ? "Microsoft Entra ID" : user?.provider === "ldap" ? "LDAP directory" : "Local account";
   const mfa = Boolean(user?.mfaEnabled || user?.totpEnabled);
   const security = user ? `<section class="panel security-panel"><div class="security-heading"><div><p class="eyebrow">ACCOUNT SECURITY</p><h2>Sign-in & protection</h2><p>Manage the ways you access this workspace.</p></div><span class="security-shield">${svg("check", 23)}</span></div><div class="security-identity"><span class="security-avatar">${esc(String(user.displayName || user.username || "P").slice(0, 1).toUpperCase())}</span><div><strong>${esc(user.displayName || user.username || "Administrator")}</strong><small>${esc(provider)}${user.email ? ` · ${esc(user.email)}` : ""}</small></div><button class="btn quiet" data-action="auth-logout">Sign out</button></div>${isLocal ? `<div class="security-methods"><div class="security-method"><span class="security-method-icon">${svg("clock", 20)}</span><div><strong>Authenticator app</strong><p>Use a changing six-digit code as a second step.</p></div><span class="security-badge ${mfa ? "enabled" : ""}">${mfa ? "Enabled" : "Off"}</span>${!mfa ? `<button class="btn small" data-action="auth-enable-totp">Set up</button>` : ""}</div><div class="security-method"><span class="security-method-icon">${svg("check", 20)}</span><div><strong>Passkeys</strong><p>Sign in with your device, fingerprint, or security key.</p></div><span class="security-badge ${state.passkeys.length ? "enabled" : ""}">${n(state.passkeys.length)} saved</span><button class="btn small" data-action="auth-add-passkey">Add passkey</button></div></div>${state.passkeys.length ? `<div class="security-passkeys"><h3>Your passkeys</h3>${state.passkeys.map((key) => `<div class="security-passkey"><span>${svg("check", 17)}</span><div><strong>${esc(key.name || "Passkey")}</strong><small>Added ${esc(key.createdAt ? new Date(key.createdAt).toLocaleDateString() : "recently")}</small></div><button class="icon-button" data-action="auth-remove-passkey" data-id="${esc(key.id)}" aria-label="Remove ${esc(key.name || "passkey")}" title="Remove passkey">${svg("trash", 17)}</button></div>`).join("")}</div>` : ""}</section>` : `<div class="security-provider-note">Your organization manages sign-in through ${esc(provider)}. Ask your administrator about MFA and passkeys for this account.</div></section>`} ` : "";
-  return `${pageHeader("Workspace settings", "Settings", "Your account, security, and workspace data in one place.", `<button class="btn quiet" data-action="refresh">${svg("activity")}Refresh</button>`)}${security}<div class="split"><section class="panel onboarding"><p class="eyebrow">DATA PORTABILITY</p><h2>Your records are yours.</h2><p>Download the visible workspace data as JSON. In preview mode, this exports sample data; with an API connection, it exports your current inventory.</p><button class="btn primary" data-action="export">${svg("download")}Export workspace JSON</button></section><section class="panel onboarding"><p class="eyebrow">CONNECTION</p><h2>${state.demo ? "Preview mode" : "API connected"}</h2><p>${state.demo ? "The API is not currently reachable. Run the API locally and refresh to connect." : "Your inventory is coming from the Patchnest API."}</p><div class="code-block">${esc(API_BASE || location.origin)}</div><div class="detail-actions"><button class="btn" data-action="refresh">Retry connection</button></div></section></div>`;
+  return `${pageHeader("Workspace settings", "Settings", "Your account, security, and workspace data in one place.", `<button class="btn quiet" data-action="refresh">${svg("activity")}Refresh</button>`)}${renderAccountSettings()}${security}${renderTlsSettings()}<div class="split"><section class="panel onboarding"><p class="eyebrow">DATA PORTABILITY</p><h2>Your records are yours.</h2><p>Download the visible workspace data as JSON. In preview mode, this exports sample data; with an API connection, it exports your current inventory.</p><button class="btn primary" data-action="export">${svg("download")}Export workspace JSON</button></section><section class="panel onboarding"><p class="eyebrow">CONNECTION</p><h2>${state.demo ? "Preview mode" : "API connected"}</h2><p>${state.demo ? "The API is not currently reachable. Run the API locally and refresh to connect." : "Your inventory is coming from the Patchnest API."}</p><div class="code-block">${esc(API_BASE || location.origin)}</div><div class="detail-actions"><button class="btn" data-action="refresh">Retry connection</button></div></section></div>`;
 }
 const field = (name, label, value = "", opts = {}) => {
   const {
@@ -1873,6 +1922,24 @@ async function loadSecurity() {
     if (state.page === "settings") render();
   }
 }
+async function loadTlsSettings() {
+  if (state.demo || !state.authUser?.isPlatformAdmin || state.tlsLoading) return;
+  clearTimeout(state.tlsPollTimer);
+  state.tlsLoading = true;
+  try {
+    state.tlsSettings = await api("/api/server/tls", { tenantScoped: false });
+    state.tlsError = null;
+  } catch (err) {
+    state.tlsError = err.message;
+  } finally {
+    state.tlsLoading = false;
+    if (state.page === "settings") render();
+    if (state.page === "settings" && state.tlsSettings?.mode === "letsencrypt" &&
+      state.tlsSettings.letsEncrypt?.status === "pending") {
+      state.tlsPollTimer = setTimeout(() => void loadTlsSettings(), 6000);
+    }
+  }
+}
 async function signInWithPasskey(username) {
   if (!window.SimpleWebAuthnBrowser?.startAuthentication) {
     showAuthError("Passkeys are not available in this browser.");
@@ -1932,7 +1999,12 @@ document.addEventListener("click", async (event) => {
     state.filter = "all";
     location.hash = state.page;
     render();
-    if (state.page === "settings") void loadSecurity();
+    if (state.page === "settings") {
+      void loadSecurity();
+      void loadTlsSettings();
+    } else {
+      clearTimeout(state.tlsPollTimer);
+    }
     if (state.page === "agents") void loadAgentReleases();
     window.scrollTo({ top: 0, behavior: "smooth" });
     return;
@@ -1992,6 +2064,37 @@ document.addEventListener("click", async (event) => {
     event.target !== actionEl
   )
     return;
+  if (action === "tls-mode") {
+    state.tlsModeChoice = actionEl.dataset.mode === "manual" ? "manual" : "letsencrypt";
+    render();
+    return;
+  }
+  if (action === "tls-refresh") {
+    await loadTlsSettings();
+    return;
+  }
+  if (action === "tls-copy-origin") {
+    try {
+      await navigator.clipboard.writeText(state.tlsSettings?.publicOrigin || location.origin);
+      notify("Public app address copied.");
+    } catch {
+      notify("Copy was blocked by your browser.", true);
+    }
+    return;
+  }
+  if (action === "tls-renew") {
+    actionEl.disabled = true;
+    try {
+      await api("/api/server/tls/renew", { method: "POST", tenantScoped: false });
+      await loadTlsSettings();
+      notify("Certificate renewal started. Status will update here.");
+    } catch (err) {
+      notify(err.message, true);
+    } finally {
+      actionEl.disabled = false;
+    }
+    return;
+  }
   if (action === "select-cable-map") {
     state.selectedCableId = actionEl.dataset.id;
     renderCableKeepingScroll();
@@ -2405,6 +2508,107 @@ document.addEventListener("dragend", () => {
     .forEach((item) => item.classList.remove("drag-target", "dragging"));
 });
 document.addEventListener("submit", async (event) => {
+  if (event.target.id === "account-profile-form") {
+    event.preventDefault();
+    const form = event.target;
+    const values = new FormData(form);
+    authBusy(form, true);
+    try {
+      const result = await api("/api/auth/profile", {
+        method: "PATCH", tenantScoped: false,
+        body: JSON.stringify({
+          displayName: String(values.get("displayName") || "").trim(),
+          email: String(values.get("email") || "").trim() || null,
+        }),
+      });
+      state.authUser = result.user || state.authUser;
+      await loadSecurity();
+      notify("Your profile was saved.");
+    } catch (err) {
+      showAuthError(err.message, "profile-error");
+    } finally {
+      authBusy(form, false);
+    }
+    return;
+  }
+  if (event.target.id === "account-password-form") {
+    event.preventDefault();
+    const form = event.target;
+    const values = new FormData(form);
+    const currentPassword = String(values.get("currentPassword") || "");
+    const newPassword = String(values.get("newPassword") || "");
+    if (newPassword !== String(values.get("confirmPassword") || "")) {
+      showAuthError("The new passwords do not match.", "password-error");
+      return;
+    }
+    authBusy(form, true);
+    try {
+      await api("/api/auth/local/password", {
+        method: "POST", tenantScoped: false,
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      form.reset();
+      notify("Your password was updated.");
+    } catch (err) {
+      showAuthError(err.message, "password-error");
+    } finally {
+      authBusy(form, false);
+    }
+    return;
+  }
+  if (event.target.id === "tls-letsencrypt-form") {
+    event.preventDefault();
+    const form = event.target;
+    const values = new FormData(form);
+    authBusy(form, true);
+    try {
+      await api("/api/server/tls", {
+        method: "PUT", tenantScoped: false,
+        body: JSON.stringify({
+          mode: "letsencrypt",
+          domain: String(values.get("domain") || "").trim(),
+          email: String(values.get("email") || "").trim(),
+          termsAgreed: values.get("acceptTerms") === "on",
+        }),
+      });
+      state.tlsModeChoice = null;
+      await loadTlsSettings();
+      notify("Certificate request started. Status will update here.");
+    } catch (err) {
+      showAuthError(err.message, "tls-error");
+    } finally {
+      authBusy(form, false);
+    }
+    return;
+  }
+  if (event.target.id === "tls-manual-form") {
+    event.preventDefault();
+    const form = event.target;
+    const values = new FormData(form);
+    authBusy(form, true);
+    try {
+      const certificateFile = form.elements.namedItem("certificateFile")?.files?.[0];
+      const privateKeyFile = form.elements.namedItem("privateKeyFile")?.files?.[0];
+      const certificatePem = String(certificateFile ? await certificateFile.text() : values.get("certificatePem") || "").trim();
+      const privateKeyPem = String(privateKeyFile ? await privateKeyFile.text() : values.get("privateKeyPem") || "").trim();
+      if (!certificatePem || !privateKeyPem) {
+        showAuthError("Choose both PEM files, or paste the certificate chain and private key.", "tls-error");
+        return;
+      }
+      await api("/api/server/tls", {
+        method: "PUT", tenantScoped: false,
+        body: JSON.stringify({ mode: "manual", certificatePem, privateKeyPem }),
+      });
+      state.tlsModeChoice = null;
+      await loadTlsSettings();
+      notify("Certificate saved. Patchnest is serving it now.");
+    } catch (err) {
+      showAuthError(err.message, "tls-error");
+    } finally {
+      authBusy(form, false);
+    }
+    return;
+  }
   if (event.target.id === "site-form") {
     event.preventDefault();
     const form = event.target;

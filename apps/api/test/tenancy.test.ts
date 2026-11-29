@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { openDatabase } from '../dist/db.js';
 import { buildServer } from '../dist/server.js';
 
-const origin = 'http://localhost:4100';
+const origin = 'https://localhost:4100';
 function cookie(response: { headers: Record<string, unknown> }, name = 'patchnest_session'): string {
   const header = response.headers['set-cookie'];
   const values = Array.isArray(header) ? header : [header];

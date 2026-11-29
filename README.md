@@ -17,6 +17,7 @@ It is an early, self-hosted product for homelabs and small infrastructure teams.
 - **Agent management:** Enroll a Windows or Linux agent at each site with that site's key, see each agent's version and configuration in the web app, and choose automatic updates or a specific official release. Each installation controls whether remote updates are allowed.
 - **Workspaces and sites:** Private hosting uses one workspace with as many sites as needed. Managed hosting can separate customer workspaces, members, inventory, and site-bound agents in one deployment.
 - **Administrator sign-in:** Create the first local account with a one-time server token, then sign in with a password and an HttpOnly browser session. Add an authenticator app or passkeys from account settings. Microsoft Entra ID and LDAP are optional providers.
+- **HTTPS and certificates:** The app and API use HTTPS from first setup. Platform administrators can install a certificate in Settings or configure automatic Let's Encrypt issuance and renewal for a public domain. Agents can trust a private CA without disabling certificate checks.
 - **Data portability:** Export the visible workspace as JSON. Sample records are clearly labeled as demo data.
 
 Switch discovery depends on device MIB support and read-only SNMP access. Neighbor reports and learned MAC entries are observations; they do not prove a physical cable path. Rack accessories are saved as inventory records and appear in Devices. They currently occupy at least 1U; vertical 0U accessories and shared shelf positions are not modeled. Floor plans, QR labels, and automated reconciliation are future work.
@@ -35,7 +36,7 @@ npm install
 npm run dev
 ```
 
-Open **http://127.0.0.1:4100**. At first setup, enter `PATCHNEST_ADMIN_TOKEN` from `.env` and choose a local administrator username and password. The token is used to create that account; subsequent browser visits use account sign-in and an HttpOnly session cookie. In account settings, you can add an authenticator app and save the one-time recovery codes, or add a passkey. Keep `PATCHNEST_CREDENTIAL_KEY` stable so existing authenticator secrets and saved SNMP credentials remain readable.
+Open **https://127.0.0.1:4100**. Patchnest creates a persistent, self-signed bootstrap certificate for the first local visit; your browser will warn until you trust that certificate or configure one signed by a trusted authority. At first setup, enter `PATCHNEST_ADMIN_TOKEN` from `.env` and choose a local administrator username and password. The token is used to create that account; subsequent browser visits use account sign-in and an HttpOnly, Secure session cookie. In Settings, you can edit your local profile, change your password, add an authenticator app, and add passkeys. Save one-time recovery codes separately. Keep `PATCHNEST_CREDENTIAL_KEY` stable so existing authenticator secrets and saved SNMP credentials remain readable.
 
 `PATCHNEST_BOOTSTRAP_KEY` is separate. In private hosting, it enrolls agents into the default site. For additional sites, create a site and use its enrollment key. Managed multi-tenant hosting accepts site keys only. Once enrolled, each agent has its own token. Once a local administrator exists or an SSO provider is configured, the admin bearer token no longer opens the dashboard API by default. Existing token-based integrations can opt back in with `PATCHNEST_ENABLE_LEGACY_TOKEN_AUTH=1`; that mode bypasses account MFA, so use it only during a planned migration.
 
@@ -51,7 +52,9 @@ Managed mode currently uses one server-wide Entra configuration and one LDAP dir
 
 ### Connect from another machine
 
-The API binds to `127.0.0.1` by default and requires `PATCHNEST_ADMIN_TOKEN` for every startup. Put a trusted TLS reverse proxy in front of port 4100 and set `PATCHNEST_PUBLIC_ORIGIN` to the exact public HTTPS origin (for example, `https://patchnest.example.com`). Keep `HOST=127.0.0.1` when the proxy runs on the same machine. If the proxy is elsewhere, bind the API to a reachable address and restrict direct access to port 4100. Set `PATCHNEST_TRUST_PROXY` to the proxy's exact source IP or CIDR so login throttling uses client addresses; leave it unset without a proxy. Set each agent's `server_url` to the public HTTPS origin. The public origin contains no path or trailing slash.
+The API binds to `127.0.0.1` by default and requires `PATCHNEST_ADMIN_TOKEN` for every startup. Set `PATCHNEST_PUBLIC_ORIGIN` to the exact public HTTPS origin (for example, `https://patchnest.example.com`), then open **Settings → HTTPS** as the platform administrator to install a PEM certificate and private key or configure automatic Let's Encrypt certificates. Route public port 443 to Patchnest's HTTPS listener. If a reverse proxy is used, keep TLS on its connection to Patchnest too; do not expose an unencrypted backend. Keep `HOST=127.0.0.1` when the proxy runs on the same machine. If the proxy runs elsewhere, bind the API to a reachable address and restrict direct access to its port. Set `PATCHNEST_TRUST_PROXY` to the proxy's exact source IP or CIDR so login throttling uses client addresses; leave it unset without a proxy. Set each agent's `server_url` to the public HTTPS origin. The public origin contains no path or trailing slash.
+
+Let's Encrypt HTTP-01 validation needs a public DNS name and inbound port 80. Patchnest serves only the ACME challenge there; other HTTP requests redirect to HTTPS. Let's Encrypt cannot issue a certificate for `localhost` or a private-only host name. For a private deployment, install a certificate from your own trusted CA in Settings and configure each agent to trust that CA. The bootstrap certificate should be replaced before remote users or agents connect.
 
 ### Optional sign-in providers
 
@@ -59,7 +62,7 @@ Local account sign-in works without a directory or identity provider. To enable 
 
 To enable **LDAP**, set the `PATCHNEST_LDAP_*` variables shown in [.env.example](.env.example): server URL, service bind DN and password, user base DN, and allowed group DN. Use `ldaps://` or `ldap://` with `PATCHNEST_LDAP_STARTTLS=1`; plain LDAP is rejected. The optional CA file path must be absolute. Set the user and group attribute names if your directory differs from the defaults.
 
-Passkeys require a browser secure context. Use HTTPS for a remote deployment; `http://localhost` or `http://127.0.0.1` works for local development. Keep the browser address consistent with `PATCHNEST_PUBLIC_ORIGIN` because passkeys are bound to that origin.
+Passkeys require a browser secure context. Use HTTPS for every deployment and keep the browser address consistent with `PATCHNEST_PUBLIC_ORIGIN` because passkeys are bound to that origin.
 
 See [API setup](apps/api/README.md) and [agent setup](agent/README.md) for configuration, endpoints, installers, and scan limits.
 
@@ -115,7 +118,7 @@ The web UI is served directly from `apps/web`, so refresh the browser after chan
 
 The agent scans only configured IPv4 CIDRs, caps the total address count and concurrency, and does not inspect traffic, collect files, or run commands remotely. SNMP polling uses only credentials and targets explicitly configured for that agent. Public CIDRs require an explicit agent setting. Remote updates require local opt-in and use fixed official release URLs with SHA-256 verification. The API stores hashes of agent tokens and encrypts SNMP credentials and local authenticator secrets with `PATCHNEST_CREDENTIAL_KEY`; an administrator can revoke an agent token by deleting the agent. Inventory endpoints require an authenticated browser session after local setup or when SSO is configured. Before either, the administrator token continues to authorize existing API clients; the optional legacy bearer mode can preserve that behavior afterward.
 
-Keep Patchnest behind HTTPS and restrict who can reach it. Back up the SQLite database and keep `.env`, agent `config.json`, and agent state files private. Save local account recovery codes separately. Review the [agent's limits](agent/README.md#limits-and-privacy) before scanning a network.
+Keep Patchnest's HTTPS endpoint restricted to the users and agents who need it. Back up the SQLite database and the TLS certificate directory; keep `.env`, private keys, agent `config.json`, and agent state files private. Save local account recovery codes separately. Review the [agent's limits](agent/README.md#limits-and-privacy) before scanning a network.
 
 ## Contributing
 

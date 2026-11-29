@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 mkdir -p dist
-version="${PATCHNEST_AGENT_VERSION:-0.4.2}"
+version="${PATCHNEST_AGENT_VERSION:-0.5.0}"
 
 for target in linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
   os="${target%/*}"

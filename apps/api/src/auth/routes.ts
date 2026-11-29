@@ -37,7 +37,7 @@ export interface AuthRouteOptions {
   db: PatchnestDatabase;
   adminToken?: string;
   credentialKey?: string;
-  /** Exact public origin, e.g. https://patchnest.example or http://localhost:4100. */
+  /** Exact HTTPS public origin, e.g. https://patchnest.example. */
   publicUrl?: string;
   allowLegacyBearer?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -128,11 +128,8 @@ function parsePublicOrigin(value: string | undefined): string | null {
   if (!value) return null;
   let url: URL;
   try { url = new URL(value); } catch { return fail('PATCHNEST_PUBLIC_ORIGIN must be an absolute origin'); }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname !== '/') {
-    fail('PATCHNEST_PUBLIC_ORIGIN must contain only the scheme, host, and optional port');
-  }
-  if (url.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
-    fail('PATCHNEST_PUBLIC_ORIGIN must use HTTPS outside localhost');
+  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.pathname !== '/') {
+    fail('PATCHNEST_PUBLIC_ORIGIN must be an HTTPS origin with no path, query, or credentials');
   }
   return url.origin;
 }
@@ -186,8 +183,8 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
   function setupRequired(): boolean {
     return Number(get(db, 'SELECT COUNT(*) AS n FROM local_credentials')?.n ?? 0) === 0;
   }
-  function secureCookie(request: FastifyRequest): boolean {
-    return publicOrigin?.startsWith('https://') ?? request.protocol === 'https';
+  function secureCookie(_request: FastifyRequest): boolean {
+    return true;
   }
   function acceptedOrigin(request: FastifyRequest): string | null {
     const origin = request.headers.origin;
@@ -195,7 +192,7 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
     if (publicOrigin) return origin === publicOrigin ? origin : null;
     const host = request.headers.host;
     if (!host || !localHost(host)) return null;
-    return origin === `${request.protocol}://${host}` ? origin : null;
+    return origin === `https://${host}` ? origin : null;
   }
   function validateOrigin(request: FastifyRequest, requireProof = false): void {
     if (request.headers['sec-fetch-site'] === 'cross-site') fail('Cross-origin request rejected', 403);
@@ -206,7 +203,7 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
   }
   function passkeyRp(request: FastifyRequest): PasskeyRelyingParty {
     const origin = publicOrigin ?? acceptedOrigin(request);
-    if (!origin) return fail('Passkeys require a configured public origin or localhost browser origin', 503);
+    if (!origin) return fail('Passkeys require a configured HTTPS public origin', 503);
     return { origin, rpID: new URL(origin).hostname };
   }
   function sessionFor(request: FastifyRequest): { user: AuthUser; hash: string; method: string } | null {
@@ -337,6 +334,45 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
     const user = sessionFor(request)?.user ?? null;
     if (!user && !legacyAllowed(request)) fail('Authentication required', 401);
     return { authenticated: true, required: true, user };
+  });
+
+  app.patch('/api/auth/profile', async (request) => {
+    const session = requireLocalSession(request);
+    const input = object(request.body);
+    const displayName = string(input.displayName, 'displayName', 120);
+    let email: string | null = null;
+    if (input.email !== undefined && input.email !== null && input.email !== '') {
+      email = string(input.email, 'email', 254).toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail('email must be a valid email address');
+    }
+    run(db, 'UPDATE auth_users SET display_name = ?, email = ? WHERE id = ?', displayName, email, session.user.id);
+    const row = get(db, `SELECT u.*, c.totp_secret_ciphertext FROM auth_users u
+      LEFT JOIN local_credentials c ON c.user_id = u.id WHERE u.id = ?`, session.user.id);
+    return { user: toUser(row!) };
+  });
+
+  app.post('/api/auth/local/password', async (request) => {
+    const session = requireLocalSession(request);
+    const input = object(request.body);
+    const currentPassword = string(input.currentPassword, 'currentPassword', 1024, false);
+    const newPassword = string(input.newPassword, 'newPassword', 1024, false);
+    const key = rateKey(request, session.user.id, 'password-change');
+    checkRate(key);
+    const row = get(db, 'SELECT password_hash FROM local_credentials WHERE user_id = ?', session.user.id);
+    if (!row || !await verifyPassword(currentPassword, String(row.password_hash))) {
+      recordFailure(key);
+      fail('Current password is incorrect', 401);
+    }
+    if (currentPassword === newPassword) fail('Choose a different password');
+    let passwordHash: string;
+    try { passwordHash = await hashPassword(newPassword); }
+    catch { return fail('Password must be 12 to 1024 characters'); }
+    if (run(db, 'UPDATE local_credentials SET password_hash = ? WHERE user_id = ? AND password_hash = ?',
+      passwordHash, session.user.id, String(row.password_hash)) !== 1) fail('Password changed in another session', 409);
+    run(db, 'DELETE FROM auth_sessions WHERE user_id = ? AND id_hash <> ?', session.user.id, session.hash);
+    run(db, 'DELETE FROM auth_flows WHERE user_id = ?', session.user.id);
+    clearFailures(key);
+    return { ok: true };
   });
 
   app.post('/api/auth/local/setup', async (request, reply) => {
@@ -568,7 +604,7 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
     const flow = readFlow(request, 'entra');
     consumeFlow(reply, request, 'entra', flow.hash);
     const transaction = flow.payload.transaction as EntraTransaction;
-    const query = new URL(request.url, 'http://localhost').searchParams;
+    const query = new URL(request.url, 'https://localhost').searchParams;
     let identity: Awaited<ReturnType<EntraProvider['complete']>>;
     try { identity = await entra.complete(query, transaction); }
     catch { return fail('Entra sign-in could not be verified', 401); }

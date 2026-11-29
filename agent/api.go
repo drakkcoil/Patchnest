@@ -3,18 +3,22 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"runtime"
 	"strings"
 	"time"
 )
 
-var version = "0.4.2"
+var version = "0.5.0"
 
 type apiClient struct {
 	baseURL string
@@ -44,17 +48,57 @@ type remoteConfig struct {
 	SNMP snmpSettings `json:"snmp"`
 }
 
-func newAPIClient(serverURL string) *apiClient {
+func newAPIClient(serverURL, caCertFile string) (*apiClient, error) {
+	u, err := url.Parse(serverURL)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("Patchnest agent requires an HTTPS server origin")
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	if caCertFile != "" {
+		roots, err := loadCACertPool(caCertFile)
+		if err != nil { return nil, err }
+		transport.TLSClientConfig.RootCAs = roots
+	}
 	return &apiClient{
 		baseURL: strings.TrimRight(serverURL, "/"),
 		client: &http.Client{
+			Transport: transport,
 			Timeout: 20 * time.Second,
 			// A redirect could disclose the enrollment key or bearer token.
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		},
+	}, nil
+}
+
+func loadCACertPool(path string) (*x509.CertPool, error) {
+	info, err := os.Stat(path)
+	if err != nil { return nil, fmt.Errorf("read ca_cert_file: %w", err) }
+	if info.Size() > 1024*1024 { return nil, errors.New("ca_cert_file exceeds 1 MiB") }
+	pemBytes, err := os.ReadFile(path)
+	if err != nil { return nil, fmt.Errorf("read ca_cert_file: %w", err) }
+	remaining := pemBytes
+	certificates := 0
+	for len(bytes.TrimSpace(remaining)) > 0 {
+		block, rest := pem.Decode(remaining)
+		if block == nil || block.Type != "CERTIFICATE" {
+			return nil, errors.New("ca_cert_file may contain only public PEM certificates")
+		}
+		if _, err := x509.ParseCertificate(block.Bytes); err != nil {
+			return nil, fmt.Errorf("parse ca_cert_file certificate: %w", err)
+		}
+		certificates++
+		remaining = rest
 	}
+	if certificates == 0 { return nil, errors.New("ca_cert_file has no PEM certificates") }
+	roots, err := x509.SystemCertPool()
+	if err != nil { return nil, fmt.Errorf("load system trust store: %w", err) }
+	if !roots.AppendCertsFromPEM(pemBytes) {
+		return nil, errors.New("ca_cert_file must contain at least one PEM certificate")
+	}
+	return roots, nil
 }
 
 func (a *apiClient) register(ctx context.Context, name, bootstrapKey string) (registration, error) {

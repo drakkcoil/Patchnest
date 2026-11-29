@@ -32,6 +32,10 @@ test('passkey helpers reject unsafe origins and mismatched credentials', async (
     rp: { origin: 'http://patchnest.example', rpID: 'patchnest.example' },
     username: 'admin', userHandle, existing: [],
   }));
+  await assert.rejects(beginPasskeyRegistration({
+    rp: { origin: 'http://localhost:4100', rpID: 'localhost' },
+    username: 'admin', userHandle, existing: [],
+  }));
   await assert.rejects(beginPasskeyAuthentication({ rp, passkeys: [] }));
   await assert.rejects(finishPasskeyAuthentication({
     rp,

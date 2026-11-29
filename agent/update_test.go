@@ -49,7 +49,7 @@ func TestReleaseChecksumRequiresExactUniqueAsset(t *testing.T) {
 func TestAgentStatusAndUpdateRequestUseBearerToken(t *testing.T) {
 	var posted agentStatus
 	var mu sync.Mutex
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer saved-token" { t.Errorf("missing agent token on %s", r.URL.Path) }
 		switch r.URL.Path {
 		case "/api/agents/agent-1/status":
@@ -67,8 +67,9 @@ func TestAgentStatusAndUpdateRequestUseBearerToken(t *testing.T) {
 	}))
 	defer server.Close()
 	t.Setenv("PATCHNEST_INSTALL_TYPE", "systemd")
-	c := config{ServerURL: server.URL, Networks: []string{"192.168.1.0/24"}, ScanInterval: "15m", AllowRemoteUpdates: true}
-	client := newAPIClient(server.URL)
+	c := config{ServerURL: server.URL, CACertFile: testCACertFile(t, server), Networks: []string{"192.168.1.0/24"}, ScanInterval: "15m", AllowRemoteUpdates: true}
+	client, err := newAPIClient(server.URL, c.CACertFile)
+	if err != nil { t.Fatal(err) }
 	saved := registration{AgentID: "agent-1", Token: "saved-token", SiteID: "site-1", SiteName: "Toronto", TenantID: "tenant-1"}
 	if err := client.reportStatus(context.Background(), saved, statusFor(c, "idle", "")); err != nil { t.Fatal(err) }
 	desired, err := client.fetchDesiredUpdate(context.Background(), saved)
@@ -84,7 +85,7 @@ func TestAgentStatusAndUpdateRequestUseBearerToken(t *testing.T) {
 func TestRegisterOnlyDoesNotScan(t *testing.T) {
 	registrations, statuses, observations := 0, 0, 0
 	var mu sync.Mutex
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch r.URL.Path {
@@ -102,7 +103,7 @@ func TestRegisterOnlyDoesNotScan(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	c := config{ServerURL: server.URL, Name: "Enrollment", Networks: []string{"127.0.0.1/32"}, StateFile: filepath.Join(t.TempDir(), "state.json"), BootstrapKey: "test-key"}
+	c := config{ServerURL: server.URL, CACertFile: testCACertFile(t, server), Name: "Enrollment", Networks: []string{"127.0.0.1/32"}, StateFile: filepath.Join(t.TempDir(), "state.json"), BootstrapKey: "test-key"}
 	if err := c.validate(); err != nil { t.Fatal(err) }
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()

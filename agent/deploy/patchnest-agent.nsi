@@ -1,5 +1,5 @@
 ; Build from the repository root:
-; makensis /DARCH=amd64 /DVERSION=0.4.2 agent/deploy/patchnest-agent.nsi
+; makensis /DARCH=amd64 /DVERSION=0.5.0 agent/deploy/patchnest-agent.nsi
 !ifndef ARCH
   !error "Pass /DARCH=amd64 or /DARCH=arm64"
 !endif
@@ -29,6 +29,7 @@ VIAddVersionKey "FileDescription" "Patchnest Agent setup"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "..\dist\LICENSE"
 Page custom ConnectionPage ConnectionLeave
+Page custom TLSPage TLSLeave
 Page custom DiscoveryPage DiscoveryLeave
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -37,6 +38,7 @@ Page custom DiscoveryPage DiscoveryLeave
 !insertmacro MUI_LANGUAGE "English"
 
 Var ServerUrl
+Var CACertFile
 Var Networks
 Var AgentName
 Var ScanInterval
@@ -44,6 +46,7 @@ Var BootstrapKey
 Var UpdatesValue
 Var KeepExisting
 Var ServerUrlInput
+Var CACertInput
 Var NetworksInput
 Var AgentNameInput
 Var ScanIntervalInput
@@ -55,6 +58,7 @@ Var PurgeFlag
 
 Function .onInit
   StrCpy $ServerUrl "https://"
+  StrCpy $CACertFile ""
   StrCpy $Networks "192.168.1.0/24"
   ReadEnvStr $AgentName "COMPUTERNAME"
   StrCpy $ScanInterval "15m"
@@ -125,6 +129,33 @@ afterKeep:
   ${EndIf}
 FunctionEnd
 
+Function TLSPage
+  !insertmacro MUI_HEADER_TEXT "Secure connection" "Use the Windows trust store or supply a private CA certificate for your HTTPS server."
+  nsDialogs::Create 1018
+  Pop $0
+  ${If} $0 == error
+    Abort
+  ${EndIf}
+
+  ${NSD_CreateLabel} 0 0 100% 26u "Private CA or self-signed server certificate (PEM file; optional)"
+  Pop $0
+  ${NSD_CreateText} 0 30u 100% 12u "$CACertFile"
+  Pop $CACertInput
+  ${NSD_CreateLabel} 0 54u 100% 40u "Leave blank if your server uses a publicly trusted certificate. For a private certificate, select its public PEM certificate file. The installer stores a copy for the Windows service. Never select a private key."
+  Pop $0
+  nsDialogs::Show
+FunctionEnd
+
+Function TLSLeave
+  ${NSD_GetText} $CACertInput $CACertFile
+  ${If} $CACertFile != ""
+    IfFileExists "$CACertFile" tlsCertFound
+    MessageBox MB_ICONEXCLAMATION "The CA certificate PEM file does not exist."
+    Abort
+tlsCertFound:
+  ${EndIf}
+FunctionEnd
+
 Function DiscoveryPage
   !insertmacro MUI_HEADER_TEXT "Discover your network" "Set the scan scope and enroll this agent. Switch discovery options are managed in the web app."
   nsDialogs::Create 1018
@@ -188,6 +219,7 @@ Section "Install"
 
   StrCpy $NativePowerShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
   System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_SERVER_URL", "$ServerUrl").r0'
+  System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_CA_CERT_FILE", "$CACertFile").r0'
   System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_NETWORKS", "$Networks").r0'
   System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_NAME", "$AgentName").r0'
   System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_INTERVAL", "$ScanInterval").r0'

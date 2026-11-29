@@ -2,6 +2,7 @@
 param(
     [string]$BinaryPath,
     [string]$ServerUrl,
+    [string]$CACertFile,
     [string[]]$Networks,
     [string]$NetworksCsv,
     [string]$Name,
@@ -25,9 +26,11 @@ $configPath = Join-Path $dataDir 'config.json'
 $statePath = Join-Path $dataDir 'state.json'
 $runnerPath = Join-Path $installDir 'run-windows.ps1'
 $licensePath = Join-Path $installDir 'LICENSE.txt'
+$installedCACert = Join-Path $dataDir 'server-ca.pem'
 
 if ($FromEnvironment) {
     $ServerUrl = $env:PATCHNEST_SETUP_SERVER_URL
+    $CACertFile = $env:PATCHNEST_SETUP_CA_CERT_FILE
     $NetworksCsv = $env:PATCHNEST_SETUP_NETWORKS
     $Name = $env:PATCHNEST_SETUP_NAME
     $ScanInterval = $env:PATCHNEST_SETUP_INTERVAL
@@ -44,12 +47,9 @@ function Prompt-Setting([string]$Label, [string]$Current) {
 function Assert-ServerUrl([string]$Value) {
     $uri = $null
     if (-not [Uri]::TryCreate($Value, [UriKind]::Absolute, [ref]$uri) -or
-        $uri.Scheme -notin @('https', 'http') -or
+        $uri.Scheme -ne 'https' -or
         $uri.UserInfo -or $uri.Query -or $uri.Fragment -or $uri.AbsolutePath -ne '/') {
         throw 'Server URL must be an HTTPS origin such as https://patchnest.example.'
-    }
-    if ($uri.Scheme -eq 'http' -and $uri.Host -notin @('localhost', '127.0.0.1', '::1')) {
-        throw 'Use HTTPS for a Patchnest server on another machine.'
     }
     return $uri.GetLeftPart([UriPartial]::Authority)
 }
@@ -274,6 +274,7 @@ if ($existingConfig -and -not $Reconfigure -and -not $NoPrompt) {
 }
 if ($keepExisting) {
     $ServerUrl = [string]$existingConfig.server_url
+    $CACertFile = if ($existingConfig.PSObject.Properties['ca_cert_file']) { [string]$existingConfig.ca_cert_file } else { '' }
     $Networks = @($existingConfig.networks)
     $Name = [string]$existingConfig.name
     $ScanInterval = [string]$existingConfig.scan_interval
@@ -283,6 +284,11 @@ if ([string]::IsNullOrWhiteSpace($ServerUrl)) {
     $ServerUrl = if ($existingConfig) { [string]$existingConfig.server_url } else { 'https://patchnest.example' }
 }
 $ServerUrl = Assert-ServerUrl (Prompt-Setting 'Patchnest server URL' $ServerUrl)
+$CACertFile = Prompt-Setting 'Private CA certificate PEM file (optional)' $CACertFile
+if ($CACertFile) {
+    if (-not [IO.File]::Exists($CACertFile)) { throw "CA certificate file not found: $CACertFile" }
+    $CACertFile = (Resolve-Path -LiteralPath $CACertFile).Path
+}
 if ($Networks -and $Networks.Count -gt 0) {
     $networkText = $Networks -join ','
 } elseif ($NetworksCsv) {
@@ -336,6 +342,7 @@ $serviceCreated = $false
 $configBackup = "$configPath.install-backup"
 $stateBackup = "$statePath.install-backup"
 $binaryBackup = "$installBinary.install-backup"
+$caBackup = "$installedCACert.install-backup"
 $backupsCreated = $false
 $installStage = 'check for an existing installation'
 try {
@@ -355,11 +362,15 @@ try {
     if (Test-Path $configPath) { Copy-Item -LiteralPath $configPath -Destination $configBackup -Force }
     if (Test-Path $statePath) { Copy-Item -LiteralPath $statePath -Destination $stateBackup -Force }
     if (Test-Path $installBinary) { Copy-Item -LiteralPath $installBinary -Destination $binaryBackup -Force }
+    if (Test-Path $installedCACert) { Copy-Item -LiteralPath $installedCACert -Destination $caBackup -Force }
     $backupsCreated = $true
 
     $installStage = 'copy agent executable'
     Write-Host "Install: $installStage"
     if ($sourceBinary -ne $installBinary) { Copy-Item -LiteralPath $sourceBinary -Destination $installBinary -Force }
+    if ($CACertFile -and $CACertFile -ine $installedCACert) {
+        Copy-Item -LiteralPath $CACertFile -Destination $installedCACert -Force
+    }
     Install-LicenseCopy
     # Keep advanced discovery and scan settings when reinstalling. The Go
     # decoder rejects unknown fields, so only carry forward supported keys.
@@ -373,6 +384,7 @@ try {
         }
     }
     $config['server_url'] = $ServerUrl
+    if ($CACertFile) { $config['ca_cert_file'] = $installedCACert }
     $config['name'] = $Name
     $config['networks'] = @($Networks)
     $config['scan_interval'] = $ScanInterval
@@ -387,6 +399,8 @@ try {
     $installStage = 'protect agent files'
     Write-Host "Install: $installStage"
     Protect-Paths
+    & $installBinary -config $configPath -check-config
+    if ($LASTEXITCODE -ne 0) { throw 'Agent configuration validation failed. Check the HTTPS URL and CA certificate.' }
     if ($needsRegistration) {
         $installStage = 'enroll agent with site'
         Write-Host "Install: $installStage"
@@ -415,7 +429,7 @@ try {
     Write-Host "Install: $installStage"
     if ($hadTask) { Unregister-ScheduledTask -TaskName $legacyTaskName -Confirm:$false }
     if (Test-Path -LiteralPath $runnerPath) { Remove-Item -LiteralPath $runnerPath -Force -ErrorAction SilentlyContinue }
-    Remove-Item -LiteralPath $configBackup, $stateBackup, $binaryBackup -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $configBackup, $stateBackup, $binaryBackup, $caBackup -Force -ErrorAction SilentlyContinue
     Write-Host "Patchnest Agent installed. The '$serviceName' Windows service is running."
     Write-Host "Configured networks: $($Networks -join ', ')"
     Write-Host "Web updates: $Updates"
@@ -445,6 +459,12 @@ try {
         if (Test-Path $binaryBackup) {
             try { Copy-Item -LiteralPath $binaryBackup -Destination $installBinary -Force }
             catch { Write-Warning "Rollback could not restore executable: $($_.Exception.Message)" }
+        }
+        if (Test-Path $caBackup) {
+            try { Copy-Item -LiteralPath $caBackup -Destination $installedCACert -Force }
+            catch { Write-Warning "Rollback could not restore CA certificate: $($_.Exception.Message)" }
+        } elseif ($CACertFile -and (Test-Path $installedCACert)) {
+            Remove-Item -LiteralPath $installedCACert -Force -ErrorAction SilentlyContinue
         }
     }
     if ($hadServiceRunning) {

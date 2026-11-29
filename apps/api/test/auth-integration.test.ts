@@ -10,7 +10,7 @@ async function fixture() {
   const db = openDatabase(':memory:');
   const app = await buildServer({
     db, adminToken: 'test-admin', credentialKey: 'test-credential-key-is-at-least-thirty-two-bytes',
-    publicOrigin: 'http://localhost:4100', serveWeb: false,
+    publicOrigin: 'https://localhost:4100', serveWeb: false,
   });
   resources.push({ app, db });
   return { app, db };
@@ -62,9 +62,47 @@ test('local setup replaces the administrator token with a revocable browser sess
   });
   assert.equal(noOrigin.statusCode, 403);
 
-  const logout = await app.inject({ method: 'POST', url: '/api/auth/logout', headers: { cookie: session, origin: 'http://localhost:4100' } });
+  const logout = await app.inject({ method: 'POST', url: '/api/auth/logout', headers: { cookie: session, origin: 'https://localhost:4100' } });
   assert.equal(logout.statusCode, 200);
   assert.equal((await app.inject({ method: 'GET', url: '/api/summary', headers: { cookie: session } })).statusCode, 401);
+});
+
+test('local account settings update profile and rotate password without losing the current session', async () => {
+  const { app } = await fixture();
+  const setup = await app.inject({ method: 'POST', url: '/api/auth/local/setup',
+    headers: { authorization: 'Bearer test-admin' },
+    payload: { username: 'admin', password: 'a-long-private-password' } });
+  assert.equal(setup.statusCode, 201, setup.body);
+  const session = cookie(setup, 'patchnest_session');
+  const origin = 'https://localhost:4100';
+  assert.match(String(setup.headers['set-cookie']), /Secure/);
+  assert.equal((await app.inject({ method: 'PATCH', url: '/api/auth/profile',
+    headers: { cookie: session }, payload: { displayName: 'Alex', email: 'alex@example.com' } })).statusCode, 403);
+  assert.equal((await app.inject({ method: 'PATCH', url: '/api/auth/profile',
+    headers: { cookie: session, origin }, payload: { displayName: 'Alex', email: 'not-an-email' } })).statusCode, 400);
+  const profile = await app.inject({ method: 'PATCH', url: '/api/auth/profile',
+    headers: { cookie: session, origin }, payload: { displayName: 'Alex', email: 'Alex@Example.com' } });
+  assert.equal(profile.statusCode, 200, profile.body);
+  assert.equal(profile.json().user.displayName, 'Alex');
+  assert.equal(profile.json().user.email, 'alex@example.com');
+  const otherLogin = await app.inject({ method: 'POST', url: '/api/auth/local/login',
+    headers: { origin }, payload: { username: 'admin', password: 'a-long-private-password' } });
+  assert.equal(otherLogin.statusCode, 200, otherLogin.body);
+  const otherSession = cookie(otherLogin, 'patchnest_session');
+  const wrong = await app.inject({ method: 'POST', url: '/api/auth/local/password',
+    headers: { cookie: session, origin },
+    payload: { currentPassword: 'wrong-password', newPassword: 'a-new-long-private-password' } });
+  assert.equal(wrong.statusCode, 401, wrong.body);
+  const changed = await app.inject({ method: 'POST', url: '/api/auth/local/password',
+    headers: { cookie: session, origin },
+    payload: { currentPassword: 'a-long-private-password', newPassword: 'a-new-long-private-password' } });
+  assert.equal(changed.statusCode, 200, changed.body);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/auth/check', headers: { cookie: session } })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/auth/check', headers: { cookie: otherSession } })).statusCode, 401);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/auth/local/login', headers: { origin },
+    payload: { username: 'admin', password: 'a-long-private-password' } })).statusCode, 401);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/auth/local/login', headers: { origin },
+    payload: { username: 'admin', password: 'a-new-long-private-password' } })).statusCode, 200);
 });
 
 test('TOTP enrollment gates password login and recovery codes are one use', async () => {
@@ -75,34 +113,34 @@ test('TOTP enrollment gates password login and recovery codes are one use', asyn
   });
   assert.ok(setup.statusCode === 200 || setup.statusCode === 201, setup.body);
   const session = cookie(setup, 'patchnest_session');
-  const begin = await app.inject({ method: 'POST', url: '/api/auth/local/totp/begin', headers: { cookie: session, origin: 'http://localhost:4100' } });
+  const begin = await app.inject({ method: 'POST', url: '/api/auth/local/totp/begin', headers: { cookie: session, origin: 'https://localhost:4100' } });
   assert.equal(begin.statusCode, 200, begin.body);
   const { secret, otpauthUri } = begin.json();
   assert.equal(typeof secret, 'string');
   assert.match(otpauthUri, /^otpauth:\/\/totp\//);
   const confirm = await app.inject({ method: 'POST', url: '/api/auth/local/totp/confirm',
-    headers: { cookie: `${session}; ${cookie(begin, 'patchnest_totp')}`, origin: 'http://localhost:4100' },
+    headers: { cookie: `${session}; ${cookie(begin, 'patchnest_totp')}`, origin: 'https://localhost:4100' },
     payload: { code: totpCode(secret) } });
   assert.equal(confirm.statusCode, 200, confirm.body);
   const recoveryCode = confirm.json().recoveryCodes[0] as string;
   assert.equal(typeof recoveryCode, 'string');
-  await app.inject({ method: 'POST', url: '/api/auth/logout', headers: { cookie: session, origin: 'http://localhost:4100' } });
+  await app.inject({ method: 'POST', url: '/api/auth/logout', headers: { cookie: session, origin: 'https://localhost:4100' } });
 
-  const login = await app.inject({ method: 'POST', url: '/api/auth/local/login', headers: { origin: 'http://localhost:4100' },
+  const login = await app.inject({ method: 'POST', url: '/api/auth/local/login', headers: { origin: 'https://localhost:4100' },
     payload: { username: 'admin', password: 'a-long-private-password' } });
   assert.equal(login.statusCode, 200, login.body);
   assert.equal(login.json().mfaRequired, true);
   const pending = cookie(login, 'patchnest_mfa');
   assert.equal((await app.inject({ method: 'GET', url: '/api/summary', headers: { cookie: pending } })).statusCode, 401);
   const finish = await app.inject({ method: 'POST', url: '/api/auth/local/mfa',
-    headers: { cookie: pending, origin: 'http://localhost:4100' }, payload: { code: recoveryCode } });
+    headers: { cookie: pending, origin: 'https://localhost:4100' }, payload: { code: recoveryCode } });
   assert.equal(finish.statusCode, 200, finish.body);
   assert.equal((await app.inject({ method: 'GET', url: '/api/summary', headers: { cookie: cookie(finish, 'patchnest_session') } })).statusCode, 200);
 
-  const secondLogin = await app.inject({ method: 'POST', url: '/api/auth/local/login', headers: { origin: 'http://localhost:4100' },
+  const secondLogin = await app.inject({ method: 'POST', url: '/api/auth/local/login', headers: { origin: 'https://localhost:4100' },
     payload: { username: 'admin', password: 'a-long-private-password' } });
   const reused = await app.inject({ method: 'POST', url: '/api/auth/local/mfa',
-    headers: { cookie: cookie(secondLogin, 'patchnest_mfa'), origin: 'http://localhost:4100' }, payload: { code: recoveryCode } });
+    headers: { cookie: cookie(secondLogin, 'patchnest_mfa'), origin: 'https://localhost:4100' }, payload: { code: recoveryCode } });
   assert.equal(reused.statusCode, 401);
 });
 
@@ -192,4 +230,7 @@ test('LDAP group-approved sign-in creates a session while bad credentials stay g
   assert.equal(good.json().user.provider, 'ldap');
   assert.equal((await app.inject({ method: 'GET', url: '/api/summary',
     headers: { cookie: cookie(good, 'patchnest_session') } })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'PATCH', url: '/api/auth/profile',
+    headers: { cookie: cookie(good, 'patchnest_session'), origin: 'https://patchnest.example' },
+    payload: { displayName: 'Changed locally' } })).statusCode, 403);
 });

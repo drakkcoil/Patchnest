@@ -27,6 +27,7 @@ var defaultPorts = []int{22, 80, 443, 445, 3389, 8080, 9100}
 
 type config struct {
 	ServerURL        string   `json:"server_url"`
+	CACertFile       string   `json:"ca_cert_file,omitempty"`
 	Name             string   `json:"name"`
 	Networks         []string `json:"networks"`
 	Ports            []int    `json:"ports"`
@@ -81,6 +82,9 @@ func loadConfig(path string) (config, error) {
 	} else if !filepath.IsAbs(c.StateFile) {
 		c.StateFile = filepath.Join(filepath.Dir(absPath), c.StateFile)
 	}
+	if c.CACertFile != "" && !filepath.IsAbs(c.CACertFile) {
+		c.CACertFile = filepath.Join(filepath.Dir(absPath), c.CACertFile)
+	}
 	if stateFile := os.Getenv("PATCHNEST_STATE_FILE"); stateFile != "" {
 		if !filepath.IsAbs(stateFile) {
 			return c, errors.New("PATCHNEST_STATE_FILE must be an absolute path")
@@ -96,16 +100,42 @@ func loadConfig(path string) (config, error) {
 	return c, nil
 }
 
+// setCACertFile updates the installer candidate without changing other settings.
+// The installer validates the staged certificate before calling this helper.
+func setCACertFile(path, certPath string) error {
+	if !filepath.IsAbs(certPath) { return errors.New("ca_cert_file must be an absolute path") }
+	info, err := os.Stat(path)
+	if err != nil { return err }
+	data, err := os.ReadFile(path)
+	if err != nil { return err }
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil { return err }
+	if fields == nil { return errors.New("config must be a JSON object") }
+	fields["ca_cert_file"], err = json.Marshal(certPath)
+	if err != nil { return err }
+	updated, err := json.MarshalIndent(fields, "", "  ")
+	if err != nil { return err }
+	updated = append(updated, '\n')
+	temp, err := os.CreateTemp(filepath.Dir(path), ".patchnest-config-*")
+	if err != nil { return err }
+	defer os.Remove(temp.Name())
+	if err := temp.Chmod(info.Mode().Perm()); err != nil { temp.Close(); return err }
+	if _, err := temp.Write(updated); err != nil { temp.Close(); return err }
+	if err := temp.Sync(); err != nil { temp.Close(); return err }
+	if err := temp.Close(); err != nil { return err }
+	return os.Rename(temp.Name(), path)
+}
+
 func (c *config) validate() error {
 	if c.ServerURL == "" {
 		return errors.New("server_url is required")
 	}
-	u, err := url.Parse(c.ServerURL)
-	if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-		return errors.New("server_url must be an http(s) origin such as https://patchnest.example")
+	if c.CACertFile != "" {
+		if _, err := loadCACertPool(c.CACertFile); err != nil { return err }
 	}
-	if u.Scheme == "http" && !isLoopbackHostname(u.Hostname()) {
-		return errors.New("server_url must use HTTPS except for localhost development")
+	u, err := url.Parse(c.ServerURL)
+	if err != nil || u.Host == "" || u.Scheme != "https" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return errors.New("server_url must be an HTTPS origin such as https://patchnest.example")
 	}
 	if c.Name == "" {
 		c.Name, err = os.Hostname()
@@ -174,12 +204,4 @@ func (c *config) validate() error {
 	}
 	c.targets, err = expandNetworks(c.Networks, c.MaxHosts, c.AllowPublicCIDRs)
 	return err
-}
-
-func isLoopbackHostname(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
 }
