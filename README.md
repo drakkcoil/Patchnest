@@ -8,9 +8,9 @@ It is an early, self-hosted product for homelabs and small infrastructure teams.
 
 ## What works today
 
-- **Rack elevations:** Create sites, floors, rooms, and racks; place devices by rack unit; see capacity and estimated power draw. The API prevents overlapping or out-of-range placements.
+- **Rack studio:** Create sites, floors, rooms, and racks; place devices by rack unit in a visual rack elevation; see capacity, estimated power draw, and documented cable paths. The API prevents overlapping or out-of-range placements.
 - **Device inventory:** Track physical metadata, IP/MAC, VLAN, ports, status, notes, and service history. Search and filter devices in the web app.
-- **Cable paths:** Document the two devices and ports at each end of a labeled cable.
+- **Cable paths:** Document the two devices and ports at each end of a labeled cable. Trace saved connections in an interactive diagram with port labels and cable details.
 - **Network plan:** Record VLAN IDs, subnets, gateways, sites, and notes.
 - **Local discovery:** Run a small Windows or Linux collector on chosen private CIDRs. It uses bounded TCP probes, reverse DNS, and the local neighbor table, then sends observations over an authenticated outbound connection. Manually entered names, models, rack placement, and notes survive later observations.
 - **Switch discovery:** Configure each agent's SNMP targets in the web app. SNMP v1/v2c/v3 can collect system identity, interfaces, LLDP/CDP neighbors, and bridge forwarding tables, depending on what the switch exposes. View reported topology and MAC-to-port records without overwriting manually documented cables.

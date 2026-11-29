@@ -306,6 +306,12 @@ test('the API serves the buildless web app without masking unknown API routes', 
   const stylesheet = await app.inject({ method: 'GET', url: '/core.css' });
   assert.equal(stylesheet.statusCode, 200);
   assert.match(stylesheet.headers['content-type'] ?? '', /text\/css/);
+  const cableMapScript = await app.inject({ method: 'GET', url: '/cable-map.js' });
+  assert.equal(cableMapScript.statusCode, 200);
+  assert.match(cableMapScript.headers['content-type'] ?? '', /javascript/);
+  const cableMapStylesheet = await app.inject({ method: 'GET', url: '/cable-map.css' });
+  assert.equal(cableMapStylesheet.statusCode, 200);
+  assert.match(cableMapStylesheet.headers['content-type'] ?? '', /text\/css/);
   const passkeyBrowser = await app.inject({ method: 'GET', url: '/vendor/simplewebauthn-browser.js' });
   assert.equal(passkeyBrowser.statusCode, 200);
   assert.match(passkeyBrowser.headers['content-type'] ?? '', /javascript/);

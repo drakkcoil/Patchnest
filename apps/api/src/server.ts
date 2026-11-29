@@ -566,7 +566,7 @@ function registerCrud(app: FastifyInstance, db: PatchnestDatabase, entity: Entit
 function serveBuiltWeb(app: FastifyInstance, webDist: string): void {
   const root = resolve(webDist);
   if (!existsSync(join(root, 'index.html'))) return;
-  const publicFiles = new Set(['index.html', 'app.js', 'core.css', 'styles.css', 'favicon.svg',
+  const publicFiles = new Set(['index.html', 'app.js', 'core.css', 'styles.css', 'cable-map.js', 'cable-map.css', 'favicon.svg',
     'vendor/simplewebauthn-browser.js', 'vendor/simplewebauthn-LICENSE.md']);
   const mimes: Record<string, string> = {
     '.html': 'text/html; charset=utf-8', '.js': 'application/javascript; charset=utf-8',
