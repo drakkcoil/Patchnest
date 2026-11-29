@@ -136,6 +136,18 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
       switch_count INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS idx_agent_runs_agent_received ON agent_runs(agent_id, received_at DESC);
+    CREATE TABLE IF NOT EXISTS agent_events (
+      id TEXT PRIMARY KEY,
+      agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+      at TEXT NOT NULL,
+      received_at TEXT NOT NULL,
+      level TEXT NOT NULL CHECK (level IN ('info', 'warning', 'error')),
+      category TEXT NOT NULL CHECK (category IN ('agent', 'configuration', 'discovery', 'switch', 'update')),
+      code TEXT NOT NULL,
+      message TEXT NOT NULL,
+      target_ip TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_agent_events_agent_received ON agent_events(agent_id, received_at DESC);
     CREATE TABLE IF NOT EXISTS agent_configs (
       agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
       revision INTEGER NOT NULL DEFAULT 1,
@@ -147,6 +159,7 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
       ip TEXT NOT NULL,
       system_name TEXT NOT NULL DEFAULT '',
       system_description TEXT NOT NULL DEFAULT '',
+      identity_json TEXT NOT NULL DEFAULT '{}',
       error TEXT NOT NULL DEFAULT '',
       warnings_json TEXT NOT NULL DEFAULT '[]',
       interfaces_json TEXT NOT NULL DEFAULT '[]',
@@ -294,6 +307,10 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
   const runColumns = db.prepare('PRAGMA table_info(agent_runs)').all() as Array<{ name: string }>;
   if (!runColumns.some((column) => column.name === 'switch_count')) {
     db.exec('ALTER TABLE agent_runs ADD COLUMN switch_count INTEGER NOT NULL DEFAULT 0');
+  }
+  const switchColumns = db.prepare('PRAGMA table_info(switch_snapshots)').all() as Array<{ name: string }>;
+  if (!switchColumns.some((column) => column.name === 'identity_json')) {
+    db.exec("ALTER TABLE switch_snapshots ADD COLUMN identity_json TEXT NOT NULL DEFAULT '{}'");
   }
   const tenancyMigrated = db.prepare("SELECT 1 FROM schema_migrations WHERE name = 'tenancy-v1'").get();
   if (!tenancyMigrated) {

@@ -20,6 +20,8 @@ const (
 	oidSysName = "1.3.6.1.2.1.1.5.0"
 	oidLLDPLocSystemName = "1.0.8802.1.1.2.1.3.3.0"
 	oidIfDescription = "1.3.6.1.2.1.2.2.1.2"
+	oidIfType = "1.3.6.1.2.1.2.2.1.3"
+	oidIfMTU = "1.3.6.1.2.1.2.2.1.4"
 	oidIfSpeed = "1.3.6.1.2.1.2.2.1.5"
 	oidIfMAC = "1.3.6.1.2.1.2.2.1.6"
 	oidIfAdminStatus = "1.3.6.1.2.1.2.2.1.7"
@@ -28,15 +30,21 @@ const (
 	oidIfHighSpeed = "1.3.6.1.2.1.31.1.1.1.15"
 	oidIfAlias = "1.3.6.1.2.1.31.1.1.1.18"
 	oidLLDPLocPortID = "1.0.8802.1.1.2.1.3.7.1.3"
+	oidLLDPLocPortIDSubtype = "1.0.8802.1.1.2.1.3.7.1.2"
 	oidLLDPLocPortDescription = "1.0.8802.1.1.2.1.3.7.1.4"
+	oidLLDPRemChassisIDSubtype = "1.0.8802.1.1.2.1.4.1.1.4"
 	oidLLDPRemChassisID = "1.0.8802.1.1.2.1.4.1.1.5"
+	oidLLDPRemPortIDSubtype = "1.0.8802.1.1.2.1.4.1.1.6"
 	oidLLDPRemPortID = "1.0.8802.1.1.2.1.4.1.1.7"
+	oidLLDPRemPortDescription = "1.0.8802.1.1.2.1.4.1.1.8"
 	oidLLDPRemSystemName = "1.0.8802.1.1.2.1.4.1.1.9"
+	oidLLDPRemSystemDescription = "1.0.8802.1.1.2.1.4.1.1.10"
 	oidLLDPRemManagement = "1.0.8802.1.1.2.1.4.2.1.3"
 	oidCDPAddressType = "1.3.6.1.4.1.9.9.23.1.2.1.1.3"
 	oidCDPAddress = "1.3.6.1.4.1.9.9.23.1.2.1.1.4"
 	oidCDPDeviceID = "1.3.6.1.4.1.9.9.23.1.2.1.1.6"
 	oidCDPDevicePort = "1.3.6.1.4.1.9.9.23.1.2.1.1.7"
+	oidCDPPlatform = "1.3.6.1.4.1.9.9.23.1.2.1.1.8"
 	oidCDPPrimaryMgmtType = "1.3.6.1.4.1.9.9.23.1.2.1.1.19"
 	oidCDPPrimaryMgmtAddress = "1.3.6.1.4.1.9.9.23.1.2.1.1.20"
 	oidBridgePortIfIndex = "1.3.6.1.2.1.17.1.4.1.2"
@@ -61,6 +69,7 @@ func collectInterfaces(reader snmpReader, version string, result *switchObservat
 	byIndex := make(map[int]*snmpInterface)
 	columns := []struct{ oid, label string }{
 		{oidIfName, "Interface names"}, {oidIfDescription, "Interface descriptions"},
+		{oidIfType, "Interface types"}, {oidIfMTU, "Interface MTUs"},
 		{oidIfAlias, "Interface aliases"}, {oidIfMAC, "Interface MACs"},
 		{oidIfAdminStatus, "Interface admin status"}, {oidIfOperStatus, "Interface link status"},
 		{oidIfSpeed, "Interface speeds"}, {oidIfHighSpeed, "High interface speeds"},
@@ -77,6 +86,10 @@ func collectInterfaces(reader snmpReader, version string, result *switchObservat
 			switch column.oid {
 			case oidIfName: item.Name = snmpText(pdu.Value)
 			case oidIfDescription: item.Description = snmpText(pdu.Value)
+			case oidIfType:
+				if value := snmpInteger(pdu.Value); value > 0 && value <= 2_147_483_647 { item.Type = int(value) }
+			case oidIfMTU:
+				if value := snmpInteger(pdu.Value); value > 0 && value <= 2_147_483_647 { item.MTU = int(value) }
 			case oidIfAlias: item.Alias = snmpText(pdu.Value)
 			case oidIfMAC: item.MAC = snmpMAC(pdu.Value)
 			case oidIfAdminStatus: item.AdminStatus = snmpInterfaceStatus(snmpInteger(pdu.Value))
@@ -96,22 +109,75 @@ func collectInterfaces(reader snmpReader, version string, result *switchObservat
 	return interfaces
 }
 
-func collectLLDP(reader snmpReader, version string, interfaces []snmpInterface, result *switchObservation) []snmpNeighbor {
-	localPorts := make(map[int]string)
+// Neighbor collection needs a small local interface directory to resolve the
+// LLDP local-port number to ifIndex. The two numbers are independent in the
+// LLDP MIB, so never treat the local-port number as an ifIndex by itself.
+func collectInterfaceNames(reader snmpReader, version string, result *switchObservation) []snmpInterface {
+	byIndex := make(map[int]*snmpInterface)
 	for _, column := range []struct{ oid, label string }{
-		{oidLLDPLocPortID, "LLDP local port IDs"}, {oidLLDPLocPortDescription, "LLDP local port descriptions"},
+		{oidIfName, "Interface names"}, {oidIfDescription, "Interface descriptions"},
+		{oidIfAlias, "Interface aliases"}, {oidIfMAC, "Interface MACs"},
+	} {
+		for _, pdu := range readSNMPColumn(reader, version, column.oid, column.label, maxInterfaceRows, result) {
+			index, ok := singleIndex(pdu.Name, column.oid)
+			if !ok || index <= 0 { continue }
+			item := byIndex[index]
+			if item == nil { item = &snmpInterface{IfIndex: index}; byIndex[index] = item }
+			switch column.oid {
+			case oidIfName: item.Name = snmpText(pdu.Value)
+			case oidIfDescription: item.Description = snmpText(pdu.Value)
+			case oidIfAlias: item.Alias = snmpText(pdu.Value)
+			case oidIfMAC: item.MAC = snmpMAC(pdu.Value)
+			}
+		}
+	}
+	indices := make([]int, 0, len(byIndex))
+	for index := range byIndex { indices = append(indices, index) }
+	sort.Ints(indices)
+	interfaces := make([]snmpInterface, 0, len(indices))
+	for _, index := range indices { interfaces = append(interfaces, *byIndex[index]) }
+	return interfaces
+}
+
+func collectLLDP(reader snmpReader, version string, interfaces []snmpInterface, result *switchObservation) []snmpNeighbor {
+	type localPort struct { id, description string; subtype int64 }
+	localPorts := make(map[int]*localPort)
+	for _, column := range []struct{ oid, label string }{
+		{oidLLDPLocPortIDSubtype, "LLDP local port ID types"},
+		{oidLLDPLocPortID, "LLDP local port IDs"},
+		{oidLLDPLocPortDescription, "LLDP local port descriptions"},
 	} {
 		for _, pdu := range readSNMPColumn(reader, version, column.oid, column.label, maxNeighborRows, result) {
 			index, ok := singleIndex(pdu.Name, column.oid)
-			if ok && (localPorts[index] == "" || column.oid == oidLLDPLocPortID) {
-				localPorts[index] = snmpPortID(pdu.Value)
+			if !ok || index <= 0 { continue }
+			item := localPorts[index]
+			if item == nil { item = &localPort{}; localPorts[index] = item }
+			switch column.oid {
+			case oidLLDPLocPortIDSubtype: item.subtype = snmpInteger(pdu.Value)
+			case oidLLDPLocPortID: item.id = snmpPortIDWithSubtype(pdu.Value, item.subtype, false)
+			case oidLLDPLocPortDescription: item.description = snmpText(pdu.Value)
 			}
+		}
+	}
+	chassisTypes := make(map[string]int64)
+	portTypes := make(map[string]int64)
+	for _, column := range []struct{ oid, label string }{
+		{oidLLDPRemChassisIDSubtype, "LLDP chassis ID types"},
+		{oidLLDPRemPortIDSubtype, "LLDP remote port ID types"},
+	} {
+		for _, pdu := range readSNMPColumn(reader, version, column.oid, column.label, maxNeighborRows, result) {
+			index := oidIndex(pdu.Name, column.oid)
+			parts, ok := parseOIDParts(index)
+			if !ok || len(parts) != 3 { continue }
+			if column.oid == oidLLDPRemChassisIDSubtype { chassisTypes[index] = snmpInteger(pdu.Value) } else { portTypes[index] = snmpInteger(pdu.Value) }
 		}
 	}
 	byRow := make(map[string]*snmpNeighbor)
 	for _, column := range []struct{ oid, label string }{
 		{oidLLDPRemChassisID, "LLDP chassis IDs"}, {oidLLDPRemPortID, "LLDP remote ports"},
+		{oidLLDPRemPortDescription, "LLDP remote port descriptions"},
 		{oidLLDPRemSystemName, "LLDP system names"},
+		{oidLLDPRemSystemDescription, "LLDP system descriptions"},
 	} {
 		for _, pdu := range readSNMPColumn(reader, version, column.oid, column.label, maxNeighborRows, result) {
 			index := oidIndex(pdu.Name, column.oid)
@@ -119,14 +185,24 @@ func collectLLDP(reader snmpReader, version string, interfaces []snmpInterface, 
 			if !ok || len(parts) != 3 { continue }
 			item := byRow[index]
 			if item == nil {
-				item = &snmpNeighbor{Protocol: "lldp", LocalPort: localPorts[parts[1]]}
-				item.LocalIfIndex = matchLocalPort(item.LocalPort, interfaces)
+				item = &snmpNeighbor{Protocol: "lldp"}
+				if local := localPorts[parts[1]]; local != nil {
+					item.LocalPort = local.id
+					if item.LocalPort == "" { item.LocalPort = local.description }
+					item.LocalIfIndex = matchLocalPort(local.id, interfaces)
+					if item.LocalIfIndex == 0 { item.LocalIfIndex = matchLocalPort(local.description, interfaces) }
+					if item.LocalIfIndex != 0 {
+						if canonical := interfaceName(item.LocalIfIndex, interfaces); canonical != "" { item.LocalPort = canonical }
+					}
+				}
 				byRow[index] = item
 			}
 			switch column.oid {
-			case oidLLDPRemChassisID: item.RemoteChassisID = snmpPortID(pdu.Value)
-			case oidLLDPRemPortID: item.RemotePortID = snmpPortID(pdu.Value)
+			case oidLLDPRemChassisID: item.RemoteChassisID = snmpPortIDWithSubtype(pdu.Value, chassisTypes[index], true)
+			case oidLLDPRemPortID: item.RemotePortID = snmpPortIDWithSubtype(pdu.Value, portTypes[index], false)
+			case oidLLDPRemPortDescription: item.RemotePortDescription = snmpText(pdu.Value)
 			case oidLLDPRemSystemName: item.RemoteSystemName = snmpText(pdu.Value)
+			case oidLLDPRemSystemDescription: item.RemoteSystemDescription = snmpText(pdu.Value)
 			}
 		}
 	}
@@ -140,7 +216,7 @@ func collectLLDP(reader snmpReader, version string, interfaces []snmpInterface, 
 		if !validIP { continue }
 		ip := net.IPv4(byte(parts[5]), byte(parts[6]), byte(parts[7]), byte(parts[8])).String()
 		key := fmt.Sprintf("%d.%d.%d", parts[0], parts[1], parts[2])
-		if item := byRow[key]; item != nil { item.RemoteMgmtIP = ip }
+		if item := byRow[key]; item != nil && (item.RemoteMgmtIP == "" || ip < item.RemoteMgmtIP) { item.RemoteMgmtIP = ip }
 	}
 	return sortedNeighbors(byRow)
 }
@@ -153,6 +229,7 @@ func collectCDP(reader snmpReader, version string, interfaces []snmpInterface, r
 	primaryAddresses := make(map[string]string)
 	for _, column := range []struct{ oid, label string }{
 		{oidCDPDeviceID, "CDP device IDs"}, {oidCDPDevicePort, "CDP device ports"},
+		{oidCDPPlatform, "CDP platform"},
 		{oidCDPAddressType, "CDP address types"}, {oidCDPAddress, "CDP addresses"},
 		{oidCDPPrimaryMgmtType, "CDP management address types"},
 		{oidCDPPrimaryMgmtAddress, "CDP management addresses"},
@@ -170,6 +247,7 @@ func collectCDP(reader snmpReader, version string, interfaces []snmpInterface, r
 			switch column.oid {
 			case oidCDPDeviceID: item.RemoteSystemName = snmpText(pdu.Value)
 			case oidCDPDevicePort: item.RemotePortID = snmpPortID(pdu.Value)
+			case oidCDPPlatform: item.RemoteSystemDescription = snmpText(pdu.Value)
 			case oidCDPAddressType: addressTypes[index] = snmpInteger(pdu.Value)
 			case oidCDPAddress: addresses[index] = snmpIPv4(pdu.Value)
 			case oidCDPPrimaryMgmtType: primaryTypes[index] = snmpInteger(pdu.Value)
@@ -259,14 +337,38 @@ func interfaceName(index int, interfaces []snmpInterface) string {
 
 func matchLocalPort(port string, interfaces []snmpInterface) int {
 	if port == "" { return 0 }
+	portName := normalizeInterfaceName(port)
+	portMAC := snmpMAC(port)
 	index := 0
 	for _, item := range interfaces {
-		if strings.EqualFold(port, item.Name) || strings.EqualFold(port, item.Description) {
+		matches := false
+		for _, candidate := range []string{item.Name, item.Description, item.Alias} {
+			if candidate != "" && (strings.EqualFold(port, candidate) || portName == normalizeInterfaceName(candidate)) {
+				matches = true
+			}
+		}
+		if portMAC != "" && strings.EqualFold(portMAC, item.MAC) { matches = true }
+		if matches {
 			if index != 0 && index != item.IfIndex { return 0 } // ambiguous
 			index = item.IfIndex
 		}
 	}
 	return index
+}
+
+func normalizeInterfaceName(value string) string {
+	value = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(value), " ", ""))
+	for _, prefix := range []struct{ full, short string }{
+		{"hundredgigabitethernet", "hu"},
+		{"fortygigabitethernet", "fo"},
+		{"tengigabitethernet", "te"},
+		{"gigabitethernet", "gi"},
+		{"fastethernet", "fa"},
+		{"ethernet", "eth"},
+	} {
+		if strings.HasPrefix(value, prefix.full) { return prefix.short + strings.TrimPrefix(value, prefix.full) }
+	}
+	return value
 }
 
 func singleIndex(name, base string) (int, bool) {
@@ -341,6 +443,15 @@ func snmpPortID(value any) string {
 		return net.HardwareAddr(bytes).String()
 	}
 	return snmpText(value)
+}
+
+func snmpPortIDWithSubtype(value any, subtype int64, chassis bool) string {
+	// LLDP marks a six-octet MAC explicitly. Without the subtype, a MAC made
+	// entirely of printable ASCII octets can be mistaken for a text port ID.
+	if (chassis && subtype == 4) || (!chassis && subtype == 3) {
+		if mac := snmpMAC(value); mac != "" { return mac }
+	}
+	return snmpPortID(value)
 }
 
 func allPrintable(value []byte) bool {

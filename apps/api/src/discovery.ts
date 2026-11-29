@@ -212,6 +212,15 @@ type SwitchSnapshot = {
   ip: string;
   systemName: string;
   systemDescription: string;
+  vendor: string;
+  model: string;
+  serial: string;
+  sysObjectId: string;
+  systemLocation: string;
+  systemContact: string;
+  hardwareRevision: string;
+  firmwareRevision: string;
+  softwareRevision: string;
   error: string;
   warnings: string[];
   interfaces: JsonObject[];
@@ -250,6 +259,8 @@ export function parseSwitches(value: unknown): SwitchSnapshot[] {
         adminStatus: optionalText(item.adminStatus, `${at}.adminStatus`, 32),
         operStatus: optionalText(item.operStatus, `${at}.operStatus`, 32),
         speedBps: item.speedBps === undefined || item.speedBps === null ? undefined : int(item.speedBps, `${at}.speedBps`, 0, Number.MAX_SAFE_INTEGER),
+        type: optionalIndex(item.type, `${at}.type`),
+        mtu: optionalIndex(item.mtu, `${at}.mtu`),
       };
     });
     const neighbors = validateList(row.neighbors, `${prefix}.neighbors`, 4096).map((entry, index) => {
@@ -262,6 +273,8 @@ export function parseSwitches(value: unknown): SwitchSnapshot[] {
         remoteChassisId: optionalText(item.remoteChassisId, `${at}.remoteChassisId`, 255),
         remoteSystemName: optionalText(item.remoteSystemName, `${at}.remoteSystemName`, 255),
         remotePortId: optionalText(item.remotePortId, `${at}.remotePortId`, 255),
+        remotePortDescription: optionalText(item.remotePortDescription, `${at}.remotePortDescription`, 255),
+        remoteSystemDescription: optionalText(item.remoteSystemDescription, `${at}.remoteSystemDescription`, 1024),
         remoteMgmtIp: optionalText(item.remoteMgmtIp, `${at}.remoteMgmtIp`, 45),
       };
     });
@@ -280,6 +293,15 @@ export function parseSwitches(value: unknown): SwitchSnapshot[] {
       ip,
       systemName: optionalText(row.systemName, `${prefix}.systemName`, 255),
       systemDescription: optionalText(row.systemDescription, `${prefix}.systemDescription`, 1024),
+      vendor: optionalText(row.vendor, `${prefix}.vendor`, 120),
+      model: optionalText(row.model, `${prefix}.model`, 120),
+      serial: optionalText(row.serial, `${prefix}.serial`, 120),
+      sysObjectId: optionalText(row.sysObjectId, `${prefix}.sysObjectId`, 255),
+      systemLocation: optionalText(row.systemLocation, `${prefix}.systemLocation`, 255),
+      systemContact: optionalText(row.systemContact, `${prefix}.systemContact`, 255),
+      hardwareRevision: optionalText(row.hardwareRevision, `${prefix}.hardwareRevision`, 120),
+      firmwareRevision: optionalText(row.firmwareRevision, `${prefix}.firmwareRevision`, 120),
+      softwareRevision: optionalText(row.softwareRevision, `${prefix}.softwareRevision`, 120),
       error: optionalText(row.error, `${prefix}.error`, 500),
       warnings,
       interfaces, neighbors, fdb,
@@ -309,13 +331,21 @@ export function sanitizeSwitchDiagnostics(db: PatchnestDatabase, agentId: string
 
 export function saveSwitches(db: PatchnestDatabase, agentId: string, observedAt: string, receivedAt: string, switches: SwitchSnapshot[]): void {
   const statement = db.prepare(`INSERT INTO switch_snapshots
-    (agent_id,ip,system_name,system_description,error,warnings_json,interfaces_json,neighbors_json,fdb_json,observed_at,received_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agent_id,ip) DO UPDATE SET
-    system_name=excluded.system_name,system_description=excluded.system_description,error=excluded.error,
-    warnings_json=excluded.warnings_json,interfaces_json=excluded.interfaces_json,neighbors_json=excluded.neighbors_json,
-    fdb_json=excluded.fdb_json,observed_at=excluded.observed_at,received_at=excluded.received_at`);
+    (agent_id,ip,system_name,system_description,identity_json,error,warnings_json,interfaces_json,neighbors_json,fdb_json,observed_at,received_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(agent_id,ip) DO UPDATE SET
+    system_name=CASE WHEN excluded.error <> '' THEN switch_snapshots.system_name ELSE excluded.system_name END,
+    system_description=CASE WHEN excluded.error <> '' THEN switch_snapshots.system_description ELSE excluded.system_description END,
+    identity_json=CASE WHEN excluded.error <> '' THEN switch_snapshots.identity_json ELSE excluded.identity_json END,
+    error=excluded.error,warnings_json=excluded.warnings_json,
+    interfaces_json=CASE WHEN excluded.error <> '' THEN switch_snapshots.interfaces_json ELSE excluded.interfaces_json END,
+    neighbors_json=CASE WHEN excluded.error <> '' THEN switch_snapshots.neighbors_json ELSE excluded.neighbors_json END,
+    fdb_json=CASE WHEN excluded.error <> '' THEN switch_snapshots.fdb_json ELSE excluded.fdb_json END,
+    observed_at=CASE WHEN excluded.error <> '' THEN switch_snapshots.observed_at ELSE excluded.observed_at END,
+    received_at=excluded.received_at`);
   for (const item of switches) {
-    statement.run(agentId, item.ip, item.systemName, item.systemDescription, item.error,
+    const identity = Object.fromEntries((['vendor', 'model', 'serial', 'sysObjectId', 'systemLocation', 'systemContact',
+      'hardwareRevision', 'firmwareRevision', 'softwareRevision'] as const).map((key) => [key, item[key]]));
+    statement.run(agentId, item.ip, item.systemName, item.systemDescription, JSON.stringify(identity), item.error,
       JSON.stringify(item.warnings), JSON.stringify(item.interfaces), JSON.stringify(item.neighbors), JSON.stringify(item.fdb), observedAt, receivedAt);
   }
 }
@@ -334,6 +364,7 @@ export function listSwitches(db: PatchnestDatabase, agentId: string): { switches
         agentId: row.agent_id, agentName: row.agent_name, ip: row.ip,
         deviceId: device?.id ?? null, displayName: device?.display_name || row.system_name || row.ip,
         systemName: row.system_name, systemDescription: row.system_description,
+        ...JSON.parse(String(row.identity_json || '{}')) as JsonObject,
         error: row.error || null, warnings: JSON.parse(String(row.warnings_json)),
         interfaces: JSON.parse(String(row.interfaces_json)), neighbors: JSON.parse(String(row.neighbors_json)),
         fdb: JSON.parse(String(row.fdb_json)), observedAt: row.observed_at, receivedAt: row.received_at,

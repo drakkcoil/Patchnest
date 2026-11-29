@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-var version = "0.5.4"
+var version = "0.5.5"
 
 type apiClient struct {
 	baseURL string
@@ -152,6 +152,7 @@ func (a *apiClient) submit(ctx context.Context, registration registration, hosts
 }
 
 func boundedObservation(observedAt string, hosts []host, switches []switchObservation) (observation, error) {
+	if hosts == nil { hosts = []host{} }
 	body := observation{ObservedAt: observedAt, Hosts: hosts}
 	hostOnly, err := json.Marshal(body)
 	if err != nil { return body, err }

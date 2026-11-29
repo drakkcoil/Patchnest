@@ -8,11 +8,14 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { DEFAULT_SITE_ID, DEFAULT_TENANT_ID, openDatabase, type PatchnestDatabase } from './db.js';
 import { createReleaseCatalog, isStableVersion, type AgentRelease } from './releases.js';
 import { listSwitches, parseSwitches, readAgentConfig, redactAgentConfig, sanitizeSwitchDiagnostics, saveSwitches, writeAgentConfig } from './discovery.js';
+import { listObservedTopology } from './observed-topology.js';
 import { registerAuthRoutes } from './auth/routes.js';
 import type { EntraProvider } from './auth/entra.js';
 import type { LdapConfig, LdapIdentity } from './auth/ldap.js';
 import { registerTenancyRoutes, type TenantSelection, type TenancyMode, type TenancyService } from './tenancy.js';
 import { TlsManager } from './tls.js';
+import { agentEventCategories, listAgentEvents, recordAgentEvents, type AgentEventInput,
+  type AgentEventLevel } from './agent-events.js';
 
 type Row = Record<string, unknown>;
 type JsonObject = Record<string, unknown>;
@@ -645,6 +648,10 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     trustProxy: options.trustProxy ?? process.env.PATCHNEST_TRUST_PROXY ?? false,
     ...(options.tlsManager ? { https: options.tlsManager.httpsOptions() } : {}),
   });
+  const recordServerEvents = (agentId: string, events: AgentEventInput[]) => {
+    try { recordAgentEvents(db, agentId, events); }
+    catch { app.log.warn({ agentId }, 'Unable to store agent activity event'); }
+  };
   if (options.tlsManager) {
     options.tlsManager.attachServer(app.server as import('node:https').Server);
     let reportedPlainHttp = false;
@@ -751,7 +758,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     if (!path.startsWith('/api/') || path === '/api/health' || path.startsWith('/api/auth/') || path === '/api/agents/register' ||
       /^\/api\/agents\/[^/]+\/observations$/.test(path) ||
       (request.method === 'GET' && /^\/api\/agents\/[^/]+\/(?:config|update)$/.test(path)) ||
-      (request.method === 'POST' && /^\/api\/agents\/[^/]+\/status$/.test(path))) return;
+      (request.method === 'POST' && /^\/api\/agents\/[^/]+\/(?:status|events)$/.test(path))) return;
     await auth.authorizeAdmin(request);
   });
   app.get('/api/health', async () => ({ status: 'ok', time: now() }));
@@ -875,7 +882,52 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
       totalAuthorizedHosts, maxHosts, freshness.windowMs, freshness.capped ? 1 : 0, updateCheckInterval,
       body.updateEnabled ? 1 : 0, updateState, updateError, timestamp,
       lastUpdateAt ? String(lastUpdateAt) : null, timestamp, id);
+    if (updateState === 'failed' && (previous.update_state !== 'failed' || previous.update_error !== updateError)) {
+      recordServerEvents(id, [{ level: 'error', category: 'update', code: 'update_failed',
+        message: updateError ? `Agent update failed: ${updateError}` : 'Agent update failed.' }]);
+    } else if (updateState === 'succeeded' && (previous.update_state !== 'succeeded' || previous.version !== version)) {
+      recordServerEvents(id, [{ level: 'info', category: 'update', code: 'update_succeeded',
+        message: `Agent updated to version ${version}.` }]);
+    }
     return { accepted: true, reportedAt: timestamp };
+  });
+  app.post('/api/agents/:id/events', { bodyLimit: 16 * 1024 }, async (request) => {
+    const { id } = request.params as { id: string };
+    authenticatedAgent(db, id, request.headers.authorization);
+    const body = bodyObject(request.body);
+    if (Object.keys(body).some((key) => key !== 'events')) fail('Unknown event field');
+    if (!Array.isArray(body.events) || body.events.length < 1 || body.events.length > 20)
+      fail('events must contain 1 to 20 items');
+    const events: AgentEventInput[] = body.events.map((item, index) => {
+      const event = bodyObject(item);
+      if (Object.keys(event).some((key) => !['at', 'level', 'code', 'message', 'targetIp'].includes(key)))
+        fail(`events[${index}] has an unknown field`);
+      const level = stringValue(event.level, `events[${index}].level`, 10) as AgentEventLevel;
+      if (!['info', 'warning', 'error'].includes(level)) fail(`events[${index}].level is invalid`);
+      const code = stringValue(event.code, `events[${index}].code`, 40);
+      if (!Object.hasOwn(agentEventCategories, code)) fail(`events[${index}].code is invalid`);
+      const category = agentEventCategories[code];
+      const message = stringValue(event.message, `events[${index}].message`, 300);
+      if (!message) fail(`events[${index}].message cannot be empty`);
+      const at = optionalDate(event.at, `events[${index}].at`);
+      if (!at) fail(`events[${index}].at is required`);
+      const targetIp = event.targetIp === undefined || event.targetIp === null ? undefined :
+        stringValue(event.targetIp, `events[${index}].targetIp`, 45);
+      if (targetIp && isIP(targetIp) !== 4) fail(`events[${index}].targetIp must be IPv4`);
+      return { at, level, category, code, message, targetIp };
+    });
+    recordAgentEvents(db, id, events);
+    return { accepted: true, count: events.length };
+  });
+  app.get('/api/agents/:id/events', async (request, reply) => {
+    const tenant = await tenancy.select(request);
+    const { id } = request.params as { id: string };
+    if (!get(db, 'SELECT id FROM agents WHERE id = ? AND tenant_id = ?', id, tenant.id)) fail('Agent not found', 404);
+    const query = request.query as JsonObject;
+    const limit = query.limit === undefined ? 100 : integerValue(Number(query.limit), 'limit', 1, 200);
+    const offset = query.offset === undefined ? 0 : integerValue(Number(query.offset), 'offset', 0, 100_000);
+    reply.header('Cache-Control', 'no-store');
+    return listAgentEvents(db, id, limit, offset);
   });
   app.get('/api/agents/:id/config', async (request) => {
     const { id } = request.params as { id: string };
@@ -888,20 +940,41 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
       const tenant = await tenancy.select(request);
       if (agent.tenant_id !== tenant.id) fail('Agent not found', 404);
     }
-    const config = readAgentConfig(db, id, credentialKey);
+    let config: ReturnType<typeof readAgentConfig>;
+    try { config = readAgentConfig(db, id, credentialKey); }
+    catch (error) {
+      if (agentAuthenticated) recordServerEvents(id, [{ level: 'error', category: 'configuration',
+        code: 'config_fetch_failed',
+        message: 'The server could not deliver discovery settings. Check PATCHNEST_CREDENTIAL_KEY and stored agent configuration.' }]);
+      throw error;
+    }
+    if (agentAuthenticated) recordServerEvents(id, [{ level: 'info', category: 'configuration',
+      code: 'config_delivered', message: `Discovery settings delivered: revision ${config.revision}, SNMP ${config.snmp.enabled ? 'enabled' : 'disabled'}, ${config.snmp.targets.length} switch targets.` }]);
     return agentAuthenticated ? config : redactAgentConfig(config);
   });
   app.patch('/api/agents/:id/config', async (request) => {
     const tenant = await tenancy.select(request);
     const { id } = request.params as { id: string };
     if (!get(db, 'SELECT id FROM agents WHERE id = ? AND tenant_id = ?', id, tenant.id)) fail('Agent not found', 404);
-    return redactAgentConfig(writeAgentConfig(db, id, request.body, credentialKey));
+    const config = writeAgentConfig(db, id, request.body, credentialKey);
+    recordServerEvents(id, [{ level: 'info', category: 'configuration', code: 'config_saved',
+      message: `Discovery settings saved: revision ${config.revision}, SNMP ${config.snmp.enabled ? 'enabled' : 'disabled'}, ${config.snmp.targets.length} switch targets.` }]);
+    return redactAgentConfig(config);
   });
   app.get('/api/agents/:id/topology', async (request) => {
     const tenant = await tenancy.select(request);
     const { id } = request.params as { id: string };
     if (!get(db, 'SELECT id FROM agents WHERE id = ? AND tenant_id = ?', id, tenant.id)) fail('Agent not found', 404);
     return listSwitches(db, id);
+  });
+  app.get('/api/topology/observed', async (request, reply) => {
+    const tenant = await tenancy.select(request);
+    const query = request.query as { siteId?: unknown };
+    const siteId = query.siteId;
+    if (siteId !== undefined && (typeof siteId !== 'string' || !siteId.trim())) fail('siteId must be a nonempty string');
+    if (typeof siteId === 'string') tenancy.site(tenant.id, siteId);
+    reply.header('Cache-Control', 'no-store');
+    return listObservedTopology(db, tenant.id, siteId as string | undefined);
   });
   app.delete('/api/agents/:id', async (request, reply) => {
     const tenant = await tenancy.select(request);
@@ -932,6 +1005,8 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     run(db, `INSERT INTO agents (id,tenant_id,site_id,name,hostname,platform,version,token_hash,created_at)
       VALUES (?,?,?,?,?,?,?,?,?)`, id, String(enrollment.tenant_id), String(enrollment.id), name, hostname, platform,
       version, hashToken(token), now());
+    recordServerEvents(id, [{ level: 'info', category: 'agent', code: 'agent_enrolled',
+      message: 'Agent enrolled and is ready to report its first scan.' }]);
     reply.code(201);
     return { agentId: id, token, siteId: enrollment.id, siteName: enrollment.name, tenantId: enrollment.tenant_id };
   });
@@ -1034,7 +1109,8 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
       }
       for (const item of switches) {
         if (!item.systemName && !item.systemDescription && !item.interfaces.length &&
-          !item.neighbors.length && !item.fdb.length) continue;
+          !item.neighbors.length && !item.fdb.length && !item.vendor && !item.model &&
+          !item.serial && !item.sysObjectId && !item.systemLocation) continue;
         const discoveredHostname = hostnameFor(item.ip);
         let device = get(db, `SELECT * FROM devices WHERE tenant_id = ? AND site_id = ? AND agent_id = ?
           AND (observed_ip = ? OR ip = ?) AND source != 'demo' LIMIT 1`,
@@ -1046,19 +1122,24 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
         }
         if (device) {
           const manual = device.source === 'manual';
-          run(db, `UPDATE devices SET name = ?, hostname = ?, type = ?, observed_ip = ?, observed_hostname = ?,
+          run(db, `UPDATE devices SET name = ?, hostname = ?, type = ?, vendor = ?, model = ?, serial = ?,
+            observed_ip = ?, observed_hostname = ?,
             status = 'online', agent_id = ?, first_seen_at = COALESCE(first_seen_at, ?),
             last_seen_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND site_id = ?`,
           manual ? String(device.name) : (discoveredHostname || String(device.name)),
           manual ? String(device.hostname) : (discoveredHostname || String(device.hostname)),
-          device.type === 'other' ? 'switch' : String(device.type), item.ip,
+          device.type === 'other' ? 'switch' : String(device.type),
+          manual ? String(device.vendor) : (item.vendor || String(device.vendor)),
+          manual ? String(device.model) : (item.model || String(device.model)),
+          manual ? String(device.serial) : (item.serial || String(device.serial)), item.ip,
           discoveredHostname || String(device.observed_hostname ?? ''),
           id, receivedAt, receivedAt, receivedAt, String(device.id), tenantId, siteId);
         } else {
-          run(db, `INSERT INTO devices (id,tenant_id,site_id,name,hostname,ip,type,status,source,agent_id,
+          run(db, `INSERT INTO devices (id,tenant_id,site_id,name,hostname,ip,vendor,model,serial,type,status,source,agent_id,
             observed_ip,observed_hostname,first_seen_at,last_seen_at,created_at,updated_at)
-            VALUES (?,?,?,?,?,?,'switch','online','agent',?,?,?,?,?,?,?)`,
+            VALUES (?,?,?,?,?,?,?,?,?,'switch','online','agent',?,?,?,?,?,?,?)`,
           randomUUID(), tenantId, siteId, discoveredHostname || item.ip, discoveredHostname, item.ip,
+          item.vendor, item.model, item.serial,
           id, item.ip, discoveredHostname, receivedAt, receivedAt, receivedAt, receivedAt);
         }
       }
@@ -1072,6 +1153,16 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
       db.exec('ROLLBACK');
       throw error;
     }
+    const observationEvents: AgentEventInput[] = [{ level: 'info',
+      category: 'discovery', code: 'observation_received',
+      message: `Observation accepted: ${hosts.length} hosts and ${switches.length} switch reports.` }];
+    for (const item of switches) {
+      if (item.error) observationEvents.push({ level: 'error', category: 'switch', code: 'switch_poll_failed',
+        message: item.error, targetIp: item.ip });
+      else if (item.warnings.length) observationEvents.push({ level: 'warning', category: 'switch', code: 'switch_poll_warning',
+        message: item.warnings.join(' · '), targetIp: item.ip });
+    }
+    recordServerEvents(id, observationEvents);
     return { accepted: true, count: hosts.length, switchCount: switches.length, observedAt };
   });
   app.get('/api/agents/:id/runs', async (request) => {

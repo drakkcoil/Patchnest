@@ -106,24 +106,57 @@ func registerOnlyRun(ctx context.Context, c config) error {
 
 type scanResult struct {
 	hostCount int
+	switchCount int
 	nextCursor uint64
 	err error
 }
 
 func scanAndReport(ctx context.Context, c config, api *apiClient, saved registration) scanResult {
 	targets, nextCursor := networkWindow(c.ranges, c.totalHosts, saved.ScanCursor, c.MaxHosts)
-	log.Printf("scanning %d of %d authorized addresses", len(targets), c.totalHosts)
-	hosts, err := scanHosts(ctx, c, targets)
-	if err != nil { return scanResult{err: err} }
-	var switches []switchObservation
+	api.reportEventsBestEffort(ctx, saved, newAgentEvent("info", "scan_started", fmt.Sprintf(
+		"Scan cycle started; %d of %d authorized addresses are scheduled for the host sweep.",
+		len(targets), c.totalHosts), ""))
+	// Poll switches first so a slow host sweep cannot delay topology evidence.
+	// The API accepts switch-only observations; later host-only batches leave the
+	// latest switch snapshots intact.
 	remote, configErr := api.fetchConfig(ctx, saved)
 	if configErr != nil {
 		log.Printf("remote discovery config unavailable: %v", configErr)
-	} else if remote.SNMP.Enabled {
-		switches = scanSwitches(ctx, c, remote.SNMP)
 	}
-	err = api.submit(ctx, saved, hosts, switches)
-	return scanResult{hostCount: len(hosts), nextCursor: nextCursor, err: err}
+	api.reportEventsBestEffort(ctx, saved, configEvent(remote, configErr))
+	var switches []switchObservation
+	if configErr == nil && remote.SNMP.Enabled && len(remote.SNMP.Targets) > 0 {
+		switches = scanSwitches(ctx, c, remote.SNMP)
+		events := make([]agentEvent, 0, len(switches)+1)
+		for _, sw := range switches { events = append(events, switchPollEvent(sw)) }
+		if err := api.submit(ctx, saved, nil, switches); err != nil {
+			log.Printf("switch observation failed: %v", err)
+			events = append(events, observationFailureEvent(err))
+		} else {
+			events = append(events, newAgentEvent("info", "observation_sent", fmt.Sprintf(
+				"Uploaded %d switch observations to Patchnest.", len(switches)), ""))
+		}
+		api.reportEventsBestEffort(ctx, saved, events...)
+	}
+	api.reportEventsBestEffort(ctx, saved, newAgentEvent("info", "scan_started", fmt.Sprintf(
+		"Host sweep started for %d authorized addresses.", len(targets)), ""))
+	log.Printf("scanning %d of %d authorized addresses", len(targets), c.totalHosts)
+	hosts, err := scanHosts(ctx, c, targets)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			api.reportEventsBestEffort(ctx, saved, newAgentEvent("error", "scan_failed",
+				"Host sweep stopped before observations could be sent.", ""))
+		}
+		return scanResult{switchCount: len(switches), err: err}
+	}
+	err = api.submit(ctx, saved, hosts, nil)
+	if err != nil {
+		api.reportEventsBestEffort(ctx, saved, observationFailureEvent(err))
+	} else {
+		api.reportEventsBestEffort(ctx, saved, newAgentEvent("info", "observation_sent", fmt.Sprintf(
+			"Uploaded %d responding hosts to Patchnest.", len(hosts)), ""))
+	}
+	return scanResult{hostCount: len(hosts), switchCount: len(switches), nextCursor: nextCursor, err: err}
 }
 
 func run(ctx context.Context, c config, once bool) error {
@@ -151,6 +184,7 @@ func run(ctx context.Context, c config, once bool) error {
 	if err := api.checkManagedUpdate(ctx, saved, c, &updateState); err != nil {
 		if errors.Is(err, errUpdateRestart) { return err }
 		log.Printf("update check failed: %v", err)
+		api.reportEventsBestEffort(ctx, saved, updateFailureEvent(err))
 	}
 	updateTicker := time.NewTicker(c.updateInterval)
 	defer updateTicker.Stop()
@@ -179,6 +213,7 @@ func run(ctx context.Context, c config, once bool) error {
 			if err := api.checkManagedUpdate(ctx, saved, c, &updateState); err != nil {
 				if errors.Is(err, errUpdateRestart) { return err }
 				log.Printf("update check failed: %v", err)
+				api.reportEventsBestEffort(ctx, saved, updateFailureEvent(err))
 			}
 		case result := <-scanDone:
 			if result.err != nil && !errors.Is(result.err, context.Canceled) {

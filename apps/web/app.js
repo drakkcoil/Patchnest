@@ -1,4 +1,5 @@
 import { renderCableMap } from "./cable-map.js";
+import { renderObservedMap } from "./observed-map.js";
 
 const API_BASE = window.PATCHNEST_API_BASE || "";
 const app = document.getElementById("app");
@@ -454,6 +455,13 @@ const state = {
   topologyExpanded: { neighbors: false, interfaces: false, fdb: false },
   agentTopologies: {},
   topologyLoading: false,
+  observedTopology: null,
+  observedLoading: false,
+  selectedObservedSwitchIp: null,
+  observedPage: 0,
+  agentActivity: {},
+  activityFilter: "all",
+  activityExpanded: false,
   agentReleases: [],
   releaseLoading: false,
   releaseError: null,
@@ -505,6 +513,11 @@ function sampleAgentTopology() {
       ip: "192.168.1.2",
       systemName: "core-switch-01",
       systemDescription: "Sample managed switch",
+      vendor: "Ubiquiti",
+      model: "USW Pro 24",
+      serial: "DEMO-SW-001",
+      sysObjectId: "1.3.6.1.4.1.41112.1.5",
+      systemLocation: "Main rack",
       observedAt: new Date(Date.now() - 120000).toISOString(),
       interfaces: [
         { ifIndex: 1, name: "Gi1/0/1", alias: "Gateway uplink", operStatus: "up", speedBps: 1000000000 },
@@ -521,6 +534,39 @@ function sampleAgentTopology() {
       ],
     }],
   };
+}
+async function loadObservedTopology() {
+  const tenantId = state.selectedTenantId;
+  const siteId = state.selectedSiteId;
+  if (state.demo) {
+    const sample = sampleAgentTopology().switches[0];
+    state.observedTopology = {
+      switches: [{ ...sample, displayName: sample.systemName, siteId: "demo-main", agentName: "Sample agent" }],
+      links: sample.neighbors.map((neighbor, index) => ({
+        id: `demo-neighbor-${index}`, sourceIp: sample.ip, sourceName: sample.systemName,
+        sourceDeviceId: "d1", localPort: neighbor.localPort,
+        remoteName: neighbor.remoteSystemName, remoteMgmtIp: neighbor.remoteMgmtIp,
+        remotePort: neighbor.remotePortId, remoteDeviceId: index === 0 ? "d4" : "d2",
+        protocol: neighbor.protocol, confidence: "neighbor", observedAt: sample.observedAt,
+      })),
+    };
+    if (state.page === "cables") render();
+    return;
+  }
+  state.observedLoading = true;
+  if (state.page === "cables") render();
+  try {
+    const result = await api(`/api/topology/observed${siteQuery()}`);
+    if (tenantId === state.selectedTenantId && siteId === state.selectedSiteId) state.observedTopology = result;
+  } catch (err) {
+    if (tenantId === state.selectedTenantId && siteId === state.selectedSiteId)
+      state.observedTopology = { switches: [], links: [], error: err.message };
+  } finally {
+    if (tenantId === state.selectedTenantId && siteId === state.selectedSiteId) {
+      state.observedLoading = false;
+      if (state.page === "cables") render();
+    }
+  }
 }
 async function loadAgentTopology(id) {
   if (!id) return;
@@ -540,11 +586,39 @@ async function loadAgentTopology(id) {
     if (!state.modal) render();
   }
 }
+async function loadAgentActivity(id) {
+  if (!id) return;
+  const previous = state.agentActivity[id] || { events: [], runs: [] };
+  if (state.demo) {
+    const now = new Date().toISOString();
+    state.agentActivity[id] = { events: [
+      { id: "sample-report", at: now, level: "info", category: "discovery", message: "Discovery report accepted: 3 hosts and 1 switch." },
+      { id: "sample-switch", at: now, level: "info", category: "switch", targetIp: "192.168.1.2", message: "Switch responded to SNMP and reported interfaces and neighbors." },
+    ], runs: [{ id: "sample-run", receivedAt: now, hostCount: 3, switchCount: 1 }], loading: false };
+    if (!state.modal) render();
+    return;
+  }
+  state.agentActivity[id] = { ...previous, loading: true, error: null };
+  if (!state.modal) render();
+  const [eventsResult, runsResult] = await Promise.allSettled([
+    api(`/api/agents/${encodeURIComponent(id)}/events?limit=100`),
+    api(`/api/agents/${encodeURIComponent(id)}/runs`),
+  ]);
+  const errors = [];
+  const events = eventsResult.status === "fulfilled" ? eventsResult.value.items || [] : previous.events;
+  const runs = runsResult.status === "fulfilled" ? runsResult.value.items || [] : previous.runs;
+  if (eventsResult.status === "rejected") errors.push(`Events: ${eventsResult.reason?.message || eventsResult.reason}`);
+  if (runsResult.status === "rejected") errors.push(`Scans: ${runsResult.reason?.message || runsResult.reason}`);
+  state.agentActivity[id] = { events, runs, total: eventsResult.status === "fulfilled" ? eventsResult.value.total : previous.total,
+    loading: false, error: errors.join(" · ") || null,
+    loadedAt: new Date().toISOString() };
+  if (!state.modal) render();
+}
 async function loadAgentReleases(force = false) {
   if (state.releasesLoaded && !force) return;
   if (state.demo) {
-    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.5.4/";
-    state.agentReleases = [{ version: "0.5.4", tag: "v0.5.4", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.5.4", assets: {
+    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.5.5/";
+    state.agentReleases = [{ version: "0.5.5", tag: "v0.5.5", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.5.5", assets: {
       "Patchnest-Agent-Setup-amd64.exe": `${base}Patchnest-Agent-Setup-amd64.exe`,
       "Patchnest-Agent-Setup-arm64.exe": `${base}Patchnest-Agent-Setup-arm64.exe`,
       "install-linux.sh": `${base}install-linux.sh`,
@@ -698,7 +772,10 @@ async function loadAll(silent = false) {
     if (!state.noWorkspaceAccess && state.page === "agents") void loadTlsTrust();
     if (!state.noWorkspaceAccess && state.page === "agents" && state.selectedAgentId)
       void loadAgentTopology(state.selectedAgentId);
+    if (!state.noWorkspaceAccess && state.page === "agents" && state.selectedAgentId)
+      void loadAgentActivity(state.selectedAgentId);
     if (!state.noWorkspaceAccess && state.page === "agents") void loadAgentReleases(true);
+    if (!state.noWorkspaceAccess && state.page === "cables") void loadObservedTopology();
   }
 }
 const statusLabel = (s) =>
@@ -1074,11 +1151,14 @@ function renderDeviceDetail(d) {
 }
 function renderCables() {
   const cables = state.data.cables;
+  const discovered = renderObservedMap({ topology: state.observedTopology,
+    selectedSwitchIp: state.selectedObservedSwitchIp, page: state.observedPage,
+    refreshing: state.observedLoading, documentedCables: cables, esc, svg, dateAgo });
   const map = renderCableMap({ devices: state.data.devices, cables,
     selectedCableId: state.selectedCableId, esc, svg });
   const rows = cables.map((c) => `<tr><td><span class="tag green">${esc(c.label || "Unlabeled")}</span></td><td><strong>${esc(deviceName(byId(c.fromDeviceId, state.data.devices)))}</strong><br><span class="muted">${esc(c.fromPort || "Port not set")}</span></td><td><strong>${esc(deviceName(byId(c.toDeviceId, state.data.devices)))}</strong><br><span class="muted">${esc(c.toPort || "Port not set")}</span></td><td>${esc(c.type || "—")}</td><td>${esc(c.notes || "—")}</td><td class="right"><button class="icon-button" data-action="edit-cable" data-id="${esc(c.id)}" aria-label="Edit cable">${svg("edit")}</button></td></tr>`).join("");
   const table = cables.length ? `<section class="panel"><div class="table-scroll"><table class="data-table"><thead><tr><th>Label</th><th>From</th><th>To</th><th>Media</th><th>Notes</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></section>` : "";
-  return `${pageHeader("Physical connections", "Cable paths", "Trace each patch from its source port to its destination.", `<button class="btn primary" data-action="new-cable">${svg("plus")}Add cable</button>`)}${map}${table}`;
+  return `${pageHeader("Physical connections", "Cable paths", "Explore observed switch links, then document the physical cable route you verify.", `<button class="btn primary" data-action="new-cable">${svg("plus")}Add cable</button>`)}${discovered}${map}${table}`;
 }
 function renderNetwork() {
   const vlans = state.data.vlans;
@@ -1173,7 +1253,7 @@ function renderAgentDownloads() {
 function renderAgents() {
   const agents = state.data.agents;
   const selected = byId(state.selectedAgentId, agents) || agents[0];
-  return `${pageHeader("Local discovery", "Agents & discovery", "See what is connected, then choose which switch protocols each agent collects.", `<button class="btn primary" data-action="show-install">${svg("download")}Download agent</button>`)}${renderAgentDownloads()}<section class="discovery-hero"><div><p class="eyebrow">BEYOND AN IP SCAN</p><h2>Follow the signal<br>to the switch port.</h2><p>SNMP gives Patchnest interface and forwarding data. LLDP and CDP reveal announced neighbors, so you can see both ends of a connection when equipment reports them.</p></div><div class="discovery-hero-art" aria-hidden="true"><span>${svg("switch", 29)}</span><i></i><span>${svg("network", 24)}</span><i></i><span>${svg("devices", 24)}</span></div></section><div class="discovery-capabilities"><div><span class="cap-icon">${svg("activity")}</span><strong>SNMP v1, v2c & v3</strong><small>Per-switch credentials and timeouts</small></div><div><span class="cap-icon">${svg("link")}</span><strong>LLDP & CDP</strong><small>Neighbor and local-port evidence</small></div><div><span class="cap-icon">${svg("switch")}</span><strong>Port & MAC tables</strong><small>Interfaces and forwarding entries</small></div></div>${agents.length ? `<div class="section-intro"><div><p class="eyebrow">COLLECTORS</p><h2>Your agents</h2></div><span>${n(agents.length)} enrolled</span></div><div class="agent-grid">${agents.map((a) => `<section class="panel agent-card agent-card-new ${selected?.id === a.id ? "selected" : ""}"><button type="button" class="agent-pick" data-agent="${esc(a.id)}" aria-label="View ${esc(a.name || a.hostname || "agent")}"><span class="agent-icon">${svg("agent")}</span><span class="agent-identity"><strong>${esc(a.name || a.hostname || "Unnamed agent")}</strong><small>${esc([siteName(a.siteId), a.hostname, a.platform || a.os].filter(Boolean).join(" · "))}</small></span></button><div class="agent-card-side">${status(a.status)}<small>Last seen ${esc(dateAgo(a.lastSeenAt))}</small><button class="btn small quiet" data-action="configure-agent" data-id="${esc(a.id)}">${svg("settings", 15)}Configure</button></div></section>`).join("")}</div>${renderAgentOperations(selected)}${renderAgentTopology(selected)}` : ""}<section class="panel onboarding discovery-onboarding"><p class="eyebrow">GET CONNECTED</p><h2>${agents.length ? "Expand your view" : "Bring your network into view"}</h2><p>Install a Patchnest agent at each site on a Windows or Linux machine inside that local network. Set authorized IPv4 CIDRs and inclusive ranges locally, then add managed switches and SNMP credentials here. By default, the agent scans up to 1,024 addresses per pass and rotates through larger scopes. The agent connects outbound and applies saved settings on its next poll.</p><div class="steps"><div class="step"><span class="step-num">1</span><h3>Install</h3><p>Run the lightweight collector on a local host.</p></div><div class="step"><span class="step-num">2</span><h3>Configure</h3><p>Add each switch, its SNMP version, and the data to collect.</p></div><div class="step"><span class="step-num">3</span><h3>Explore</h3><p>Inspect neighbors, interfaces, and learned MAC addresses.</p></div></div><div class="detail-actions"><button class="btn primary" data-action="show-install">View setup instructions</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Agent source</a></div></section>`;
+  return `${pageHeader("Local discovery", "Agents & discovery", "See what is connected, then choose which switch protocols each agent collects.", `<button class="btn primary" data-action="show-install">${svg("download")}Download agent</button>`)}${renderAgentDownloads()}<section class="discovery-hero"><div><p class="eyebrow">BEYOND AN IP SCAN</p><h2>Follow the signal<br>to the switch port.</h2><p>SNMP gives Patchnest interface and forwarding data. LLDP and CDP reveal announced neighbors, so you can see both ends of a connection when equipment reports them.</p></div><div class="discovery-hero-art" aria-hidden="true"><span>${svg("switch", 29)}</span><i></i><span>${svg("network", 24)}</span><i></i><span>${svg("devices", 24)}</span></div></section><div class="discovery-capabilities"><div><span class="cap-icon">${svg("activity")}</span><strong>SNMP v1, v2c & v3</strong><small>Per-switch credentials and timeouts</small></div><div><span class="cap-icon">${svg("link")}</span><strong>LLDP & CDP</strong><small>Neighbor and local-port evidence</small></div><div><span class="cap-icon">${svg("switch")}</span><strong>Port & MAC tables</strong><small>Interfaces and forwarding entries</small></div></div>${agents.length ? `<div class="section-intro"><div><p class="eyebrow">COLLECTORS</p><h2>Your agents</h2></div><span>${n(agents.length)} enrolled</span></div><div class="agent-grid">${agents.map((a) => `<section class="panel agent-card agent-card-new ${selected?.id === a.id ? "selected" : ""}"><button type="button" class="agent-pick" data-agent="${esc(a.id)}" aria-label="View ${esc(a.name || a.hostname || "agent")}"><span class="agent-icon">${svg("agent")}</span><span class="agent-identity"><strong>${esc(a.name || a.hostname || "Unnamed agent")}</strong><small>${esc([siteName(a.siteId), a.hostname, a.platform || a.os].filter(Boolean).join(" · "))}</small></span></button><div class="agent-card-side">${status(a.status)}<small>Last seen ${esc(dateAgo(a.lastSeenAt))}</small><button class="btn small quiet" data-action="configure-agent" data-id="${esc(a.id)}">${svg("settings", 15)}Configure</button></div></section>`).join("")}</div>${renderAgentOperations(selected)}${renderAgentTopology(selected)}${renderAgentActivity(selected)}` : ""}<section class="panel onboarding discovery-onboarding"><p class="eyebrow">GET CONNECTED</p><h2>${agents.length ? "Expand your view" : "Bring your network into view"}</h2><p>Install a Patchnest agent at each site on a Windows or Linux machine inside that local network. Set authorized IPv4 CIDRs and inclusive ranges locally, then add managed switches and SNMP credentials here. By default, the agent scans up to 1,024 addresses per pass and rotates through larger scopes. The agent connects outbound and applies saved settings on its next poll.</p><div class="steps"><div class="step"><span class="step-num">1</span><h3>Install</h3><p>Run the lightweight collector on a local host.</p></div><div class="step"><span class="step-num">2</span><h3>Configure</h3><p>Add each switch, its SNMP version, and the data to collect.</p></div><div class="step"><span class="step-num">3</span><h3>Explore</h3><p>Inspect neighbors, interfaces, and learned MAC addresses.</p></div></div><div class="detail-actions"><button class="btn primary" data-action="show-install">View setup instructions</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Agent source</a></div></section>`;
 }
 function agentDurationMs(raw) {
   if (!raw || typeof raw !== "string") return null;
@@ -1215,12 +1295,84 @@ function renderAgentOperations(agent) {
   const migrationNotice = agent.installType === "windows-task" ? `<div class="update-alert" role="note">This agent still starts through Task Scheduler. Rerun the latest Windows installer on this machine to migrate it to a service; a web-managed binary update only replaces the executable. <button class="btn small quiet" data-action="show-install">Get installer</button></div>` : "";
   return `<section class="panel agent-operations" aria-label="Agent details and updates"><div class="agent-ops-head"><div><p class="eyebrow">SELECTED COLLECTOR</p><h2>${esc(agent.name || agent.hostname || "Agent")}</h2><p>${esc(agent.hostname || "Hostname pending")} <span aria-hidden="true">·</span> ${esc(platform)}</p></div><div class="agent-ops-version"><small>Running version</small><strong>${esc(current === "Not reported yet" ? current : `v${current}`)}</strong><span>${status(agent.status)}</span></div></div><div class="agent-ops-facts"><div><small>Installation</small><strong>${esc(installType)}</strong></div><div><small>Scan interval</small><strong>${esc(agent.scanInterval || "Not reported")}</strong></div><div><small>Last heartbeat</small><strong>${esc(dateAgo(agent.lastSeenAt))}</strong></div><div><small>Last update</small><strong>${esc(dateAgo(agent.lastUpdateAt))}</strong></div></div>${migrationNotice}<div class="agent-ops-networks"><span>${svg("network", 16)} Allowed networks</span><div>${networks.length ? networks.map((network) => `<code>${esc(network)}</code>`).join("") : `<small>Not reported yet</small>`}</div></div><div class="agent-update-zone"><div class="agent-update-copy"><div class="agent-update-title"><span class="update-indicator ${esc(updateState)}">${svg(updating ? "activity" : updateState === "failed" ? "info" : "check", 18)}</span><div><h3>Agent updates</h3><p>${policyTitle} <span aria-hidden="true">·</span> ${stateTitle}${targetSummary ? ` <span aria-hidden="true">·</span> ${targetSummary}` : ""}</p></div></div><p class="update-cadence">${esc(expectedNextAgentCheck(agent))}${agent.updateCheckInterval ? ` · Checks every ${esc(agent.updateCheckInterval)} while running.` : "."}</p>${updateDisabled ? `<div class="update-alert">Remote updates are disabled locally. You can set a policy here; the agent will apply it only after local updates are enabled.</div>` : ""}${agent.updateError ? `<div class="update-alert error" role="alert">${esc(agent.updateError)}</div>` : ""}</div><div class="agent-update-controls"><div class="update-policy"><div><strong>Keep this agent current</strong><small>Use the latest complete stable release</small></div><button class="update-switch ${agent.autoUpdate ? "active" : ""}" data-action="toggle-agent-auto-update" data-id="${esc(agent.id)}" role="switch" aria-checked="${agent.autoUpdate ? "true" : "false"}" aria-label="Automatic updates"><i></i></button></div><div class="update-release"><label for="agent-release-select">Install a release</label><div class="update-release-row"><select id="agent-release-select" aria-label="Official agent release" ${!state.agentReleases.length ? "disabled" : ""}>${releaseOptions || '<option value="">No release available</option>'}</select><button class="btn primary" data-action="install-agent-release" data-id="${esc(agent.id)}" ${!state.agentReleases.length ? "disabled" : ""}>${svg("download", 16)}Install</button></div><small>Choosing a release pins this agent until automatic updates are turned on.</small></div>${pinned ? `<button class="update-clear" data-action="clear-agent-update" data-id="${esc(agent.id)}">Clear pinned version</button>` : ""}<div class="update-catalog"><span>${releaseMessage}</span>${latest ? `<a href="${esc(latest.url)}" target="_blank" rel="noopener">View release ${svg("chevron", 14)}</a>` : `<button data-action="refresh-agent-releases">Retry ${svg("chevron", 14)}</button>`}</div></div></div></section>`;
 }
+function agentEventLevel(event) {
+  return event?.level === "error" ? "error" : event?.level === "warning" ? "warning" : "info";
+}
+function agentEventTime(raw) {
+  if (!raw || !Number.isFinite(new Date(raw).getTime())) return "Time unavailable";
+  return new Date(raw).toLocaleString();
+}
+function renderAgentActivity(agent) {
+  if (!agent) return "";
+  const activity = state.agentActivity[agent.id] || {};
+  const events = activity.events || [];
+  const runs = activity.runs || [];
+  const latest = runs[0];
+  const latestSwitch = runs.find((run) => Number(run.switchCount) > 0);
+  const issueCount = events.filter((event) => agentEventLevel(event) !== "info").length;
+  const filtered = state.activityFilter === "issues" ? events.filter((event) => agentEventLevel(event) !== "info") : events;
+  const visible = state.activityExpanded ? filtered : filtered.slice(0, 12);
+  const runStatus = latest ? `Last discovery report ${dateAgo(latest.receivedAt)}${latestSwitch ? ` · Switch report ${dateAgo(latestSwitch.receivedAt)}` : " · No switch report yet"}` :
+    agent.status === "online" ? "Heartbeat received; no discovery report yet" : "No discovery report received";
+  const activityState = activity.loading ? "Refreshing activity…" : activity.error ? "Activity could not fully refresh" :
+    activity.loadedAt ? `Updated ${dateAgo(activity.loadedAt)}` : "Checking activity…";
+  const rows = visible.map((event) => {
+    const level = agentEventLevel(event);
+    const at = event.at || event.receivedAt;
+    const category = String(event.category || "agent").replace(/-/g, " ");
+    return `<li class="agent-event ${level}"><span class="agent-event-mark">${svg(level === "error" ? "info" : level === "warning" ? "clock" : "check", 16)}</span><div class="agent-event-content"><div class="agent-event-meta"><span class="agent-event-category">${esc(category)}</span><span class="agent-event-level">${level === "info" ? "Info" : level === "warning" ? "Warning" : "Error"}</span>${event.targetIp ? `<code>${esc(event.targetIp)}</code>` : ""}<time datetime="${esc(at || "")}" title="${esc(agentEventTime(at))}">${esc(dateAgo(at))}</time></div><p>${esc(event.message || "Agent event")}</p></div></li>`;
+  }).join("");
+  const emptyMessage = activity.loading && !activity.loadedAt ? "Loading agent activity…" :
+    state.activityFilter === "issues" && events.length ? "No warnings or errors in the latest events." :
+    agent.status === "online" ? "No activity events have arrived yet. Heartbeats only show the service is connected; the next scan will report configuration, SNMP, and upload results here." :
+    "No activity events have arrived from this agent yet.";
+  return `<section class="panel agent-activity" id="agent-activity" aria-label="Agent activity"><div class="agent-activity-head"><div><p class="eyebrow">AGENT ACTIVITY</p><h2>What this collector is doing</h2><p>${esc(runStatus)} · ${esc(activityState)}</p></div><button class="btn small quiet" data-action="refresh-agent-activity" data-id="${esc(agent.id)}" ${activity.loading ? "disabled" : ""}>${svg("activity", 15)}Refresh activity</button></div><div class="agent-activity-summary"><div><small>Last report</small><strong title="${esc(agentEventTime(latest?.receivedAt))}">${esc(dateAgo(latest?.receivedAt))}</strong></div><div><small>Last switch report</small><strong title="${esc(agentEventTime(latestSwitch?.receivedAt))}">${esc(dateAgo(latestSwitch?.receivedAt))}</strong></div><div><small>Switches in that report</small><strong>${latestSwitch ? n(latestSwitch.switchCount) : "—"}</strong></div><div><small>Recent issues</small><strong class="${issueCount ? "has-issues" : ""}">${n(issueCount)}</strong></div></div>${!latest && agent.status === "online" ? `<div class="agent-activity-guidance">${svg("info", 18)}The agent is online, but Patchnest has not received a completed discovery report. Review configuration and scan events below.</div>` : ""}${activity.error ? `<div class="agent-activity-error" role="status">${esc(activity.error)}</div>` : ""}<div class="agent-activity-toolbar"><div role="group" aria-label="Activity filter"><button type="button" data-action="filter-agent-activity" data-filter="all" class="${state.activityFilter === "all" ? "active" : ""}" aria-pressed="${state.activityFilter === "all"}">All events</button><button type="button" data-action="filter-agent-activity" data-filter="issues" class="${state.activityFilter === "issues" ? "active" : ""}" aria-pressed="${state.activityFilter === "issues"}">Warnings & errors${issueCount ? ` <span>${n(issueCount)}</span>` : ""}</button></div><span>Latest ${n(events.length)}${activity.total > events.length ? ` of ${n(activity.total)}` : ""} events</span></div>${rows ? `<ol class="agent-event-list">${rows}</ol>` : `<div class="agent-activity-empty">${svg("activity", 23)}<p>${esc(emptyMessage)}</p></div>`}${filtered.length > 12 ? `<button class="agent-activity-more" data-action="expand-agent-activity">${state.activityExpanded ? "Show recent events" : `Show all ${n(filtered.length)} loaded events`}${svg("chevron", 14)}</button>` : ""}</section>`;
+}
+function renderEmptyTopology(agent) {
+  const activity = state.agentActivity[agent.id] || {};
+  const latest = activity.runs?.[0];
+  const latestSwitch = activity.runs?.find((run) => Number(run.switchCount) > 0);
+  const issue = (activity.events || []).find((event) => agentEventLevel(event) !== "info" &&
+    ["discovery", "switch", "configuration"].includes(event.category));
+  let explanation = "A heartbeat confirms the service is connected, but does not prove a discovery scan or SNMP poll completed.";
+  if (latestSwitch) explanation = `A switch report with ${n(latestSwitch.switchCount)} observations arrived ${dateAgo(latestSwitch.receivedAt)}, but no current topology snapshot is available. Review configuration changes and report events below.`;
+  else if (latest) explanation = `Discovery reports are reaching Patchnest (latest ${dateAgo(latest.receivedAt)}), but no switch report has arrived. Review configuration delivery and SNMP poll events below.`;
+  else if (activity.loading && !activity.loadedAt) explanation = "Checking scan reports and agent events…";
+  if (issue) explanation += ` Latest issue ${dateAgo(issue.at || issue.receivedAt)}: ${issue.message}`;
+  return `<div class="topology-empty topology-empty-diagnostic"><span class="empty-icon">${svg("switch")}</span><strong>No switch observations yet</strong><p>${esc(explanation)}</p><div class="topology-empty-actions"><button class="btn primary" data-action="jump-agent-activity">View agent activity</button><button class="btn quiet" data-action="configure-agent" data-id="${esc(agent.id)}">Check discovery settings</button></div><small>Look for configuration delivery, SNMP target results, and discovery report events.</small></div>`;
+}
 function formatSpeed(speed) {
   const bps = Number(speed);
   if (!Number.isFinite(bps) || bps <= 0) return "—";
   if (bps >= 1e9) return `${Number((bps / 1e9).toFixed(1))} Gb/s`;
   if (bps >= 1e6) return `${Number((bps / 1e6).toFixed(1))} Mb/s`;
   return `${n(bps)} b/s`;
+}
+function renderSwitchIdentity(sw) {
+  const facts = [
+    ["SNMP hostname", sw.systemName], ["Make", sw.vendor], ["Model", sw.model],
+    ["Serial", sw.serial], ["Firmware", sw.firmwareRevision],
+    ["Location", sw.systemLocation],
+  ];
+  const extras = [
+    ["Object ID", sw.sysObjectId], ["Contact", sw.systemContact],
+    ["Hardware revision", sw.hardwareRevision], ["Software revision", sw.softwareRevision],
+  ].filter(([, value]) => value);
+  return `<div class="switch-identity"><div class="switch-identity-title"><strong>Switch identity</strong><small>Reported by SNMP where available</small></div><div class="switch-identity-grid">${facts.map(([label, value]) => `<div><small>${esc(label)}</small><strong title="${esc(value || "Not reported")}">${esc(value || "—")}</strong></div>`).join("")}</div>${extras.length ? `<details class="switch-identity-extra"><summary>More system details</summary><div>${extras.map(([label, value]) => `<span><small>${esc(label)}</small><strong>${esc(value)}</strong></span>`).join("")}</div></details>` : ""}</div>`;
+}
+function interfaceDetails(port) {
+  const types = { 6: "Ethernet", 24: "Loopback", 53: "Virtual", 117: "Gigabit Ethernet", 131: "Tunnel", 135: "L2 VLAN", 136: "L3 VLAN", 161: "Link aggregate" };
+  const type = port.type ? (types[port.type] || `Type ${port.type}`) : "";
+  const mtu = port.mtu ? `MTU ${port.mtu}` : "";
+  return [type, mtu].filter(Boolean).join(" · ");
+}
+function renderPortNeighbor(port, neighbors, fdb) {
+  const matches = neighbors.filter((link) => String(link.localIfIndex) === String(port.ifIndex) ||
+    (link.localPort && [port.name, port.description, port.alias].some((name) => name && name.toLowerCase() === String(link.localPort).toLowerCase())));
+  if (matches.length) return `<div class="port-connected"><strong>${esc(matches.map((link) => link.remoteSystemName || link.remoteMgmtIp || link.remoteChassisId || "Neighbor").join(", "))}</strong><small>${esc(matches.map((link) => `${String(link.protocol || "neighbor").toUpperCase()}${link.remotePortId ? ` · ${link.remotePortId}` : ""}`).join(" · "))}</small></div>`;
+  const learned = fdb.filter((entry) => String(entry.ifIndex) === String(port.ifIndex));
+  if (learned.length) return `<span class="port-learned">${n(learned.length)} learned ${learned.length === 1 ? "MAC" : "MACs"} <small>possible endpoints</small></span>`;
+  return `<span class="topology-muted">No neighbor reported</span>`;
 }
 function renderAgentTopology(agent) {
   if (!agent) return "";
@@ -1232,7 +1384,7 @@ function renderAgentTopology(agent) {
   const fdb = current?.fdb || [];
   const totalNeighbors = switches.reduce((sum, sw) => sum + (sw.neighbors?.length || 0), 0);
   const totalPorts = switches.reduce((sum, sw) => sum + (sw.interfaces?.length || 0), 0);
-  return `<section class="panel topology-panel"><div class="panel-header"><div><p class="eyebrow">TOPOLOGY EVIDENCE</p><h2 class="panel-title">${esc(agent.name || agent.hostname || "Agent")} discovery</h2><p class="panel-subtitle">Observed switch data from this agent · records stay separate from documented cables.</p></div><button class="btn small quiet" data-action="refresh-topology" data-id="${esc(agent.id)}">${svg("activity", 15)}Refresh</button></div>${state.topologyLoading && state.selectedAgentId === agent.id ? `<div class="topology-empty">Reading switch observations…</div>` : topology?.error ? `<div class="topology-empty">${esc(topology.error)}</div>` : !switches.length ? `<div class="topology-empty"><span class="empty-icon">${svg("switch")}</span><strong>No switch observations yet</strong><p>Configure a switch target and enable its SNMP, LLDP/CDP, or port-table collectors. Results appear after the agent's next scan.</p><button class="btn primary" data-action="configure-agent" data-id="${esc(agent.id)}">Configure discovery</button></div>` : `<div class="topology-stats"><div><strong>${n(switches.length)}</strong><span>switches</span></div><div><strong>${n(totalPorts)}</strong><span>interfaces</span></div><div><strong>${n(totalNeighbors)}</strong><span>neighbors</span></div><div><strong>${n(switches.reduce((sum, sw) => sum + (sw.fdb?.length || 0), 0))}</strong><span>learned MACs</span></div></div><div class="topology-workspace"><div class="switch-list">${switches.map((sw) => `<button class="switch-choice ${sw === current ? "selected" : ""}" data-switch-ip="${esc(sw.ip)}"><span class="switch-choice-icon">${svg("switch", 18)}</span><span><strong>${esc(sw.displayName || sw.systemName || sw.ip)}</strong><small>${esc(sw.ip)} · ${esc(dateAgo(sw.observedAt))}</small></span><span class="switch-choice-count">${sw.error ? "Poll failed" : `${n(sw.neighbors?.length || 0)} links`}</span></button>`).join("")}</div><div class="switch-data"><div class="switch-data-head"><div><h3>${esc(current.displayName || current.systemName || current.ip)}</h3>${current.displayName && current.systemName && current.displayName !== current.systemName ? `<p class="switch-observed-name">SNMP hostname: ${esc(current.systemName)}</p>` : ""}<p>${esc(current.systemDescription || current.ip)}</p></div><div class="switch-data-head-actions">${current.deviceId ? `<button class="btn small quiet" data-action="rename-device" data-id="${esc(current.deviceId)}">${svg("edit", 14)}Rename</button>` : ""}${current.error ? `<span class="tag amber">Poll failed</span>` : `<span class="tag green">SNMP observed</span>`}</div></div>${current.error ? `<div class="topology-poll-error" role="status"><strong>Switch poll failed</strong><p>${esc(current.error)}</p><small>Last attempt ${esc(dateAgo(current.observedAt))}. Check the target address, authorized CIDR or range, credentials, and enabled MIBs.</small></div>` : ""}${Array.isArray(current.warnings) && current.warnings.length ? `<div class="topology-poll-warning">${current.warnings.map((warning) => `<p>${esc(warning)}</p>`).join("")}</div>` : ""}<p class="topology-mobile-hint">Swipe tables sideways to see every column.</p><div class="switch-data-section"><div class="switch-data-title"><h4>Announced neighbors</h4><span>${n(neighbors.length)} found</span>${neighbors.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="neighbors">${state.topologyExpanded.neighbors ? "Show first 50" : `Show all ${n(neighbors.length)}`}</button>` : ""}</div>${neighbors.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>Local port</th><th>Remote device</th><th>Remote port</th><th>Protocol</th></tr></thead><tbody>${(state.topologyExpanded.neighbors ? neighbors : neighbors.slice(0, 50)).map((link) => `<tr><td class="mono">${esc(link.localPort || interfaceName(interfaces, link.localIfIndex))}</td><td><strong>${esc(link.remoteSystemName || link.remoteMgmtIp || link.remoteChassisId || "Unknown neighbor")}</strong>${link.remoteMgmtIp ? `<small>${esc(link.remoteMgmtIp)}</small>` : ""}</td><td class="mono">${esc(link.remotePortId || "—")}</td><td><span class="tag ${link.protocol === "lldp" ? "green" : "blue"}">${esc(String(link.protocol || "").toUpperCase())}</span></td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No LLDP or CDP neighbors reported.</p>`}</div><div class="switch-data-section"><div class="switch-data-title"><h4>Interfaces</h4><span>${n(interfaces.length)} reported</span>${interfaces.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="interfaces">${state.topologyExpanded.interfaces ? "Show first 50" : `Show all ${n(interfaces.length)}`}</button>` : ""}</div>${interfaces.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>Port</th><th>Alias / description</th><th>State</th><th>Speed</th></tr></thead><tbody>${(state.topologyExpanded.interfaces ? interfaces : interfaces.slice(0, 50)).map((port) => `<tr><td class="mono">${esc(port.name || `ifIndex ${port.ifIndex}`)}</td><td>${esc(port.alias || port.description || "—")}</td><td><span class="port-state ${String(port.operStatus).toLowerCase() === "up" || port.operStatus === 1 ? "up" : ""}"></span>${esc(port.operStatus || "Unknown")}</td><td>${esc(formatSpeed(port.speedBps))}</td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No interface table reported.</p>`}</div><div class="switch-data-section"><div class="switch-data-title"><h4>Forwarding table</h4><span>${n(fdb.length)} learned MACs</span>${fdb.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="fdb">${state.topologyExpanded.fdb ? "Show first 50" : `Show all ${n(fdb.length)}`}</button>` : ""}</div>${fdb.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>MAC address</th><th>Switch port</th><th>VLAN</th></tr></thead><tbody>${(state.topologyExpanded.fdb ? fdb : fdb.slice(0, 50)).map((entry) => `<tr><td class="mono">${esc(entry.mac)}</td><td class="mono">${esc(interfaceName(interfaces, entry.ifIndex) || `Bridge port ${entry.bridgePort}`)}</td><td>${esc(entry.vlan ?? "—")}</td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No forwarding entries reported.</p>`}</div></div></div>`}</section>`;
+  return `<section class="panel topology-panel"><div class="panel-header"><div><p class="eyebrow">TOPOLOGY EVIDENCE</p><h2 class="panel-title">${esc(agent.name || agent.hostname || "Agent")} discovery</h2><p class="panel-subtitle">Observed switch data from this agent · records stay separate from documented cables.</p></div><button class="btn small quiet" data-action="refresh-topology" data-id="${esc(agent.id)}">${svg("activity", 15)}Refresh</button></div>${state.topologyLoading && state.selectedAgentId === agent.id ? `<div class="topology-empty">Reading switch observations…</div>` : topology?.error ? `<div class="topology-empty">${esc(topology.error)}</div>` : !topology ? `<div class="topology-empty">Loading switch observations…</div>` : !switches.length ? renderEmptyTopology(agent) : `<div class="topology-stats"><div><strong>${n(switches.length)}</strong><span>switches</span></div><div><strong>${n(totalPorts)}</strong><span>interfaces</span></div><div><strong>${n(totalNeighbors)}</strong><span>neighbors</span></div><div><strong>${n(switches.reduce((sum, sw) => sum + (sw.fdb?.length || 0), 0))}</strong><span>learned MACs</span></div></div><div class="topology-workspace"><div class="switch-list">${switches.map((sw) => `<button class="switch-choice ${sw === current ? "selected" : ""}" data-switch-ip="${esc(sw.ip)}"><span class="switch-choice-icon">${svg("switch", 18)}</span><span><strong>${esc(sw.displayName || sw.systemName || sw.ip)}</strong><small>${esc(sw.ip)} · ${esc(dateAgo(sw.observedAt))}</small></span><span class="switch-choice-count">${sw.error ? "Poll failed" : `${n(sw.neighbors?.length || 0)} links`}</span></button>`).join("")}</div><div class="switch-data"><div class="switch-data-head"><div><h3>${esc(current.displayName || current.systemName || current.ip)}</h3>${current.displayName && current.systemName && current.displayName !== current.systemName ? `<p class="switch-observed-name">SNMP hostname: ${esc(current.systemName)}</p>` : ""}<p>${esc(current.systemDescription || current.ip)}</p></div><div class="switch-data-head-actions">${current.deviceId ? `<button class="btn small quiet" data-action="rename-device" data-id="${esc(current.deviceId)}">${svg("edit", 14)}Rename</button>` : ""}${current.error ? `<span class="tag amber">Poll failed</span>` : `<span class="tag green">SNMP observed</span>`}</div></div>${renderSwitchIdentity(current)}${current.error ? `<div class="topology-poll-error" role="status"><strong>Switch poll failed</strong><p>${esc(current.error)}</p><small>Last attempt ${esc(dateAgo(current.observedAt))}. Check the target address, authorized CIDR or range, credentials, and enabled MIBs.</small></div>` : ""}${Array.isArray(current.warnings) && current.warnings.length ? `<div class="topology-poll-warning">${current.warnings.map((warning) => `<p>${esc(warning)}</p>`).join("")}</div>` : ""}<p class="topology-mobile-hint">Swipe tables sideways to see every column.</p><div class="switch-data-section"><div class="switch-data-title"><h4>Announced neighbors</h4><span>${n(neighbors.length)} found</span>${neighbors.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="neighbors">${state.topologyExpanded.neighbors ? "Show first 50" : `Show all ${n(neighbors.length)}`}</button>` : ""}</div>${neighbors.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>Local port</th><th>Remote device</th><th>Remote port</th><th>Protocol</th></tr></thead><tbody>${(state.topologyExpanded.neighbors ? neighbors : neighbors.slice(0, 50)).map((link) => `<tr><td class="mono">${esc(link.localPort || interfaceName(interfaces, link.localIfIndex))}</td><td><strong>${esc(link.remoteSystemName || link.remoteMgmtIp || link.remoteChassisId || "Unknown neighbor")}</strong>${link.remoteMgmtIp ? `<small>${esc(link.remoteMgmtIp)}</small>` : ""}${link.remoteSystemDescription ? `<small>${esc(link.remoteSystemDescription)}</small>` : ""}</td><td class="mono">${esc(link.remotePortDescription || link.remotePortId || "—")}${link.remotePortDescription && link.remotePortId && link.remotePortDescription !== link.remotePortId ? `<small>Port ID: ${esc(link.remotePortId)}</small>` : ""}</td><td><span class="tag ${link.protocol === "lldp" ? "green" : "blue"}">${esc(String(link.protocol || "").toUpperCase())}</span></td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No LLDP or CDP neighbors reported.</p>`}</div><div class="switch-data-section"><div class="switch-data-title"><h4>Interfaces</h4><span>${n(interfaces.length)} reported</span>${interfaces.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="interfaces">${state.topologyExpanded.interfaces ? "Show first 50" : `Show all ${n(interfaces.length)}`}</button>` : ""}</div>${interfaces.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>Port</th><th>Alias / description</th><th>State</th><th>Speed</th><th>Connected to</th></tr></thead><tbody>${(state.topologyExpanded.interfaces ? interfaces : interfaces.slice(0, 50)).map((port) => `<tr><td class="mono">${esc(port.name || `ifIndex ${port.ifIndex}`)}${interfaceDetails(port) ? `<small>${esc(interfaceDetails(port))}</small>` : ""}</td><td>${esc(port.alias || port.description || "—")}</td><td><span class="port-state ${String(port.operStatus).toLowerCase() === "up" || port.operStatus === 1 ? "up" : ""}"></span>${esc(port.operStatus || "Unknown")}</td><td>${esc(formatSpeed(port.speedBps))}</td><td>${renderPortNeighbor(port, neighbors, fdb)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No interface table reported.</p>`}</div><div class="switch-data-section"><div class="switch-data-title"><h4>Forwarding table</h4><span>${n(fdb.length)} learned MACs</span>${fdb.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="fdb">${state.topologyExpanded.fdb ? "Show first 50" : `Show all ${n(fdb.length)}`}</button>` : ""}</div>${fdb.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>MAC address</th><th>Switch port</th><th>VLAN</th></tr></thead><tbody>${(state.topologyExpanded.fdb ? fdb : fdb.slice(0, 50)).map((entry) => `<tr><td class="mono">${esc(entry.mac)}</td><td class="mono">${esc(interfaceName(interfaces, entry.ifIndex) || `Bridge port ${entry.bridgePort}`)}</td><td>${esc(entry.vlan ?? "—")}</td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No forwarding entries reported.</p>`}</div></div></div>`}</section>`;
 }
 function interfaceName(interfaces, index) {
   const port = interfaces.find((item) => String(item.ifIndex) === String(index));
@@ -1313,7 +1465,7 @@ function renderSnmpTarget(target, index) {
   const collect = target.collect || {};
   const protocols = [["MD5", "MD5"], ["SHA", "SHA-1"], ["SHA224", "SHA-224"], ["SHA256", "SHA-256"], ["SHA384", "SHA-384"], ["SHA512", "SHA-512"]];
   const privacy = [["DES", "DES"], ["AES", "AES-128"], ["AES192", "AES-192"], ["AES256", "AES-256"], ["AES192C", "AES-192 (Cisco)"], ["AES256C", "AES-256 (Cisco)"]];
-  return `<article class="snmp-target" data-target-id="${esc(target.id || crypto.randomUUID())}" data-original-version="${esc(version)}" data-original-host="${esc(target.host || "")}" data-original-port="${esc(target.port ?? 161)}" data-has-community="${target.hasCommunity ? "true" : "false"}" data-has-auth-password="${target.hasAuthPassword ? "true" : "false"}" data-has-priv-password="${target.hasPrivPassword ? "true" : "false"}"><div class="target-header"><div><span class="target-icon">${svg("switch", 20)}</span><span><strong>Switch ${String(index).padStart(2, "0")}</strong><small>Explicit management address</small></span></div><button type="button" class="icon-button" data-action="remove-snmp-target" aria-label="Remove switch target" title="Remove switch target">${svg("trash", 17)}</button></div><div class="target-body"><div class="form-grid">${configInput("host", "Management IPv4 address", target.host, index, { placeholder: "192.168.1.2", required: true, hint: "Must be inside an authorized CIDR or inclusive range in the agent's local config." })}${configInput("port", "UDP port", target.port ?? 161, index, { type: "number", min: 1, max: 65535, required: true })}${configSelect("version", "SNMP version", version, index, [["3", "SNMP v3 · recommended"], ["2c", "SNMP v2c"], ["1", "SNMP v1"]], { full: true })}</div><div class="target-credential-group legacy-credentials" ${version === "3" ? "hidden" : ""}><div class="config-advisory amber">SNMP v1 and v2c send the community string without encryption on the local network. Use v3 with authentication and privacy where supported.</div><div class="form-grid">${configInput("community", "Community string", "", index, { type: "password", full: true, placeholder: target.hasCommunity ? "Saved credential · leave blank to keep" : "Read-only community", hint: target.hasCommunity ? "A credential is saved. Enter a new value only to replace it." : "Use a read-only community with limited access." })}</div></div><div class="target-credential-group v3-credentials" ${version !== "3" ? "hidden" : ""}><div class="form-grid">${configInput("username", "Username", target.username, index, { placeholder: "snmp-reader" })}${configSelect("securityLevel", "Security level", target.securityLevel || "authPriv", index, [["authPriv", "Auth + privacy · recommended"], ["authNoPriv", "Authentication only"], ["noAuthNoPriv", "No authentication"]])}${configInput("contextName", "Context name", target.contextName, index, { placeholder: "Default context" })}${configSelect("authProtocol", "Authentication", target.authProtocol || "SHA256", index, protocols)}<div class="v3-auth-field target-field-wrap" ${(target.securityLevel || "authPriv") === "noAuthNoPriv" ? "hidden" : ""}>${configInput("authPassword", "Authentication password", "", index, { type: "password", full: true, placeholder: target.hasAuthPassword ? "Saved credential · leave blank to keep" : "Authentication password", hint: target.hasAuthPassword ? "A password is saved. Leave blank to keep it." : "Required for authenticated v3 security levels." })}</div>${configSelect("privProtocol", "Privacy encryption", target.privProtocol || "AES", index, privacy)}<div class="v3-priv-field target-field-wrap" ${(target.securityLevel || "authPriv") !== "authPriv" ? "hidden" : ""}>${configInput("privPassword", "Privacy password", "", index, { type: "password", full: true, placeholder: target.hasPrivPassword ? "Saved credential · leave blank to keep" : "Privacy password", hint: target.hasPrivPassword ? "A password is saved. Leave blank to keep it." : "Required for auth + privacy." })}</div></div></div><div class="target-divider"></div><div class="target-section-heading"><div><strong>Collect from this switch</strong><small>Each source uses SNMP MIBs exposed by the device.</small></div></div><div class="collector-grid">${configToggle("system", "System details", "System description (sysDescr)", collect.system !== false)}${configToggle("interfaces", "Port table", "Interface names, state, speed", collect.interfaces !== false)}${configToggle("lldp", "LLDP neighbors", "IEEE neighbor announcements", collect.lldp !== false)}${configToggle("cdp", "CDP neighbors", "Cisco neighbor announcements", collect.cdp !== false)}${configToggle("fdb", "MAC forwarding", "Learned MAC to switch port", collect.fdb !== false)}</div><details class="target-advanced"><summary>Timeouts & retries</summary><div class="form-grid">${configInput("timeoutMs", "Timeout (ms)", target.timeoutMs ?? 1500, index, { type: "number", min: 100, max: 5000, required: true })}${configInput("retries", "Retries", target.retries ?? 1, index, { type: "number", min: 0, max: 2, required: true })}</div></details></div></article>`;
+  return `<article class="snmp-target" data-target-id="${esc(target.id || crypto.randomUUID())}" data-original-version="${esc(version)}" data-original-host="${esc(target.host || "")}" data-original-port="${esc(target.port ?? 161)}" data-has-community="${target.hasCommunity ? "true" : "false"}" data-has-auth-password="${target.hasAuthPassword ? "true" : "false"}" data-has-priv-password="${target.hasPrivPassword ? "true" : "false"}"><div class="target-header"><div><span class="target-icon">${svg("switch", 20)}</span><span><strong>Switch ${String(index).padStart(2, "0")}</strong><small>Explicit management address</small></span></div><button type="button" class="icon-button" data-action="remove-snmp-target" aria-label="Remove switch target" title="Remove switch target">${svg("trash", 17)}</button></div><div class="target-body"><div class="form-grid">${configInput("host", "Management IPv4 address", target.host, index, { placeholder: "192.168.1.2", required: true, hint: "Must be inside an authorized CIDR or inclusive range in the agent's local config." })}${configInput("port", "UDP port", target.port ?? 161, index, { type: "number", min: 1, max: 65535, required: true })}${configSelect("version", "SNMP version", version, index, [["3", "SNMP v3 · recommended"], ["2c", "SNMP v2c"], ["1", "SNMP v1"]], { full: true })}</div><div class="target-credential-group legacy-credentials" ${version === "3" ? "hidden" : ""}><div class="config-advisory amber">SNMP v1 and v2c send the community string without encryption on the local network. Use v3 with authentication and privacy where supported.</div><div class="form-grid">${configInput("community", "Community string", "", index, { type: "password", full: true, placeholder: target.hasCommunity ? "Saved credential · leave blank to keep" : "Read-only community", hint: target.hasCommunity ? "A credential is saved. Enter a new value only to replace it." : "Use a read-only community with limited access." })}</div></div><div class="target-credential-group v3-credentials" ${version !== "3" ? "hidden" : ""}><div class="form-grid">${configInput("username", "Username", target.username, index, { placeholder: "snmp-reader" })}${configSelect("securityLevel", "Security level", target.securityLevel || "authPriv", index, [["authPriv", "Auth + privacy · recommended"], ["authNoPriv", "Authentication only"], ["noAuthNoPriv", "No authentication"]])}${configInput("contextName", "Context name", target.contextName, index, { placeholder: "Default context" })}${configSelect("authProtocol", "Authentication", target.authProtocol || "SHA256", index, protocols)}<div class="v3-auth-field target-field-wrap" ${(target.securityLevel || "authPriv") === "noAuthNoPriv" ? "hidden" : ""}>${configInput("authPassword", "Authentication password", "", index, { type: "password", full: true, placeholder: target.hasAuthPassword ? "Saved credential · leave blank to keep" : "Authentication password", hint: target.hasAuthPassword ? "A password is saved. Leave blank to keep it." : "Required for authenticated v3 security levels." })}</div>${configSelect("privProtocol", "Privacy encryption", target.privProtocol || "AES", index, privacy)}<div class="v3-priv-field target-field-wrap" ${(target.securityLevel || "authPriv") !== "authPriv" ? "hidden" : ""}>${configInput("privPassword", "Privacy password", "", index, { type: "password", full: true, placeholder: target.hasPrivPassword ? "Saved credential · leave blank to keep" : "Privacy password", hint: target.hasPrivPassword ? "A password is saved. Leave blank to keep it." : "Required for auth + privacy." })}</div></div></div><div class="target-divider"></div><div class="target-section-heading"><div><strong>Collect from this switch</strong><small>Each source uses SNMP MIBs exposed by the device.</small></div></div><div class="collector-grid">${configToggle("system", "System details", "Make, model, serial, firmware and location", collect.system !== false)}${configToggle("interfaces", "Port table", "Interface names, state, speed", collect.interfaces !== false)}${configToggle("lldp", "LLDP neighbors", "IEEE neighbor announcements", collect.lldp !== false)}${configToggle("cdp", "CDP neighbors", "Cisco neighbor announcements", collect.cdp !== false)}${configToggle("fdb", "MAC forwarding", "Learned MAC to switch port", collect.fdb !== false)}</div><details class="target-advanced"><summary>Timeouts & retries</summary><div class="form-grid">${configInput("timeoutMs", "Timeout (ms)", target.timeoutMs ?? 1500, index, { type: "number", min: 100, max: 5000, required: true })}${configInput("retries", "Retries", target.retries ?? 1, index, { type: "number", min: 0, max: 2, required: true })}</div></details></div></article>`;
 }
 function renderDiscoveryConfigModal(agent, config) {
   const snmp = config?.snmp || { enabled: false, targets: [] };
@@ -2144,7 +2296,12 @@ document.addEventListener("click", async (event) => {
     if (state.page === "agents") {
       void loadAgentReleases();
       void loadTlsTrust();
+      if (state.selectedAgentId) {
+        void loadAgentTopology(state.selectedAgentId);
+        void loadAgentActivity(state.selectedAgentId);
+      }
     }
+    if (state.page === "cables") void loadObservedTopology();
     window.scrollTo({ top: 0, behavior: "smooth" });
     return;
   }
@@ -2181,15 +2338,24 @@ document.addEventListener("click", async (event) => {
     state.selectedAgentId = agentEl.dataset.agent;
     state.selectedSwitchIp = null;
     state.topologyExpanded = { neighbors: false, interfaces: false, fdb: false };
+    state.activityFilter = "all";
+    state.activityExpanded = false;
     render();
-    if (!state.agentTopologies[state.selectedAgentId])
-      void loadAgentTopology(state.selectedAgentId);
+    void loadAgentTopology(state.selectedAgentId);
+    void loadAgentActivity(state.selectedAgentId);
     return;
   }
   const switchEl = event.target.closest("[data-switch-ip]");
   if (switchEl) {
     state.selectedSwitchIp = switchEl.dataset.switchIp;
     state.topologyExpanded = { neighbors: false, interfaces: false, fdb: false };
+    render();
+    return;
+  }
+  const observedSwitchEl = event.target.closest("[data-observed-switch]");
+  if (observedSwitchEl) {
+    state.selectedObservedSwitchIp = observedSwitchEl.dataset.observedSwitch;
+    state.observedPage = 0;
     render();
     return;
   }
@@ -2203,6 +2369,29 @@ document.addEventListener("click", async (event) => {
     event.target !== actionEl
   )
     return;
+  if (action === "observed-map-page") {
+    const next = Number(actionEl.dataset.pageNumber);
+    if (Number.isInteger(next) && next >= 0) {
+      state.observedPage = next;
+      render();
+    }
+    return;
+  }
+  if (action === "refresh-observed-topology") {
+    await loadObservedTopology();
+    return;
+  }
+  if (action === "document-observed-link") {
+    const link = state.observedTopology?.links?.find((item) => String(item.id) === actionEl.dataset.id);
+    if (!link || link.confidence === "possible" || !link.sourceDeviceId || !link.remoteDeviceId) return;
+    state.modal = { kind: "cable", prefill: {
+      fromDeviceId: link.sourceDeviceId, fromPort: link.localPort,
+      toDeviceId: link.remoteDeviceId, toPort: link.remotePort,
+      notes: `Observed via ${String(link.protocol || "neighbor").toUpperCase()} on ${link.sourceName || link.sourceIp}. Verify the physical route before saving.`,
+    } };
+    render();
+    return;
+  }
   if (action === "tls-mode") {
     state.tlsModeChoice = actionEl.dataset.mode === "manual" ? "manual" : "letsencrypt";
     render();
@@ -2607,7 +2796,26 @@ document.addEventListener("click", async (event) => {
     return;
   }
   if (action === "refresh-topology") {
-    await loadAgentTopology(actionEl.dataset.id);
+    await Promise.all([loadAgentTopology(actionEl.dataset.id), loadAgentActivity(actionEl.dataset.id)]);
+    return;
+  }
+  if (action === "refresh-agent-activity") {
+    await Promise.all([loadAgentActivity(actionEl.dataset.id), loadAgentTopology(actionEl.dataset.id)]);
+    return;
+  }
+  if (action === "jump-agent-activity") {
+    document.getElementById("agent-activity")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    return;
+  }
+  if (action === "filter-agent-activity") {
+    state.activityFilter = actionEl.dataset.filter === "issues" ? "issues" : "all";
+    state.activityExpanded = false;
+    render();
+    return;
+  }
+  if (action === "expand-agent-activity") {
+    state.activityExpanded = !state.activityExpanded;
+    render();
     return;
   }
   if (action === "toggle-topology-table") {
@@ -3036,6 +3244,9 @@ document.addEventListener("change", async (event) => {
     state.selectedDeviceId = null;
     state.selectedAgentId = null;
     state.agentTopologies = {};
+    state.observedTopology = null;
+    state.selectedObservedSwitchIp = null;
+    state.observedPage = 0;
     await loadAll();
     return;
   }
@@ -3048,6 +3259,9 @@ document.addEventListener("change", async (event) => {
     state.selectedDeviceId = null;
     state.selectedAgentId = null;
     state.agentTopologies = {};
+    state.observedTopology = null;
+    state.selectedObservedSwitchIp = null;
+    state.observedPage = 0;
     await loadAll();
     return;
   }

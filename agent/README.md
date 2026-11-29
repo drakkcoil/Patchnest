@@ -4,7 +4,7 @@ The agent discovers responding devices on explicitly configured IPv4 networks an
 
 It attempts TCP connections to a small configured port list. A successful connection or refusal marks an address as responsive. It also reads the local ARP/neighbor table for MAC addresses; this can identify devices whose TCP ports are filtered. Reverse DNS supplies a hostname when available. Service labels are guesses based on open port numbers, not banner or credential checks. Devices that block all probes and do not appear in the neighbor table may be absent from a scan.
 
-When enabled in the web app, the agent also polls explicitly listed switches over SNMP. It reads the system and interface MIBs, LLDP and Cisco CDP neighbor tables, and standard bridge forwarding tables. SNMP polling uses read requests only.
+When enabled in the web app, the agent also polls explicitly listed switches over SNMP. It reads the system, ENTITY and interface MIBs, LLDP and Cisco CDP neighbor tables, and standard bridge forwarding tables. SNMP polling uses read requests only.
 
 ## Build
 
@@ -42,9 +42,9 @@ To keep scanning, omit `-once`. The default interval is 15 minutes. Set `scan_in
 
 After the agent registers, open **Agents**, select it, and enable SNMP discovery. Add each switch by its management IPv4 address. Each target can use SNMPv1, v2c, or v3, an alternate UDP port, a request timeout, retries, and an SNMPv3 context name. For v1/v2c, supply a community string. For v3, choose `noAuthNoPriv`, `authNoPriv`, or `authPriv` with the matching username, authentication password, and privacy password. Supported authentication algorithms are MD5, SHA, SHA224, SHA256, SHA384, and SHA512. Privacy options are DES, AES, AES192, AES256, AES192C, and AES256C. Prefer v3 with authentication and privacy where the switch supports it; older versions and algorithms are available for legacy equipment.
 
-The agent queries the switch's SNMP `sysName.0` for its hostname on every target. If it is unavailable and LLDP collection is enabled, it tries the local LLDP system name. The System option collects the system description; Interfaces, LLDP, CDP, and Forwarding table options control their respective data. LLDP/CDP are read from the switch's SNMP MIBs; the agent does not sniff link-layer packets. Interface and bridge port indices are joined to place neighbors and learned MAC addresses on switch ports. If a switch has no Q-BRIDGE forwarding table, the agent tries BRIDGE-MIB. A shared filtering database may prevent assigning a unique VLAN to a learned MAC, so such entries omit the VLAN.
+The agent queries the switch's SNMP `sysName.0` for its hostname on every target. If it is unavailable and LLDP collection is enabled, it tries the local LLDP system name. The System option also reads `sysDescr`, `sysObjectID`, location and contact, plus ENTITY-MIB chassis manufacturer, model, serial, and hardware, firmware and software revisions. Make, model, and serial remain empty when the switch does not expose them. Interfaces adds port names, aliases, status, speed, type and MTU; LLDP and CDP add local and remote port identities and neighbor descriptions. LLDP/CDP are read from the switch's SNMP MIBs; the agent does not sniff link-layer packets. Interface and bridge port indices are joined to place neighbors and learned MAC addresses on switch ports even when full interface inventory is disabled. If a switch has no Q-BRIDGE forwarding table, the agent tries BRIDGE-MIB. A shared filtering database may prevent assigning a unique VLAN to a learned MAC, so such entries omit the VLAN.
 
-The agent fetches the latest settings from `GET /api/agents/<agentId>/config` using its own token before each scan. Credentials stay in memory and are never written to the agent's state file. If the API cannot provide settings, TCP host discovery continues. SNMP errors and truncated tables are included as target diagnostics in the web app.
+The agent fetches the latest settings from `GET /api/agents/<agentId>/config` using its own token before each scan. It polls configured switches and sends their observations before the TCP host sweep, so a slow sweep cannot hold back topology evidence. Credentials stay in memory and are never written to the agent's state file. If the API cannot provide settings, TCP host discovery continues. SNMP errors and truncated tables are included as target diagnostics in the web app. The agent also sends short, structured activity events for scan stages, configuration fetches, switch poll outcomes, and upload failures. The Agents page combines these with server-side events and report history; an online heartbeat alone does not confirm a completed discovery scan. Activity messages do not include SNMP credentials or agent tokens.
 
 The web app cannot expand the agent's locally authorized scope: each management IP must lie in a CIDR or explicit range in `networks` in the local `config.json`. Add a management `/32` there for a switch outside the ordinary discovery subnet. The existing private/local address policy applies unless the local `allow_public_cidrs` option is enabled. SNMP is limited to 32 targets, four concurrent polls, 30 seconds per switch, bounded table walks, and a bounded report size. A switch that does not expose a requested MIB may return partial data.
 
@@ -53,7 +53,7 @@ The API contract is:
 ```text
 POST /api/agents/register
 X-Bootstrap-Key: <site enrollment key>
-{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.5.4"}
+{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.5.5"}
 {"agentId":"...","token":"...","siteId":"...","siteName":"Toronto","tenantId":"..."}
 
 GET /api/agents/<agentId>/config
@@ -64,13 +64,17 @@ POST /api/agents/<agentId>/observations
 Authorization: Bearer <agent token>
 {"observedAt":"2026-11-28T12:00:00Z","hosts":[{"ip":"192.168.1.10","mac":"aa:bb:cc:dd:ee:ff","hostname":"switch.local","ports":[80,443],"services":["http","https"]}],"switches":[{"ip":"192.168.1.2","systemName":"core-switch","interfaces":[],"neighbors":[],"fdb":[]}]}
 
+POST /api/agents/<agentId>/events
+Authorization: Bearer <agent token>
+{"events":[{"at":"2026-11-28T12:00:00Z","level":"info","code":"switch_poll","message":"Switch poll completed: hostname found, 24 interfaces, 2 neighbors, 86 MAC entries, 0 warnings.","targetIp":"192.168.1.2"}]}
+
 POST /api/agents/<agentId>/status
 Authorization: Bearer <agent token>
-{"version":"0.5.4","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","totalAuthorizedHosts":254,"maxHosts":1024,"updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
+{"version":"0.5.5","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","totalAuthorizedHosts":254,"maxHosts":1024,"updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
 
 GET /api/agents/<agentId>/update
 Authorization: Bearer <agent token>
-{"desiredVersion":"0.5.4"}
+{"desiredVersion":"0.5.5"}
 ```
 
 ## Install on Linux (systemd)
@@ -85,7 +89,7 @@ awk '$2 == "install-linux.sh" { print }' SHA256SUMS | sha256sum -c - && sudo bas
 
 The last command runs the installer only after its checksum matches. The installer then downloads the matching binary and project license, verifies both against `SHA256SUMS`, and installs a license copy under `/usr/share/doc/patchnest-agent/`; this guided path needs `curl` and `sha256sum` on the host. On ARM64, it selects the ARM64 binary automatically.
 
-For a host with `wget` but no `curl`, download the installer, binary, license, and checksums from one pinned release. Change `v0.5.4` to the version shown on **Agents** when a newer release is available:
+For a host with `wget` but no `curl`, download the installer, binary, license, and checksums from one pinned release. Change `v0.5.5` to the version shown on **Agents** when a newer release is available:
 
 ```sh
 patchnest_arch="$(uname -m)"
@@ -94,7 +98,7 @@ case "$patchnest_arch" in
   aarch64|arm64) patchnest_arch=arm64 ;;
   *) echo 'Unsupported Linux architecture' >&2; false ;;
 esac &&
-patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.5.4' &&
+patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.5.5' &&
 wget -O install-linux.sh "$patchnest_base/install-linux.sh" &&
 wget -O "patchnest-agent-linux-$patchnest_arch" "$patchnest_base/patchnest-agent-linux-$patchnest_arch" &&
 wget -O LICENSE "$patchnest_base/LICENSE" &&
@@ -134,7 +138,7 @@ When enabled, the agent checks for a requested release every `update_check_inter
 
 ## Limits and privacy
 
-The agent sends IP addresses, MAC addresses when locally visible, reverse DNS names, and lists of open TCP ports with port-based service guesses. When SNMP is enabled, it also sends switch system names and descriptions, interface metadata, LLDP/CDP neighbor identities and addresses, and forwarding-table MAC/port/VLAN mappings. It does not inspect traffic, open interactive device sessions, collect files, or run remote commands. A network separated by a router may not expose MAC addresses to this agent. Install one agent on each segment where MAC coverage matters.
+The agent sends IP addresses, MAC addresses when locally visible, reverse DNS names, and lists of open TCP ports with port-based service guesses. When SNMP is enabled, it also sends switch system names and descriptions, available chassis identity, interface metadata, LLDP/CDP neighbor identities and addresses, and forwarding-table MAC/port/VLAN mappings. LLDP/CDP can reveal observed adjacency for a cable map. Forwarding entries only suggest where a device may be reached and do not confirm a direct physical cable. The agent does not inspect traffic, open interactive device sessions, collect files, or run remote commands. A network separated by a router may not expose MAC addresses to this agent. Install one agent on each segment where MAC coverage matters.
 
 ## License
 

@@ -52,6 +52,15 @@ type switchObservation struct {
 	IP                string          `json:"ip"`
 	SystemName        string          `json:"systemName,omitempty"`
 	SystemDescription string          `json:"systemDescription,omitempty"`
+	Vendor            string          `json:"vendor,omitempty"`
+	Model             string          `json:"model,omitempty"`
+	Serial            string          `json:"serial,omitempty"`
+	SysObjectID       string          `json:"sysObjectId,omitempty"`
+	SystemLocation    string          `json:"systemLocation,omitempty"`
+	SystemContact     string          `json:"systemContact,omitempty"`
+	HardwareRevision  string          `json:"hardwareRevision,omitempty"`
+	FirmwareRevision  string          `json:"firmwareRevision,omitempty"`
+	SoftwareRevision  string          `json:"softwareRevision,omitempty"`
 	Interfaces        []snmpInterface `json:"interfaces,omitempty"`
 	Neighbors         []snmpNeighbor  `json:"neighbors,omitempty"`
 	FDB               []snmpFDBEntry  `json:"fdb,omitempty"`
@@ -65,6 +74,8 @@ type snmpInterface struct {
 	Alias       string `json:"alias,omitempty"`
 	Description string `json:"description,omitempty"`
 	MAC         string `json:"mac,omitempty"`
+	Type        int    `json:"type,omitempty"`
+	MTU         int    `json:"mtu,omitempty"`
 	AdminStatus string `json:"adminStatus,omitempty"`
 	OperStatus  string `json:"operStatus,omitempty"`
 	SpeedBps    int64  `json:"speedBps,omitempty"`
@@ -77,6 +88,8 @@ type snmpNeighbor struct {
 	RemoteChassisID  string `json:"remoteChassisId,omitempty"`
 	RemoteSystemName string `json:"remoteSystemName,omitempty"`
 	RemotePortID     string `json:"remotePortId,omitempty"`
+	RemotePortDescription string `json:"remotePortDescription,omitempty"`
+	RemoteSystemDescription string `json:"remoteSystemDescription,omitempty"`
 	RemoteMgmtIP     string `json:"remoteMgmtIp,omitempty"`
 }
 
@@ -341,6 +354,12 @@ func collectSNMP(reader snmpReader, version string, flags snmpCollect, result *s
 	if flags.System {
 		var descriptionErr error
 		result.SystemDescription, descriptionErr = readSNMPText(reader, oidSysDescription)
+		// Read chassis identity before the potentially long table walks. If
+		// both system requests timed out, leave the remaining poll budget for
+		// interface and neighbor discovery instead.
+		if nameErr == nil || descriptionErr == nil {
+			collectSwitchIdentity(reader, version, result)
+		}
 		if nameErr != nil || descriptionErr != nil {
 			result.Warnings = append(result.Warnings, "System MIB query failed")
 		}
@@ -353,11 +372,15 @@ func collectSNMP(reader snmpReader, version string, flags snmpCollect, result *s
 	if flags.Interfaces {
 		result.Interfaces = collectInterfaces(reader, version, result)
 	}
+	neighborInterfaces := result.Interfaces
+	if !flags.Interfaces && (flags.LLDP || flags.CDP) {
+		neighborInterfaces = collectInterfaceNames(reader, version, result)
+	}
 	if flags.LLDP {
-		result.Neighbors = append(result.Neighbors, collectLLDP(reader, version, result.Interfaces, result)...)
+		result.Neighbors = append(result.Neighbors, collectLLDP(reader, version, neighborInterfaces, result)...)
 	}
 	if flags.CDP {
-		result.Neighbors = append(result.Neighbors, collectCDP(reader, version, result.Interfaces, result)...)
+		result.Neighbors = append(result.Neighbors, collectCDP(reader, version, neighborInterfaces, result)...)
 	}
 	if flags.FDB {
 		result.FDB = collectFDB(reader, version, result)
@@ -365,7 +388,7 @@ func collectSNMP(reader snmpReader, version string, flags snmpCollect, result *s
 	if len(result.Warnings) > 16 {
 		result.Warnings = result.Warnings[:16]
 	}
-	if result.SystemName == "" && result.SystemDescription == "" && len(result.Interfaces) == 0 && len(result.Neighbors) == 0 && len(result.FDB) == 0 {
+	if result.SystemName == "" && result.SystemDescription == "" && result.SysObjectID == "" && result.Model == "" && len(result.Interfaces) == 0 && len(result.Neighbors) == 0 && len(result.FDB) == 0 {
 		result.Error = "SNMP did not return usable data; check access and credentials"
 	}
 	if result.Error == "" && result.SystemName == "" && len(result.Warnings) < 16 {

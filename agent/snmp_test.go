@@ -17,27 +17,43 @@ type fakeSNMPReader struct {
 	getPackets map[string]*gosnmp.SnmpPacket
 	getErrors map[string]error
 	getCalls []string
+	trace []string
 	columns map[string][]gosnmp.SnmpPDU
 	walkCalls int
 	bulkCalls int
 }
 
 func (f *fakeSNMPReader) Get(oids []string) (*gosnmp.SnmpPacket, error) {
+	f.trace = append(f.trace, "get:"+strings.Join(oids, ","))
 	if len(oids) == 1 {
 		f.getCalls = append(f.getCalls, oids[0])
 		if err := f.getErrors[oids[0]]; err != nil { return nil, err }
 		if f.getPackets != nil { return f.getPackets[oids[0]], nil }
+	}
+	if len(oids) > 1 && f.getPackets != nil {
+		variables := make([]gosnmp.SnmpPDU, 0, len(oids))
+		for _, oid := range oids {
+			if err := f.getErrors[oid]; err != nil { return nil, err }
+			if packet := f.getPackets[oid]; packet != nil {
+				variables = append(variables, packet.Variables...)
+			} else {
+				variables = append(variables, gosnmp.SnmpPDU{Name: "." + oid, Type: gosnmp.NoSuchInstance})
+			}
+		}
+		return &gosnmp.SnmpPacket{Variables: variables}, nil
 	}
 	if f.getPacket == nil { return nil, errors.New("unavailable") }
 	return f.getPacket, nil
 }
 
 func (f *fakeSNMPReader) Walk(oid string, callback gosnmp.WalkFunc) error {
+	f.trace = append(f.trace, "walk:"+oid)
 	f.walkCalls++
 	return f.walkRows(oid, callback)
 }
 
 func (f *fakeSNMPReader) BulkWalk(oid string, callback gosnmp.WalkFunc) error {
+	f.trace = append(f.trace, "walk:"+oid)
 	f.bulkCalls++
 	return f.walkRows(oid, callback)
 }

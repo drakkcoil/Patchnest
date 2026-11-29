@@ -6,6 +6,7 @@ import { openDatabase, type PatchnestDatabase } from '../dist/db.js';
 import { clearDemo, seedDemo } from '../dist/demo.js';
 import { buildServer } from '../dist/server.js';
 import { parseOfficialAgentReleases } from '../dist/releases.js';
+import { recordAgentEvents } from '../dist/agent-events.js';
 
 const open: Array<{ app: FastifyInstance; db: PatchnestDatabase }> = [];
 async function fixture() {
@@ -100,6 +101,59 @@ test('agent token is required and observations preserve manual rack metadata', a
   assert.equal((await app.inject({ method: 'GET', url: '/api/devices?status=offline' })).json().total, 1);
   assert.equal((await app.inject({ method: 'DELETE', url: `/api/agents/${agentId}` })).statusCode, 204);
   assert.equal((await app.inject({ method: 'GET', url: `/api/devices/${device.id}` })).json().observedByAgent, true);
+});
+
+test('agent activity records configuration, scans and safe diagnostics with bounded authenticated access', async () => {
+  const { app, db } = await fixture();
+  const registration = (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' },
+    payload: { name: 'closet-probe', platform: 'windows', hostname: 'probe-1' } })).json();
+  const path = `/api/agents/${registration.agentId}/events`;
+  const auth = { authorization: `Bearer ${registration.token}` };
+  assert.equal((await app.inject({ method: 'POST', url: path,
+    headers: { authorization: 'Bearer wrong' },
+    payload: { events: [{ at: new Date().toISOString(), level: 'info', code: 'scan_started', message: 'Scan started.' }] } })).statusCode, 401);
+  assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${registration.agentId}/config`, headers: auth })).statusCode, 200);
+  const at = new Date().toISOString();
+  const sent = await app.inject({ method: 'POST', url: path, headers: auth, payload: { events: [
+    { at, level: 'info', code: 'scan_started', message: 'Scan started.' },
+    { at, level: 'error', code: 'switch_poll', targetIp: '10.1.2.3',
+      message: 'SNMP failed: community=topsecret' },
+  ] } });
+  assert.equal(sent.statusCode, 200, sent.body);
+  assert.equal(sent.json().count, 2);
+  assert.equal((await app.inject({ method: 'POST', url: path, headers: auth,
+    payload: { events: [{ at, level: 'info', code: 'arbitrary', message: 'Unapproved event' }] } })).statusCode, 400);
+  assert.equal((await app.inject({ method: 'POST', url: path, headers: auth,
+    payload: { events: [{ at, level: 'info', code: 'constructor', message: 'Unapproved event' }] } })).statusCode, 400);
+  assert.equal((await app.inject({ method: 'POST', url: `/api/agents/${registration.agentId}/observations`,
+    headers: auth, payload: { observedAt: at, hosts: [], switches: [] } })).statusCode, 200);
+  const listed = (await app.inject({ method: 'GET', url: path })).json();
+  assert.equal(listed.total, 5);
+  assert.equal(listed.items[0].code, 'observation_received');
+  assert.equal(listed.items[0].level, 'info');
+  assert.equal(listed.items[1].code, 'switch_poll');
+  assert.equal(listed.items[1].category, 'switch');
+  assert.equal(listed.items[1].targetIp, '10.1.2.3');
+  assert.equal(listed.items[1].message, 'Diagnostic details omitted to protect credentials.');
+  assert.equal(listed.items[3].code, 'config_delivered');
+  assert.match(listed.items[3].message, /SNMP disabled, 0 switch targets/);
+  assert.equal((await app.inject({ method: 'GET', url: `${path}?limit=2&offset=1` })).json().items.length, 2);
+  assert.equal((await app.inject({ method: 'GET', url: `${path}?limit=201` })).statusCode, 400);
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM agent_events WHERE agent_id = ?').get(registration.agentId) as { n: number }).n, 5);
+  db.prepare('INSERT INTO agent_configs (agent_id,revision,ciphertext,updated_at) VALUES (?,?,?,?)')
+    .run(registration.agentId, 1, 'unreadable', at);
+  assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${registration.agentId}/config`, headers: auth })).statusCode, 503);
+  const afterFailure = (await app.inject({ method: 'GET', url: path })).json();
+  assert.equal(afterFailure.items[0].code, 'config_fetch_failed');
+  assert.doesNotMatch(afterFailure.items[0].message, /unreadable/);
+  recordAgentEvents(db, registration.agentId, Array.from({ length: 1005 }, (_, index) => ({
+    level: 'info', category: 'discovery', code: 'test-retention', message: `Retained event ${index}`,
+  })));
+  assert.equal((await app.inject({ method: 'GET', url: path })).json().total, 1000);
+  db.prepare(`UPDATE agent_events SET received_at = '2020-01-01T00:00:00.000Z' WHERE id =
+    (SELECT id FROM agent_events WHERE agent_id = ? LIMIT 1)`).run(registration.agentId);
+  assert.equal((await app.inject({ method: 'GET', url: path })).json().total, 999);
 });
 
 test('rotating scan freshness follows the agent cycle and treats stopped or oversized scans as unknown', async () => {
@@ -326,8 +380,13 @@ test('switch interfaces, LLDP/CDP neighbors, FDB entries, and polling diagnostic
   const agentId = registration.agentId as string;
   const observedAt = new Date().toISOString();
   const payload = { observedAt, hosts: [], switches: [{ ip: '10.0.0.2', systemName: 'core-switch', systemDescription: 'Switch OS',
-    interfaces: [{ ifIndex: 7, name: 'Gi1/0/7', alias: 'Uplink', adminStatus: 'up', operStatus: 'up', speedBps: 1000000000 }],
-    neighbors: [{ protocol: 'lldp', localIfIndex: 7, localPort: 'Gi1/0/7', remoteSystemName: 'edge-switch', remotePortId: 'Eth1' },
+    vendor: 'Example Networks', model: 'EX-48', serial: 'ABC123', sysObjectId: '1.3.6.1.4.1.999',
+    systemLocation: 'Rack 2', systemContact: 'ops@example.test', hardwareRevision: '1.0',
+    firmwareRevision: '2.0', softwareRevision: '3.0',
+    interfaces: [{ ifIndex: 7, name: 'Gi1/0/7', alias: 'Uplink', adminStatus: 'up', operStatus: 'up',
+      speedBps: 1000000000, type: 6, mtu: 1500 }],
+    neighbors: [{ protocol: 'lldp', localIfIndex: 7, localPort: 'Gi1/0/7', remoteSystemName: 'edge-switch',
+      remotePortId: 'Eth1', remotePortDescription: 'Uplink', remoteSystemDescription: 'Edge OS' },
       { protocol: 'cdp', localIfIndex: 7, remoteChassisId: 'edge-id' }],
     fdb: [{ mac: '00:11:22:33:44:55', bridgePort: 7, ifIndex: 7, vlan: 20 }],
     warnings: ['CDP table unavailable'] }, { ip: '10.0.0.3', error: 'SNMP timeout' }] };
@@ -338,15 +397,128 @@ test('switch interfaces, LLDP/CDP neighbors, FDB entries, and polling diagnostic
     headers: { authorization: 'Bearer test-admin' } })).json();
   assert.equal(topology.total, 2);
   assert.equal(topology.switches[0].interfaces[0].name, 'Gi1/0/7');
+  assert.equal(topology.switches[0].interfaces[0].type, 6);
+  assert.equal(topology.switches[0].interfaces[0].mtu, 1500);
   assert.equal(topology.switches[0].neighbors.length, 2);
+  assert.equal(topology.switches[0].neighbors[0].remotePortDescription, 'Uplink');
+  assert.equal(topology.switches[0].neighbors[0].remoteSystemDescription, 'Edge OS');
+  assert.equal(topology.switches[0].vendor, 'Example Networks');
+  assert.equal(topology.switches[0].model, 'EX-48');
+  assert.equal(topology.switches[0].serial, 'ABC123');
+  assert.equal(topology.switches[0].sysObjectId, '1.3.6.1.4.1.999');
+  assert.equal(topology.switches[0].systemLocation, 'Rack 2');
+  assert.equal(topology.switches[0].systemContact, 'ops@example.test');
+  assert.equal(topology.switches[0].hardwareRevision, '1.0');
+  assert.equal(topology.switches[0].firmwareRevision, '2.0');
+  assert.equal(topology.switches[0].softwareRevision, '3.0');
   assert.equal(topology.switches[0].fdb[0].vlan, 20);
   assert.deepEqual(topology.switches[0].warnings, ['CDP table unavailable']);
   assert.equal(topology.switches[1].error, 'SNMP timeout');
+  const device = (await app.inject({ method: 'GET', url: '/api/devices?source=agent',
+    headers: { authorization: 'Bearer test-admin' } })).json().items[0];
+  assert.equal(device.vendor, 'Example Networks');
+  assert.equal(device.model, 'EX-48');
+  assert.equal(device.serial, 'ABC123');
   const runs = (await app.inject({ method: 'GET', url: `/api/agents/${agentId}/runs`,
     headers: { authorization: 'Bearer test-admin' } })).json();
   assert.equal(runs.items[0].switchCount, 2);
   assert.equal((await app.inject({ method: 'POST', url: `/api/agents/${agentId}/observations`,
     headers: { authorization: `Bearer ${registration.token}` }, payload: { observedAt, hosts: [], switches: [{ ip: 'not-an-ip' }] } })).statusCode, 400);
+  const manual = await app.inject({ method: 'POST', url: '/api/devices',
+    headers: { authorization: 'Bearer test-admin' },
+    payload: { name: 'Documented switch', type: 'switch', ip: '10.0.0.4',
+      vendor: 'Documented vendor', model: 'Documented model', serial: 'Documented serial' } });
+  assert.equal(manual.statusCode, 201, manual.body);
+  assert.equal((await app.inject({ method: 'POST', url: `/api/agents/${agentId}/observations`,
+    headers: { authorization: `Bearer ${registration.token}` },
+    payload: { observedAt: new Date().toISOString(), hosts: [], switches: [{ ip: '10.0.0.4',
+      systemName: 'documented-switch', vendor: 'Observed vendor', model: 'Observed model', serial: 'Observed serial' }] } })).statusCode, 200);
+  const retained = (await app.inject({ method: 'GET', url: `/api/devices/${manual.json().id}`,
+    headers: { authorization: 'Bearer test-admin' } })).json();
+  assert.equal(retained.vendor, 'Documented vendor');
+  assert.equal(retained.model, 'Documented model');
+  assert.equal(retained.serial, 'Documented serial');
+});
+
+test('observed cable evidence deduplicates neighbors and labels cautious FDB associations', async () => {
+  const { app } = await fixture();
+  const registration = (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' },
+    payload: { name: 'closet-probe', platform: 'linux', hostname: 'closet-probe' } })).json();
+  const observedAt = new Date().toISOString();
+  const response = await app.inject({ method: 'POST', url: `/api/agents/${registration.agentId}/observations`,
+    headers: { authorization: `Bearer ${registration.token}` },
+    payload: { observedAt,
+      hosts: [
+        { ip: '10.0.0.20', mac: '00:11:22:33:44:20', hostname: 'server-20' },
+        { ip: '10.0.0.21', mac: '00:11:22:33:44:21', hostname: 'server-21' },
+      ],
+      switches: [
+        { ip: '10.0.0.2', systemName: 'core', interfaces: [
+          { ifIndex: 1, name: 'Gi1' }, { ifIndex: 2, name: 'Gi2' }, { ifIndex: 3, name: 'Gi3' }],
+        neighbors: [
+          { protocol: 'lldp', localIfIndex: 1, localPort: 'Gi1', remoteMgmtIp: '10.0.0.3',
+            remoteSystemName: 'edge', remotePortId: 'Eth1' },
+          { protocol: 'cdp', localIfIndex: 1, localPort: 'Gi1', remoteMgmtIp: '10.0.0.3',
+            remoteSystemName: 'edge', remotePortId: 'Eth1' },
+        ],
+        fdb: [
+          { mac: '00:11:22:33:44:20', bridgePort: 2, ifIndex: 2 },
+          { mac: '00:11:22:33:44:21', bridgePort: 3, ifIndex: 3 },
+          { mac: '00:11:22:33:44:99', bridgePort: 3, ifIndex: 3 },
+        ] },
+        { ip: '10.0.0.3', systemName: 'edge', interfaces: [{ ifIndex: 1, name: 'Eth1' }],
+          neighbors: [{ protocol: 'lldp', localIfIndex: 1, localPort: 'Eth1',
+            remoteMgmtIp: '10.0.0.2', remoteSystemName: 'core', remotePortId: 'Gi1' }] },
+      ],
+    },
+  });
+  assert.equal(response.statusCode, 200);
+  const topologyResponse = await app.inject({ method: 'GET', url: '/api/topology/observed',
+    headers: { authorization: 'Bearer test-admin' } });
+  assert.equal(topologyResponse.statusCode, 200);
+  assert.equal(topologyResponse.headers['cache-control'], 'no-store');
+  const topology = topologyResponse.json();
+  assert.equal(topology.total, 2);
+  assert.equal(topology.linkTotal, 2);
+  assert.equal(topology.switches[0].interfaceCount, 3);
+  assert.equal(topology.switches[0].interfaces, undefined);
+  const direct = topology.links.find((item: { confidence: string }) => item.confidence === 'neighbor');
+  const possible = topology.links.find((item: { confidence: string }) => item.confidence === 'possible');
+  assert.equal(direct.protocol, 'lldp');
+  assert.equal(direct.localPort, 'Gi1');
+  assert.equal(direct.remotePort, 'Eth1');
+  assert.ok(direct.sourceDeviceId && direct.remoteDeviceId);
+  assert.equal(possible.protocol, 'fdb');
+  assert.equal(possible.localPort, 'Gi2');
+  assert.equal(possible.remoteName, 'server-20');
+  assert.equal((await app.inject({ method: 'GET', url: '/api/cables' })).json().total, 0);
+});
+
+test('FDB-only switch polling keeps tentative ifIndex links and one current snapshot per site IP', async () => {
+  const { app } = await fixture();
+  const enroll = async (name: string) => (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' },
+    payload: { name, platform: 'linux', hostname: name } })).json();
+  const first = await enroll('first-probe');
+  const second = await enroll('second-probe');
+  const observedAt = new Date().toISOString();
+  const upload = (agent: { agentId: string; token: string }, name: string, at: string, hosts: unknown[]) => app.inject({
+    method: 'POST', url: `/api/agents/${agent.agentId}/observations`,
+    headers: { authorization: `Bearer ${agent.token}` },
+    payload: { observedAt: at, hosts, switches: [{ ip: '10.0.0.2', systemName: name,
+      fdb: [{ mac: '00:11:22:33:44:20', bridgePort: 7, ifIndex: 7 }] }] },
+  });
+  assert.equal((await upload(first, 'older-switch', observedAt,
+    [{ ip: '10.0.0.20', mac: '00:11:22:33:44:20', hostname: 'server-20' }])).statusCode, 200);
+  assert.equal((await upload(second, 'newer-switch', new Date(Date.parse(observedAt) + 1000).toISOString(), [])).statusCode, 200);
+  const topology = (await app.inject({ method: 'GET', url: '/api/topology/observed' })).json();
+  assert.equal(topology.total, 1);
+  assert.equal(topology.switches[0].systemName, 'newer-switch');
+  assert.equal(topology.linkTotal, 1);
+  assert.equal(topology.links[0].confidence, 'possible');
+  assert.equal(topology.links[0].localPort, 'ifIndex 7');
+  assert.equal(topology.links[0].remoteName, 'server-20');
 });
 
 test('SNMP and LLDP names reach devices while a display name override survives rescans', async () => {

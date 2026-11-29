@@ -9,7 +9,8 @@ const resources: Array<{ app: FastifyInstance; db: PatchnestDatabase }> = [];
 async function fixture() {
   const db = openDatabase(':memory:');
   const app = await buildServer({
-    db, adminToken: 'test-admin', credentialKey: 'test-credential-key-is-at-least-thirty-two-bytes',
+    db, adminToken: 'test-admin', bootstrapKey: 'test-bootstrap',
+    credentialKey: 'test-credential-key-is-at-least-thirty-two-bytes',
     publicOrigin: 'https://localhost:4100', serveWeb: false,
   });
   resources.push({ app, db });
@@ -65,6 +66,27 @@ test('local setup replaces the administrator token with a revocable browser sess
   const logout = await app.inject({ method: 'POST', url: '/api/auth/logout', headers: { cookie: session, origin: 'https://localhost:4100' } });
   assert.equal(logout.statusCode, 200);
   assert.equal((await app.inject({ method: 'GET', url: '/api/summary', headers: { cookie: session } })).statusCode, 401);
+});
+
+test('agent activity accepts the enrolled token after browser account setup', async () => {
+  const { app } = await fixture();
+  const setup = await app.inject({ method: 'POST', url: '/api/auth/local/setup',
+    headers: { authorization: 'Bearer test-admin' },
+    payload: { username: 'admin', password: 'a-long-private-password' } });
+  assert.equal(setup.statusCode, 201, setup.body);
+  const session = cookie(setup, 'patchnest_session');
+  const registered = await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' },
+    payload: { name: 'probe', hostname: 'probe-1', platform: 'windows' } });
+  assert.equal(registered.statusCode, 201, registered.body);
+  const { agentId, token } = registered.json();
+  const path = `/api/agents/${agentId}/events`;
+  assert.equal((await app.inject({ method: 'POST', url: path, headers: { authorization: `Bearer ${token}` },
+    payload: { events: [{ at: new Date().toISOString(), level: 'info', code: 'scan_started', message: 'Scan started.' }] } })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'GET', url: path })).statusCode, 401);
+  const events = await app.inject({ method: 'GET', url: path, headers: { cookie: session } });
+  assert.equal(events.statusCode, 200);
+  assert.equal(events.json().items[0].code, 'scan_started');
 });
 
 test('local account settings update profile and rotate password without losing the current session', async () => {
