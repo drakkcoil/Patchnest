@@ -1100,6 +1100,9 @@ body {
 .rack-tray-empty { margin: 0; padding: 14px 10px; border: 1px dashed #3c5450; border-radius: 10px; color: #9fb4aa; font-size: 11px; line-height: 1.5; }
 .rack-library-add { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; min-height: 37px; margin-top: 11px; border: 1px dashed #5a7867; border-radius: 9px; background: #1d342e; color: #c9edb6; font-size: 11px; font-weight: 750; }
 .rack-library-add:hover { background: #2d4a39; }
+.rack-library-add-actions { display: grid; gap: 7px; }
+.rack-library-add.secondary { min-height: 32px; margin-top: 0; border-color: #3d5a52; background: transparent; color: #a8c4b4; }
+.rack-library-add.secondary:hover { background: #233a32; color: #e7f4e8; }
 
 .rack-editor { background: radial-gradient(circle at 80% -8%, #73b48026, transparent 32%), #17272b; }
 .rack-editor-head { display: flex; align-items: start; justify-content: space-between; gap: 12px; padding: 20px 22px 15px; }
@@ -1143,6 +1146,17 @@ body {
 .rack-face-pattern.drives i { width: 16px; height: 23px; border: 1px solid #89aaa0; border-radius: 3px; background: linear-gradient(90deg, #172b2e, #345358 80%, #1b3438); }
 .rack-face-pattern.power i { width: 17px; height: 10px; border-radius: 2px; background: #659e84; box-shadow: inset 0 2px #b4dfa9; }
 .rack-face-pattern.vents i { width: 3px; height: 17px; background: #8eb1a6; }
+.rack-face-pattern.cable-loops i { width: 12px; height: 14px; border: 2px solid #a4d5ab; border-radius: 6px; box-shadow: inset 0 0 0 2px #254a43; }
+.rack-face-pattern.brush { gap: 2px; padding: 3px 5px; border: 1px solid #5e8275; border-radius: 3px; background: #172a2a; }
+.rack-face-pattern.brush i { width: 2px; height: 13px; background: #a5baa9; }
+.rack-face-pattern.blanking i { width: 92px; height: 15px; border: 1px solid #6d9689; border-radius: 3px; background: linear-gradient(#3c6259, #203c3b); box-shadow: inset 0 3px #779b8b, inset 0 -3px #152f2e; }
+.rack-face-pattern.shelf { display: grid; grid-template-columns: repeat(4, 10px); gap: 4px 8px; padding: 4px 9px; border: 1px solid #63877d; border-radius: 3px; background: #1a3537; }
+.rack-face-pattern.shelf i { width: 10px; height: 3px; border-radius: 2px; background: #90b2a1; }
+.rack-face-pattern.outlets i { width: 14px; height: 16px; border: 1px solid #b7c0a8; border-radius: 3px; background: #122423; box-shadow: inset 0 3px #687d65; }
+.rack-face-pattern.fans i { width: 19px; height: 19px; border: 2px solid #9cc4ae; border-radius: 50%; background: radial-gradient(circle, #a9d2b7 0 2px, #274742 3px 5px, #102728 6px); }
+.rack-face-pattern.drawer i { width: 76px; height: 17px; border: 1px solid #7f9e91; border-radius: 3px; background: linear-gradient(#32534e, #203b3a); box-shadow: inset 0 -3px #132d2d; }
+.rack-face-pattern.drawer i::after { content: ""; display: block; width: 22px; height: 3px; margin: 6px auto; border-radius: 2px; background: #c5d9c5; }
+.rack-face-pattern.console i { width: 72px; height: 25px; border: 3px solid #708e87; border-radius: 4px; background: linear-gradient(120deg, #152f38, #33616c); box-shadow: inset 0 0 0 2px #12292e; }
 .rack-face-end { display: grid; justify-items: center; gap: 3px; flex: none; width: 30px; }
 .rack-live-dot { width: 6px; height: 6px; border-radius: 50%; background: #7d928b; box-shadow: 0 0 0 3px #87988e25; }
 .rack-live-dot.online { background: #a9ed76; box-shadow: 0 0 0 3px #a9ed7633, 0 0 10px #a9ed76; }
@@ -1167,6 +1181,7 @@ body {
 .rack-inspector-heading span:not(.rack-inspector-icon) { display: block; margin-top: 5px; color: #9bb4a7; font-size: 11px; }
 .rack-inspector-status { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 18px; }
 .rack-inspector-status > span:last-child { color: #9ab5a4; font-size: 10px; }
+.rack-item-tag { display: inline-flex; align-items: center; min-height: 24px; padding: 4px 8px; border: 1px solid #5d8068; border-radius: 6px; color: #c8ecb5; background: #294435; font-size: 10px; font-weight: 750; }
 .rack-inspector-facts { display: grid; gap: 0; margin-top: 17px; border: 1px solid #35514b; border-radius: 10px; overflow: hidden; }
 .rack-inspector-facts > div { display: flex; justify-content: space-between; gap: 12px; padding: 10px 11px; border-top: 1px solid #35514b; font-size: 11px; }
 .rack-inspector-facts > div:first-child { border-top: 0; }
@@ -1214,4 +1229,51 @@ body {
 @media (max-width: 430px) {
   .rack-face-pattern { display: none !important; }
   .rack-editor-stats strong { font-size: 14px; }
+}
+
+/* Rack equipment catalog */
+.rack-equipment-modal { width: min(100%, 940px); max-height: 92vh; }
+.rack-equipment-modal .modal-head { padding: 24px 27px 21px; }
+.rack-equipment-modal .modal-head .eyebrow { margin: 0 0 7px; color: #b6e894; font-size: 10px; letter-spacing: .12em; }
+.rack-equipment-modal .modal-head h2 { font-size: 25px; letter-spacing: -.035em; }
+.rack-equipment-modal .modal-head p:not(.eyebrow) { font-size: 13px; }
+.rack-equipment-layout { display: grid; grid-template-columns: minmax(0, .95fr) minmax(350px, 1fr); min-height: 520px; }
+.rack-equipment-catalog { max-height: calc(92vh - 110px); overflow-y: auto; padding: 22px 17px 23px 22px; border-right: 1px solid #365049; background: radial-gradient(circle at 5% 0%, #3b6b4930, transparent 45%), #142523; scrollbar-color: #547760 #142523; }
+.rack-equipment-catalog > .eyebrow { margin: 0 0 13px 5px; color: #9bbc9d; font-size: 10px; letter-spacing: .12em; }
+.rack-equipment-preset-list { display: grid; gap: 7px; }
+.rack-equipment-preset { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 62px; padding: 9px 11px; border: 1px solid #36554e; border-radius: 11px; background: #1a302e; color: #e4f2e8; text-align: left; cursor: pointer; }
+.rack-equipment-preset:hover, .rack-equipment-preset:focus-visible { outline: none; border-color: #8fbd7c; background: #27453a; }
+.rack-equipment-preset.selected { border-color: #a9ed76; background: linear-gradient(110deg, #2e503d, #203b35); box-shadow: inset 3px 0 #b9ec8e; }
+.rack-equipment-preset-icon { display: grid; place-items: center; width: 32px; height: 32px; flex: none; border: 1px solid #5d8868; border-radius: 8px; color: #c4eda9; background: #31513e; }
+.rack-equipment-preset > span:nth-child(2) { min-width: 0; flex: 1; }
+.rack-equipment-preset strong, .rack-equipment-preset small { display: block; }
+.rack-equipment-preset strong { font-size: 12px; }
+.rack-equipment-preset small { overflow: hidden; margin-top: 3px; color: #9ab5a4; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.rack-equipment-preset-face { display: grid; place-items: center; width: 96px; height: 31px; flex: none; overflow: hidden; border: 2px solid #54766a; border-radius: 5px; background: #1b3535; }
+.rack-equipment-preset-face .rack-face-pattern { transform: scale(.8); }
+.rack-equipment-config { min-width: 0; padding: 24px 26px 23px; }
+.rack-equipment-selected { display: flex; align-items: center; gap: 12px; margin-bottom: 22px; padding: 14px; border: 1px solid #567662; border-radius: 12px; background: linear-gradient(120deg, #2a4937, #1d3533); }
+.rack-equipment-selected > span { display: grid; place-items: center; width: 43px; height: 43px; flex: none; border: 1px solid #6b9a71; border-radius: 10px; color: #c8f0ad; background: #365844; }
+.rack-equipment-selected > div { min-width: 0; }
+.rack-equipment-selected .eyebrow { margin: 0 0 3px; color: #a9cc9c; font-size: 9px; }
+.rack-equipment-selected strong { display: block; color: #eef9e9; font-size: 15px; }
+.rack-equipment-selected small { display: block; margin-top: 3px; color: #abc8af; font-size: 11px; }
+.rack-equipment-config .form-grid { gap: 14px; }
+.rack-equipment-form-foot > p { margin: 16px 0 0; color: #96afa4; font-size: 11px; line-height: 1.5; }
+.rack-equipment-error { margin-top: 12px; padding: 10px 12px; border: 1px solid #aa695d; border-radius: 8px; background: #4b302d; color: #ffe0d7; font-size: 12px; line-height: 1.45; }
+.rack-equipment-config .form-actions { margin-top: 18px; padding-top: 17px; }
+.rack-equipment-device-link { display: inline-flex; align-items: center; gap: 5px; margin-top: 17px; padding: 3px 0; border: 0; background: transparent; color: #b9e999; font-size: 11px; font-weight: 700; text-align: left; }
+.rack-equipment-device-link:hover { color: #efffe2; }
+@media (max-width: 760px) {
+  .rack-equipment-layout { display: block; }
+  .rack-equipment-catalog { max-height: 235px; padding: 17px; border-right: 0; border-bottom: 1px solid #365049; }
+  .rack-equipment-config { padding: 20px; }
+  .rack-equipment-modal .modal-head { padding: 20px; }
+}
+@media (max-width: 520px) {
+  .rack-equipment-preset-face { display: none; }
+  .rack-equipment-modal .form-grid { grid-template-columns: 1fr; }
+  .rack-equipment-modal .field.full { grid-column: auto; }
+  .rack-equipment-config .form-actions { flex-direction: column-reverse; }
+  .rack-equipment-config .form-actions button { width: 100%; }
 }

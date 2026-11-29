@@ -68,6 +68,22 @@ const dateAgo = (raw) => {
   if (diff < 86400000) return `${Math.floor(diff / 3600000)} hr ago`;
   return `${Math.floor(diff / 86400000)} d ago`;
 };
+const rackEquipmentPresets = [
+  { key: "cable-manager-1u", label: "Cable manager · 1U", name: "Horizontal cable manager", type: "cable manager", heightU: 1, icon: "cable", description: "Guide patch cords across the rack." },
+  { key: "cable-manager-2u", label: "Cable manager · 2U", name: "Horizontal cable manager", type: "cable manager", heightU: 2, icon: "cable", description: "Extra room for dense cable runs." },
+  { key: "brush-panel", label: "Brush panel", name: "Brush panel", type: "brush panel", heightU: 1, icon: "cable", description: "Pass cables through a tidy opening." },
+  { key: "blanking-panel", label: "Blanking panel", name: "Blanking panel", type: "blanking panel", heightU: 1, icon: "rack", description: "Fill an unused unit for airflow." },
+  { key: "rack-shelf", label: "Fixed shelf", name: "Fixed rack shelf", type: "rack shelf", heightU: 2, icon: "rack", description: "Support loose or non-rackmount gear." },
+  { key: "patch-panel", label: "Patch panel", name: "Patch panel", type: "patch panel", heightU: 1, icon: "switch", description: "Document structured cabling." },
+  { key: "rackmount-pdu", label: "Horizontal PDU · 1U", name: "Horizontal rackmount PDU", type: "rackmount PDU", heightU: 1, icon: "bolt", description: "A rackmount power strip." },
+  { key: "ups", label: "UPS", name: "Rackmount UPS", type: "UPS", heightU: 2, icon: "bolt", description: "Reserve space for protected power." },
+  { key: "fan-panel", label: "Fan panel", name: "Rack fan panel", type: "fan panel", heightU: 1, icon: "activity", description: "Add ventilation equipment." },
+  { key: "rack-drawer", label: "Rack drawer", name: "Rack drawer", type: "rack drawer", heightU: 2, icon: "rack", description: "Store tools and small parts." },
+  { key: "kvm-console", label: "KVM console", name: "Rack KVM console", type: "KVM console", heightU: 1, icon: "devices", description: "Map a slide-out local console." },
+  { key: "custom", label: "Custom rack item", name: "Custom rack item", type: "rack accessory", heightU: 1, icon: "cube", description: "Name and size anything else." },
+];
+const passiveRackTypes = new Set(["cable manager", "brush panel", "blanking panel", "rack shelf", "patch panel", "rackmount pdu", "fan panel", "rack drawer", "rack accessory"]);
+const isPassiveRackItem = (device) => passiveRackTypes.has(deviceType(device));
 const demoData = () => {
   const now = Date.now();
   const racks = [
@@ -221,6 +237,20 @@ const demoData = () => {
       ports: [],
       services: [],
       notes: "Protected power for core equipment",
+    },
+    {
+      id: "d9",
+      name: "Horizontal cable manager",
+      type: "cable manager",
+      status: "unknown",
+      rackId: "r1",
+      rackUnit: 21,
+      rackHeightU: 1,
+      powerDrawWatts: 0,
+      source: "demo",
+      ports: [],
+      services: [],
+      notes: "Routes patch cords below the patch panel",
     },
     {
       id: "d6",
@@ -663,6 +693,9 @@ function status(s) {
   const key = ["online", "offline"].includes(s) ? s : "unknown";
   return `<span class="status ${key}"><i class="status-dot"></i>${statusLabel(key)}</span>`;
 }
+function deviceStatus(d) {
+  return isPassiveRackItem(d) ? `<span class="rack-item-tag">Rack item</span>` : status(d.status);
+}
 function deviceName(d) {
   return d?.name || d?.hostname || d?.ip || "Unnamed device";
 }
@@ -671,6 +704,10 @@ function deviceType(d) {
 }
 function deviceIcon(d) {
   const t = deviceType(d);
+  if (t === "cable manager" || t === "brush panel") return "cable";
+  if (t === "ups" || t === "rackmount pdu") return "bolt";
+  if (t === "patch panel") return "switch";
+  if (["blanking panel", "rack shelf", "fan panel", "rack drawer", "rack accessory"].includes(t)) return "rack";
   return ["server", "switch", "router", "storage"].includes(t) ? t : "devices";
 }
 function deviceLabel(d) {
@@ -770,7 +807,7 @@ function renderOverview() {
   const recent = [...devices]
     .sort((a, b) => new Date(b.lastSeenAt || 0) - new Date(a.lastSeenAt || 0))
     .slice(0, 5);
-  return `${pageHeader("Workspace overview", site ? `${site.name}, at a glance.` : "Know every connection.", site ? `Racks, devices and discovery from ${site.name}.` : "A clear view of your racks, network inventory and local discovery.", `<button class="btn quiet" data-action="export">${svg("download")}Export JSON</button><button class="btn primary" data-action="new-device">${svg("plus")}Add device</button>`)}<div class="grid stat-grid">${statCard("Devices", summary.devices.total, `<em>${n(online)} online</em> across your network`, "devices")}${statCard("Racks", summary.racks.total, `${n(summary.racks.occupiedUnits)} of ${n(summary.racks.totalUnits)} units occupied`, "rack")}${statCard("Connections", summary.cables.total, `${n(vlans.length)} VLANs documented`, "cable")}${statCard("Discovery agents", summary.agents.total, `<em>${n(summary.agents.online)} reporting</em> recently`, "agent")}</div><div class="grid dashboard-grid"><div class="stack"><section class="hero-card"><div class="hero-content"><p class="eyebrow">YOUR INFRASTRUCTURE, IN FOCUS</p><h2>Everything has<br>a place in the nest.</h2><p>Document physical gear and network details in one workspace, then let a local agent keep discovery fresh.</p><button class="btn" data-page="racks">Explore racks</button></div><div class="hero-illustration" aria-hidden="true"><i></i><i></i><i></i><i></i></div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">Device inventory</h2><p class="panel-subtitle">Recently seen and manually documented gear</p></div><button class="panel-link" data-page="devices">View all</button></div>${recent.length ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>IP address</th><th>Status</th><th>Placement</th></tr></thead><tbody>${recent.map((d) => `<tr data-device="${esc(d.id)}"><td>${deviceLabel(d)}</td><td class="mono">${esc(d.ip || "—")}</td><td>${status(d.status)}</td><td>${esc(rackName(d.rackId))}</td></tr>`).join("")}</tbody></table></div>` : empty("No devices yet", "Add one manually or install an agent to discover your network.", `<button class="btn primary" data-action="new-device">Add device</button>`, "devices")}</section></div><div class="stack"><section class="panel"><div class="panel-header"><div><h2 class="panel-title">${esc(featured?.name || "Rack overview")}</h2><p class="panel-subtitle">${featured ? `${esc(featured.siteName || featured.site || "Site")} · ${n(featured.heightU)}U elevation` : "Your physical layout at a glance"}</p></div><button class="panel-link" data-page="racks">Open rack</button></div><div class="panel-body">${featured ? renderMiniRack(featured) : empty("No racks yet", "Create a rack to map where your devices live.", `<button class="btn" data-action="new-rack">Create rack</button>`, "rack")}</div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">Discovery activity</h2><p class="panel-subtitle">Signals from your local network</p></div><button class="panel-link" data-page="agents">Agents</button></div><div class="activity-list">${
+  return `${pageHeader("Workspace overview", site ? `${site.name}, at a glance.` : "Know every connection.", site ? `Racks, devices and discovery from ${site.name}.` : "A clear view of your racks, network inventory and local discovery.", `<button class="btn quiet" data-action="export">${svg("download")}Export JSON</button><button class="btn primary" data-action="new-device">${svg("plus")}Add device</button>`)}<div class="grid stat-grid">${statCard("Devices", summary.devices.total, `<em>${n(online)} online</em> across your network`, "devices")}${statCard("Racks", summary.racks.total, `${n(summary.racks.occupiedUnits)} of ${n(summary.racks.totalUnits)} units occupied`, "rack")}${statCard("Connections", summary.cables.total, `${n(vlans.length)} VLANs documented`, "cable")}${statCard("Discovery agents", summary.agents.total, `<em>${n(summary.agents.online)} reporting</em> recently`, "agent")}</div><div class="grid dashboard-grid"><div class="stack"><section class="hero-card"><div class="hero-content"><p class="eyebrow">YOUR INFRASTRUCTURE, IN FOCUS</p><h2>Everything has<br>a place in the nest.</h2><p>Document physical gear and network details in one workspace, then let a local agent keep discovery fresh.</p><button class="btn" data-page="racks">Explore racks</button></div><div class="hero-illustration" aria-hidden="true"><i></i><i></i><i></i><i></i></div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">Device inventory</h2><p class="panel-subtitle">Recently seen and manually documented gear</p></div><button class="panel-link" data-page="devices">View all</button></div>${recent.length ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>IP address</th><th>Status</th><th>Placement</th></tr></thead><tbody>${recent.map((d) => `<tr data-device="${esc(d.id)}"><td>${deviceLabel(d)}</td><td class="mono">${esc(d.ip || "—")}</td><td>${deviceStatus(d)}</td><td>${esc(rackName(d.rackId))}</td></tr>`).join("")}</tbody></table></div>` : empty("No devices yet", "Add one manually or install an agent to discover your network.", `<button class="btn primary" data-action="new-device">Add device</button>`, "devices")}</section></div><div class="stack"><section class="panel"><div class="panel-header"><div><h2 class="panel-title">${esc(featured?.name || "Rack overview")}</h2><p class="panel-subtitle">${featured ? `${esc(featured.siteName || featured.site || "Site")} · ${n(featured.heightU)}U elevation` : "Your physical layout at a glance"}</p></div><button class="panel-link" data-page="racks">Open rack</button></div><div class="panel-body">${featured ? renderMiniRack(featured) : empty("No racks yet", "Create a rack to map where your devices live.", `<button class="btn" data-action="new-rack">Create rack</button>`, "rack")}</div></section><section class="panel"><div class="panel-header"><div><h2 class="panel-title">Discovery activity</h2><p class="panel-subtitle">Signals from your local network</p></div><button class="panel-link" data-page="agents">Agents</button></div><div class="activity-list">${
     agents.length
       ? agents
           .slice(0, 3)
@@ -802,6 +839,14 @@ function rackConnections(device) {
 }
 function rackFacePattern(device) {
   const type = deviceType(device);
+  if (type === "cable manager") return `<span class="rack-face-pattern cable-loops" aria-hidden="true">${Array.from({ length: 6 }, () => "<i></i>").join("")}</span>`;
+  if (type === "brush panel") return `<span class="rack-face-pattern brush" aria-hidden="true">${Array.from({ length: 18 }, () => "<i></i>").join("")}</span>`;
+  if (type === "blanking panel") return `<span class="rack-face-pattern blanking" aria-hidden="true"><i></i></span>`;
+  if (type === "rack shelf") return `<span class="rack-face-pattern shelf" aria-hidden="true">${Array.from({ length: 8 }, () => "<i></i>").join("")}</span>`;
+  if (type === "rackmount pdu") return `<span class="rack-face-pattern outlets" aria-hidden="true">${Array.from({ length: 5 }, () => "<i></i>").join("")}</span>`;
+  if (type === "fan panel") return `<span class="rack-face-pattern fans" aria-hidden="true"><i></i><i></i><i></i></span>`;
+  if (type === "rack drawer") return `<span class="rack-face-pattern drawer" aria-hidden="true"><i></i></span>`;
+  if (type === "kvm console") return `<span class="rack-face-pattern console" aria-hidden="true"><i></i></span>`;
   if (["switch", "router", "firewall", "patch panel"].includes(type))
     return `<span class="rack-face-pattern jacks" aria-hidden="true">${Array.from({ length: type === "patch panel" ? 12 : 10 }, () => "<i></i>").join("")}</span>`;
   if (["server", "storage"].includes(type))
@@ -810,7 +855,7 @@ function rackFacePattern(device) {
   return `<span class="rack-face-pattern vents" aria-hidden="true">${Array.from({ length: 6 }, () => "<i></i>").join("")}</span>`;
 }
 function rackFace(device, linkCount) {
-  return `<span class="rack-face-icon">${svg(deviceIcon(device), 16)}</span><span class="rack-face-copy"><strong>${esc(deviceName(device))}</strong><small>${esc(device.model || device.vendor || device.type || "Device")}</small></span>${rackFacePattern(device)}<span class="rack-face-end"><i class="rack-live-dot ${device.status === "online" ? "online" : device.status === "offline" ? "offline" : ""}"></i>${linkCount ? `<small>${n(linkCount)} ${linkCount === 1 ? "link" : "links"}</small>` : ""}</span>`;
+  return `<span class="rack-face-icon">${svg(deviceIcon(device), 16)}</span><span class="rack-face-copy"><strong>${esc(deviceName(device))}</strong><small>${esc(device.model || device.vendor || device.type || "Device")}</small></span>${rackFacePattern(device)}${!isPassiveRackItem(device) || linkCount ? `<span class="rack-face-end">${isPassiveRackItem(device) ? "" : `<i class="rack-live-dot ${device.status === "online" ? "online" : device.status === "offline" ? "offline" : ""}"></i>`}${linkCount ? `<small>${n(linkCount)} ${linkCount === 1 ? "link" : "links"}</small>` : ""}</span>` : ""}`;
 }
 function rackWireOverlay(rack, devices) {
   const byDevice = new Map(devices.map((d) => [String(d.id), d]));
@@ -833,7 +878,7 @@ function rackStudioRows(rack, mounted, selected, placing) {
     const top = device && !relocating && unit === Number(device.rackUnit) + Number(device.rackHeightU || 1) - 1;
     const face = top ? `<button class="rack-mounted ${selected?.id === device.id ? "selected" : ""}" style="--rack-span:${Number(device.rackHeightU || 1)}" data-rack-inspect="${esc(device.id)}" data-rack-draggable="${esc(device.id)}" draggable="true" aria-label="Inspect ${esc(deviceName(device))} at unit ${device.rackUnit}">${rackFace(device, rackConnections(device).length)}</button>`
       : device && !relocating ? `<span class="rack-occupied-continuation" aria-hidden="true"></span>`
-        : `<button class="rack-open-unit ${placing ? "placing" : ""} ${relocating ? "relocating" : ""}" data-action="rack-slot" data-rack-id="${esc(rack.id)}" data-rack-drop-unit="${unit}" aria-label="${placing ? `Place ${esc(deviceName(placing))}` : "Add a device"} at unit ${unit}"><span>${relocating ? "Current position · move here" : placing ? "Place here" : "Available"}</span>${svg("plus", 14)}</button>`;
+        : `<button class="rack-open-unit ${placing ? "placing" : ""} ${relocating ? "relocating" : ""}" data-action="rack-slot" data-rack-id="${esc(rack.id)}" data-rack-drop-unit="${unit}" aria-label="${placing ? `Place ${esc(deviceName(placing))}` : "Add equipment"} at unit ${unit}"><span>${relocating ? "Current position · move here" : placing ? "Place here" : "Available"}</span>${svg("plus", 14)}</button>`;
     return `<div class="rack-visual-unit"><span class="rack-unit-index">${unit}</span>${face}<span class="rack-unit-rail" aria-hidden="true"><i></i><i></i></span></div>`;
   }).join("");
 }
@@ -842,8 +887,12 @@ function rackStudioInspector(rack, selected, used, draw) {
   const power = Number(rack.powerCapacityWatts || 0);
   const occupancy = Math.min(100, Math.round(used / Math.max(1, height) * 100));
   const connections = selected ? rackConnections(selected) : [];
+  const canCableEndpoint = selected && (!isPassiveRackItem(selected) || ["patch panel", "rackmount pdu"].includes(deviceType(selected)));
+  const facts = selected ? isPassiveRackItem(selected)
+    ? `<div class="rack-inspector-facts"><div><span>Type</span><strong>${esc(selected.type || "Rack item")}</strong></div><div><span>Height</span><strong>${n(selected.rackHeightU || 1)}U</strong></div><div><span>Power draw</span><strong>${n(selected.powerDrawWatts || 0)} W</strong></div></div>`
+    : `<div class="rack-inspector-facts"><div><span>Model</span><strong>${esc([selected.vendor, selected.model].filter(Boolean).join(" ") || "Not recorded")}</strong></div><div><span>IP address</span><strong>${esc(selected.ip || "Not recorded")}</strong></div><div><span>Power draw</span><strong>${n(selected.powerDrawWatts || 0)} W</strong></div></div>` : "";
   const linkList = connections.length ? connections.map(({ cable, port, peerPort, peer }) => `<button class="rack-inspector-link" data-action="edit-cable" data-id="${esc(cable.id)}"><span class="rack-link-line"></span><span><strong>${esc(port || "Port not labeled")} <span aria-hidden="true">→</span> ${esc(peer)}</strong><small>${esc(peerPort || "Port not labeled")} · ${esc(cable.label || cable.type || "Cable")}</small></span>${svg("chevron", 15)}</button>`).join("") : `<p class="rack-inspector-muted">No documented cables for this device yet.</p>`;
-  const devicePanel = selected ? `<div class="rack-inspector-heading"><span class="rack-inspector-icon">${svg(deviceIcon(selected), 21)}</span><div><p class="eyebrow">DEVICE INSPECTOR</p><h2>${esc(deviceName(selected))}</h2><span>${esc(selected.type || "Device")} · ${selected.rackId === rack.id && Number(selected.rackUnit) > 0 ? `U${selected.rackUnit}–${Number(selected.rackUnit) + Number(selected.rackHeightU || 1) - 1}` : "Unplaced"}</span></div></div><div class="rack-inspector-status">${status(selected.status)}<span>${n(selected.rackHeightU || 1)}U footprint</span></div><div class="rack-inspector-facts"><div><span>Model</span><strong>${esc([selected.vendor, selected.model].filter(Boolean).join(" ") || "Not recorded")}</strong></div><div><span>IP address</span><strong>${esc(selected.ip || "Not recorded")}</strong></div><div><span>Power draw</span><strong>${n(selected.powerDrawWatts || 0)} W</strong></div></div><div class="rack-inspector-section-head"><div><p class="eyebrow">DOCUMENTED LINKS</p><strong>${n(connections.length)} ${connections.length === 1 ? "connection" : "connections"}</strong></div><button class="rack-inspector-add" data-action="rack-new-cable" data-id="${esc(selected.id)}" aria-label="Add cable for ${esc(deviceName(selected))}">${svg("plus", 16)}</button></div><div class="rack-inspector-links">${linkList}</div><div class="rack-inspector-actions"><button class="btn primary" data-action="edit-device" data-id="${esc(selected.id)}">${svg("edit", 16)}Edit device</button><button class="btn quiet" data-action="rack-start-place" data-id="${esc(selected.id)}">${svg("location", 16)}${selected.rackId === rack.id && Number(selected.rackUnit) > 0 ? "Move" : "Place"}</button>${selected.rackId === rack.id && Number(selected.rackUnit) > 0 ? `<button class="btn quiet" data-action="rack-unplace-device" data-id="${esc(selected.id)}">Unrack</button>` : ""}</div>` : `<div class="rack-inspector-blank">${svg("devices", 28)}<h2>Choose a device</h2><p>Select equipment in the rack, or add something to an open unit.</p></div>`;
+  const devicePanel = selected ? `<div class="rack-inspector-heading"><span class="rack-inspector-icon">${svg(deviceIcon(selected), 21)}</span><div><p class="eyebrow">${isPassiveRackItem(selected) ? "RACK EQUIPMENT" : "DEVICE INSPECTOR"}</p><h2>${esc(deviceName(selected))}</h2><span>${esc(selected.type || "Device")} · ${selected.rackId === rack.id && Number(selected.rackUnit) > 0 ? `U${selected.rackUnit}–${Number(selected.rackUnit) + Number(selected.rackHeightU || 1) - 1}` : "Unplaced"}</span></div></div><div class="rack-inspector-status">${isPassiveRackItem(selected) ? `<span class="rack-item-tag">Rack item</span>` : status(selected.status)}<span>${n(selected.rackHeightU || 1)}U footprint</span></div>${facts}<div class="rack-inspector-section-head"><div><p class="eyebrow">DOCUMENTED LINKS</p><strong>${n(connections.length)} ${connections.length === 1 ? "connection" : "connections"}</strong></div>${canCableEndpoint ? `<button class="rack-inspector-add" data-action="rack-new-cable" data-id="${esc(selected.id)}" aria-label="Add cable for ${esc(deviceName(selected))}">${svg("plus", 16)}</button>` : ""}</div><div class="rack-inspector-links">${linkList}</div><div class="rack-inspector-actions"><button class="btn primary" data-action="edit-device" data-id="${esc(selected.id)}">${svg("edit", 16)}${isPassiveRackItem(selected) ? "Edit item" : "Edit device"}</button><button class="btn quiet" data-action="rack-start-place" data-id="${esc(selected.id)}">${svg("location", 16)}${selected.rackId === rack.id && Number(selected.rackUnit) > 0 ? "Move" : "Place"}</button>${selected.rackId === rack.id && Number(selected.rackUnit) > 0 ? `<button class="btn quiet" data-action="rack-unplace-device" data-id="${esc(selected.id)}">Unrack</button>` : ""}</div>` : `<div class="rack-inspector-blank">${svg("devices", 28)}<h2>Choose equipment</h2><p>Select equipment in the rack, or add something to an open unit.</p></div>`;
   return `<section class="panel rack-inspector">${devicePanel}<div class="rack-inspector-rack"><div class="rack-inspector-section-head"><div><p class="eyebrow">RACK CAPACITY</p><strong>${esc(rack.name)}</strong></div></div><div class="rack-capacity-line"><span>Used space</span><strong>${n(used)} / ${height}U</strong></div><div class="progress"><i style="width:${occupancy}%"></i></div><div class="rack-capacity-line"><span>Power draw</span><strong>${n(draw)}${power ? ` / ${n(power)}` : ""} W</strong></div><div class="progress ${power && draw / power > 0.8 ? "amber" : ""}"><i style="width:${power ? Math.min(100, Math.round(draw / power * 100)) : 0}%"></i></div><div class="rack-inspector-rack-actions"><button class="btn small quiet" data-action="edit-rack" data-id="${esc(rack.id)}">${svg("edit", 15)}Edit rack</button><button class="btn small quiet" data-action="delete-rack" data-id="${esc(rack.id)}">${svg("trash", 15)}Delete</button></div></div></section>`;
 }
 function renderRacks() {
@@ -868,10 +917,10 @@ function renderRacks() {
     const pct = Math.min(100, Math.round(occupied / Math.max(1, Number(r.heightU)) * 100));
     return `<button class="rack-library-item ${r.id === rack.id ? "selected" : ""}" data-rack="${esc(r.id)}" aria-current="${r.id === rack.id ? "true" : "false"}"><span class="rack-library-mark">${svg("rack", 17)}</span><span class="rack-library-name"><strong>${esc(r.name)}</strong><small>${esc([r.siteName || r.site, r.room].filter(Boolean).join(" · ") || `${r.heightU}U rack`)}</small></span><span class="rack-library-usage">${pct}%</span></button>`;
   }).join("");
-  const tray = ready.length ? ready.map((d) => `<article class="rack-tray-device" draggable="true" data-rack-draggable="${esc(d.id)}"><span class="rack-tray-icon">${svg(deviceIcon(d), 18)}</span><div><strong>${esc(deviceName(d))}</strong><small>${esc(d.type || "Device")} · ${n(d.rackHeightU || 1)}U</small></div><button class="rack-tray-place" data-action="rack-start-place" data-id="${esc(d.id)}" aria-label="Place ${esc(deviceName(d))} in ${esc(rack.name)}">Place ${svg("chevron", 14)}</button></article>`).join("") : `<p class="rack-tray-empty">Every device at this site has a rack position. Add a device to keep mapping.</p>`;
+  const tray = ready.length ? ready.map((d) => `<article class="rack-tray-device" draggable="true" data-rack-draggable="${esc(d.id)}"><span class="rack-tray-icon">${svg(deviceIcon(d), 18)}</span><div><strong>${esc(deviceName(d))}</strong><small>${esc(d.type || "Device")} · ${n(d.rackHeightU || 1)}U</small></div><button class="rack-tray-place" data-action="rack-start-place" data-id="${esc(d.id)}" aria-label="Place ${esc(deviceName(d))} in ${esc(rack.name)}">Place ${svg("chevron", 14)}</button></article>`).join("") : `<p class="rack-tray-empty">Every item at this site has a rack position. Add more equipment to keep mapping.</p>`;
   const cableCount = state.data.cables.filter((c) => mounted.some((d) => d.id === c.fromDeviceId || d.id === c.toDeviceId)).length;
-  const library = `<section class="panel rack-library"><div class="rack-library-top"><p class="eyebrow">YOUR RACKS</p><span>${n(racks.length)}</span></div><div class="rack-library-list">${rackList}</div><div class="rack-library-divider"></div><div class="rack-library-top"><p class="eyebrow">READY TO PLACE</p><span>${n(ready.length)}</span></div><p class="rack-library-help">Drag into an open unit, or choose Place and then a unit.</p><div class="rack-tray">${tray}</div><button class="rack-library-add" data-action="new-device" data-rack-id="${esc(rack.id)}">${svg("plus", 16)}Add a device</button></section>`;
-  const editor = `<section class="panel rack-editor"><div class="rack-editor-head"><div><p class="eyebrow">RACK ELEVATION</p><h2>${esc(rack.name)}</h2><p>${esc([rack.siteName || rack.site, rack.floor, rack.room].filter(Boolean).join(" / ") || "Location not set")}</p></div><span class="rack-editor-size">${height}U</span></div><div class="rack-editor-stats"><div><strong>${n(mounted.length)}</strong><span>devices</span></div><div><strong>${n(used)}<small> / ${height}U</small></strong><span>occupied</span></div><div><strong>${n(cableCount)}</strong><span>connections</span></div><div><strong>${occupancy}%</strong><span>capacity</span></div></div>${placing ? `<div class="rack-placement-banner"><span>${svg("location", 17)} Choose an open unit for ${esc(deviceName(placing))}.</span><button data-action="rack-cancel-place">Cancel</button></div>` : ""}<div class="rack-frame-scroll"><div class="rack-visual-frame"><div class="rack-visual-canvas">${rackStudioRows(rack, mounted, selected, placing)}${rackWireOverlay(rack, mounted)}</div></div></div><div class="rack-editor-foot"><span><i class="rack-legend-device"></i>Mounted</span><span><i class="rack-legend-empty"></i>Open unit</span><span><i class="rack-legend-cable"></i>In-rack cable</span><small>Faces are schematic. Curves show saved in-rack cables; cross-rack links appear in the inspector.</small></div></section>`;
+  const library = `<section class="panel rack-library"><div class="rack-library-top"><p class="eyebrow">YOUR RACKS</p><span>${n(racks.length)}</span></div><div class="rack-library-list">${rackList}</div><div class="rack-library-divider"></div><div class="rack-library-top"><p class="eyebrow">READY TO PLACE</p><span>${n(ready.length)}</span></div><p class="rack-library-help">Drag into an open unit, or choose Place and then a unit.</p><div class="rack-tray">${tray}</div><div class="rack-library-add-actions"><button class="rack-library-add" data-action="rack-add-equipment" data-rack-id="${esc(rack.id)}">${svg("plus", 16)}Add rack equipment</button><button class="rack-library-add secondary" data-action="new-device" data-rack-id="${esc(rack.id)}">Add network device</button></div></section>`;
+  const editor = `<section class="panel rack-editor"><div class="rack-editor-head"><div><p class="eyebrow">RACK ELEVATION</p><h2>${esc(rack.name)}</h2><p>${esc([rack.siteName || rack.site, rack.floor, rack.room].filter(Boolean).join(" / ") || "Location not set")}</p></div><span class="rack-editor-size">${height}U</span></div><div class="rack-editor-stats"><div><strong>${n(mounted.length)}</strong><span>rack items</span></div><div><strong>${n(used)}<small> / ${height}U</small></strong><span>occupied</span></div><div><strong>${n(cableCount)}</strong><span>connections</span></div><div><strong>${occupancy}%</strong><span>capacity</span></div></div>${placing ? `<div class="rack-placement-banner"><span>${svg("location", 17)} Choose an open unit for ${esc(deviceName(placing))}.</span><button data-action="rack-cancel-place">Cancel</button></div>` : ""}<div class="rack-frame-scroll"><div class="rack-visual-frame"><div class="rack-visual-canvas">${rackStudioRows(rack, mounted, selected, placing)}${rackWireOverlay(rack, mounted)}</div></div></div><div class="rack-editor-foot"><span><i class="rack-legend-device"></i>Mounted</span><span><i class="rack-legend-empty"></i>Open unit</span><span><i class="rack-legend-cable"></i>In-rack cable</span><small>Faces are schematic. Curves show saved in-rack cables; cross-rack links appear in the inspector.</small></div></section>`;
   return `${header}<div class="rack-workspace">${library}${editor}${rackStudioInspector(rack, selected, used, draw)}</div>`;
 }
 function renderRackKeepingScroll() {
@@ -976,7 +1025,7 @@ function renderDevices() {
     );
   });
   const selected = byId(state.selectedDeviceId, devices) || filtered[0];
-  return `${pageHeader("Asset inventory", "Devices", "Keep discovered hosts and physical equipment in one searchable inventory.", `<button class="btn primary" data-action="new-device">${svg("plus")}Add device</button>`)}<div class="toolbar"><div class="toolbar-left"><label class="search">${svg("search")}<input id="device-search" type="search" placeholder="Search devices, IPs, models…" value="${esc(state.search)}" aria-label="Search devices"></label><select id="device-filter" class="filter-select" aria-label="Filter status"><option value="all" ${state.filter === "all" ? "selected" : ""}>All statuses</option><option value="online" ${state.filter === "online" ? "selected" : ""}>Online</option><option value="offline" ${state.filter === "offline" ? "selected" : ""}>Offline</option><option value="unknown" ${state.filter === "unknown" ? "selected" : ""}>Unknown</option></select></div><div class="toolbar-right"><span class="muted" style="font-size:12px">${n(filtered.length)} of ${n(devices.length)} devices</span></div></div><div class="split"><section class="panel">${filtered.length ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>IP address</th><th>Status</th><th>Rack</th><th>Source</th></tr></thead><tbody>${filtered.map((d) => `<tr data-device="${esc(d.id)}"><td>${deviceLabel(d)}</td><td class="mono">${esc(d.ip || "—")}</td><td>${status(d.status)}</td><td>${esc(rackName(d.rackId))}</td><td><span class="tag ${d.source === "agent" ? "green" : ""}">${esc(d.source || "manual")}</span></td></tr>`).join("")}</tbody></table></div>` : empty("No matching devices", devices.length ? "Try another search or status filter." : "Add your first device manually or connect an agent.", `<button class="btn primary" data-action="new-device">Add device</button>`, "devices")}</section>${selected ? renderDeviceDetail(selected) : `<aside class="panel detail-panel">${empty("Select a device", "Its placement, network identity and notes will appear here.", "", "devices")}</aside>`}</div>`;
+  return `${pageHeader("Asset inventory", "Devices", "Keep discovered hosts and physical equipment in one searchable inventory.", `<button class="btn primary" data-action="new-device">${svg("plus")}Add device</button>`)}<div class="toolbar"><div class="toolbar-left"><label class="search">${svg("search")}<input id="device-search" type="search" placeholder="Search devices, IPs, models…" value="${esc(state.search)}" aria-label="Search devices"></label><select id="device-filter" class="filter-select" aria-label="Filter status"><option value="all" ${state.filter === "all" ? "selected" : ""}>All statuses</option><option value="online" ${state.filter === "online" ? "selected" : ""}>Online</option><option value="offline" ${state.filter === "offline" ? "selected" : ""}>Offline</option><option value="unknown" ${state.filter === "unknown" ? "selected" : ""}>Unknown</option></select></div><div class="toolbar-right"><span class="muted" style="font-size:12px">${n(filtered.length)} of ${n(devices.length)} devices</span></div></div><div class="split"><section class="panel">${filtered.length ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>IP address</th><th>Status</th><th>Rack</th><th>Source</th></tr></thead><tbody>${filtered.map((d) => `<tr data-device="${esc(d.id)}"><td>${deviceLabel(d)}</td><td class="mono">${esc(d.ip || "—")}</td><td>${deviceStatus(d)}</td><td>${esc(rackName(d.rackId))}</td><td><span class="tag ${d.source === "agent" ? "green" : ""}">${esc(d.source || "manual")}</span></td></tr>`).join("")}</tbody></table></div>` : empty("No matching devices", devices.length ? "Try another search or status filter." : "Add your first device manually or connect an agent.", `<button class="btn primary" data-action="new-device">Add device</button>`, "devices")}</section>${selected ? renderDeviceDetail(selected) : `<aside class="panel detail-panel">${empty("Select a device", "Its placement, network identity and notes will appear here.", "", "devices")}</aside>`}</div>`;
 }
 function renderDeviceDetail(d) {
   const logs = (state.data.serviceLogs || [])
@@ -993,7 +1042,7 @@ function renderDeviceDetail(d) {
         )
         .join("")
     : '<p class="sub">No service notes yet.</p>';
-  return `<aside class="panel detail-panel"><div class="detail-top"><span class="detail-avatar">${svg(deviceIcon(d))}</span>${status(d.status)}</div><h3>${esc(deviceName(d))}</h3><p class="sub">${esc([d.vendor, d.model].filter(Boolean).join(" · ") || d.type || "Device")}</p><div class="detail-heading">Documented identity</div><div class="detail-grid"><div><label>IP address</label><span class="mono">${esc(d.ip || "—")}</span></div><div><label>MAC address</label><span class="mono">${esc(d.mac || "—")}</span></div><div><label>Hostname</label><span>${esc(d.hostname || "—")}</span></div><div><label>Last observed</label><span>${esc(dateAgo(d.lastSeenAt))}</span></div></div>${observed}<div class="detail-divider"></div><div class="detail-heading">Physical details</div><div class="detail-grid"><div><label>Rack</label><span>${esc(rackName(d.rackId))}</span></div><div><label>Rack position</label><span>${d.rackUnit ? `U${esc(d.rackUnit)} · ${esc(d.rackHeightU || 1)}U` : "—"}</span></div><div><label>VLAN</label><span>${esc(d.vlanName || byId(d.vlanId, state.data.vlans)?.name || "—")}</span></div><div><label>Power draw</label><span>${d.powerDrawWatts ? `${n(d.powerDrawWatts)} W` : "—"}</span></div><div><label>Open ports</label><span>${Array.isArray(d.ports) && d.ports.length ? esc(d.ports.join(", ")) : "—"}</span></div><div><label>Observed by agent</label><span>${d.observedByAgent ? "Yes" : "No"}</span></div></div>${d.notes ? `<div class="detail-divider"></div><div class="detail-heading">Notes</div><p class="sub">${esc(d.notes)}</p>` : ""}<div class="detail-divider"></div><div class="detail-heading">Service history</div>${history}<div class="detail-actions"><button class="btn small quiet" data-action="new-log" data-id="${esc(d.id)}">${svg("plus")}Add note</button></div><div class="detail-actions"><button class="btn small" data-action="edit-device" data-id="${esc(d.id)}">${svg("edit")}Edit</button><button class="btn small quiet" data-action="delete-device" data-id="${esc(d.id)}">${svg("trash")}Delete</button></div></aside>`;
+  return `<aside class="panel detail-panel"><div class="detail-top"><span class="detail-avatar">${svg(deviceIcon(d))}</span>${deviceStatus(d)}</div><h3>${esc(deviceName(d))}</h3><p class="sub">${esc([d.vendor, d.model].filter(Boolean).join(" · ") || d.type || "Device")}</p><div class="detail-heading">Documented identity</div><div class="detail-grid"><div><label>IP address</label><span class="mono">${esc(d.ip || "—")}</span></div><div><label>MAC address</label><span class="mono">${esc(d.mac || "—")}</span></div><div><label>Hostname</label><span>${esc(d.hostname || "—")}</span></div><div><label>Last observed</label><span>${esc(dateAgo(d.lastSeenAt))}</span></div></div>${observed}<div class="detail-divider"></div><div class="detail-heading">Physical details</div><div class="detail-grid"><div><label>Rack</label><span>${esc(rackName(d.rackId))}</span></div><div><label>Rack position</label><span>${d.rackUnit ? `U${esc(d.rackUnit)} · ${esc(d.rackHeightU || 1)}U` : "—"}</span></div><div><label>VLAN</label><span>${esc(d.vlanName || byId(d.vlanId, state.data.vlans)?.name || "—")}</span></div><div><label>Power draw</label><span>${d.powerDrawWatts ? `${n(d.powerDrawWatts)} W` : "—"}</span></div><div><label>Open ports</label><span>${Array.isArray(d.ports) && d.ports.length ? esc(d.ports.join(", ")) : "—"}</span></div><div><label>Observed by agent</label><span>${d.observedByAgent ? "Yes" : "No"}</span></div></div>${d.notes ? `<div class="detail-divider"></div><div class="detail-heading">Notes</div><p class="sub">${esc(d.notes)}</p>` : ""}<div class="detail-divider"></div><div class="detail-heading">Service history</div>${history}<div class="detail-actions"><button class="btn small quiet" data-action="new-log" data-id="${esc(d.id)}">${svg("plus")}Add note</button></div><div class="detail-actions"><button class="btn small" data-action="edit-device" data-id="${esc(d.id)}">${svg("edit")}Edit</button><button class="btn small quiet" data-action="delete-device" data-id="${esc(d.id)}">${svg("trash")}Delete</button></div></aside>`;
 }
 function renderCables() {
   const cables = state.data.cables;
@@ -1205,8 +1254,33 @@ function renderInstallModal() {
   const wget = command ? `<div class="install-wget"><div><div><p class="eyebrow">LINUX VIA WGET</p><h3>Get the agent from a terminal</h3></div><button class="btn small quiet" data-action="copy-linux-wget">${svg("copy", 15)}Copy commands</button></div><pre class="code-block"><code>${esc(command)}</code></pre><small>These commands detect the CPU, download the matching binary and installer, verify both checksums, then prompt for the site key and allowed networks. No curl is needed.</small></div>` : "";
   return `<div class="modal-backdrop" data-action="close-modal"><section class="modal install-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">LOCAL DISCOVERY</p><h2 id="modal-title">Download an agent</h2><p>One small agent. Outbound HTTPS. You control the scan ranges.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body">${siteSection}<div class="install-modal-intro"><span>${svg("agent", 27)}</span><div><strong>Install inside the network you want to map</strong><p>The setup prompts for your Patchnest URL, site enrollment key, allowed IPv4 networks, scan interval, and automatic update preference. SNMP and switch protocols are configured here after enrollment.</p></div></div><div class="install-choice-grid"><div class="install-choice"><span class="install-choice-icon">${svg("devices", 23)}</span><p class="eyebrow">WINDOWS</p><h3>Guided setup</h3><p>Download the installer for the machine's architecture. Its wizard enrolls the agent and starts a Windows scheduled task.</p><div class="install-choice-actions">${windowsButtons}</div><small>Choose x64 for most PCs, or ARM64 for Windows on ARM.</small></div><div class="install-choice"><span class="install-choice-icon">${svg("server", 23)}</span><p class="eyebrow">LINUX</p><h3>Installer and binaries</h3><p>Download the installer script and run it with sudo. The raw binaries and checksum file are available for manual or offline installs.</p><div class="install-choice-actions">${linuxButtons}</div><small>For a guided systemd setup, use the script. Run <code>sudo ./install-linux.sh --reconfigure</code> later to change local settings.</small></div></div>${wget}<div class="install-modal-footer"><span>${svg("info", 17)}</span><p>${releaseNote} · Agents can receive verified updates from the web app when local updates are enabled.</p></div><div class="form-actions"><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Read the agent guide</a><button class="btn" data-action="close-modal">Done</button></div></div></section></div>`;
 }
+function renderRackEquipmentModal() {
+  const prefill = state.modal.prefill || {};
+  const existing = byId(state.modal.id, state.data.devices);
+  const rack = byId(prefill.rackId || existing?.rackId || state.selectedRackId, state.data.racks);
+  if (!rack) return "";
+  const preset = rackEquipmentPresets.find((item) => item.key === state.modal.presetKey) || rackEquipmentPresets[0];
+  const siteId = rack.siteId || existing?.siteId || prefill.siteId || activeSite()?.id || state.tenancy?.sites?.[0]?.id || "";
+  const unit = prefill.rackUnit ?? existing?.rackUnit ?? "";
+  const keepExisting = existing && !state.modal.presetChanged;
+  const itemType = keepExisting ? existing.type : preset.type;
+  const itemName = keepExisting ? existing.name : prefill.name ?? preset.name;
+  const itemHeight = keepExisting ? existing.rackHeightU : prefill.rackHeightU ?? preset.heightU;
+  const itemPower = keepExisting ? existing.powerDrawWatts : prefill.powerDrawWatts ?? 0;
+  const itemNotes = prefill.notes ?? existing?.notes ?? "";
+  const cards = rackEquipmentPresets.map((item) => `<button type="button" class="rack-equipment-preset ${item.key === preset.key ? "selected" : ""}" data-action="rack-choose-preset" data-preset="${item.key}" aria-pressed="${item.key === preset.key}"><span class="rack-equipment-preset-icon">${svg(item.icon, 19)}</span><span><strong>${esc(item.label)}</strong><small>${esc(item.description)}</small></span><span class="rack-equipment-preset-face">${rackFacePattern(item)}</span></button>`).join("");
+  return `<div class="modal-backdrop" data-action="close-modal"><section class="modal rack-equipment-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">RACK STUDIO</p><h2 id="modal-title">${existing ? "Edit rack item" : "Add rack equipment"}</h2><p>${existing ? "Update its rack position and details in" : "Choose a cabinet item, then name and size it for"} ${esc(rack.name)}.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="rack-equipment-layout"><div class="rack-equipment-catalog"><p class="eyebrow">COMMON RACK ITEMS</p><div class="rack-equipment-preset-list">${cards}</div></div><div class="rack-equipment-config"><div class="rack-equipment-selected"><span>${svg(preset.icon, 22)}</span><div><p class="eyebrow">SELECTED EQUIPMENT</p><strong>${esc(preset.label)}</strong><small>${esc(preset.description)}</small></div></div><form id="record-form" data-kind="device" data-rack-equipment="true" data-id="${esc(existing?.id || "")}"><input type="hidden" name="type" value="${esc(itemType)}"><input type="hidden" name="rackId" value="${esc(rack.id)}">${siteId ? `<input type="hidden" name="siteId" value="${esc(siteId)}">` : ""}<input type="hidden" name="status" value="${esc(existing?.status || "unknown")}"><div class="form-grid">${field("name", "Name", itemName, { required: true, placeholder: "Name this rack item" })}${field("rackUnit", "Bottom unit (U)", unit, { type: "number", required: true, min: 1, max: rack.heightU, hint: `Choose from U1 to U${rack.heightU}.` })}${field("rackHeightU", "Height (U)", itemHeight, { type: "number", required: true, min: 1, max: rack.heightU, hint: "Adjust to match your actual equipment." })}${field("powerDrawWatts", "Power draw (W)", itemPower, { type: "number", min: 0, hint: "Leave at 0 for passive equipment." })}${field("notes", "Notes", itemNotes, { type: "textarea", full: true, placeholder: "Optional mounting or cabling notes" })}</div><div class="rack-equipment-form-foot"><p>${unit ? `Starting at U${unit}.` : "Choose an open unit in the rack, or enter its number here."} Each item occupies its full U height.</p><div id="rack-equipment-error" class="rack-equipment-error" role="alert" hidden></div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">${existing ? "Save rack item" : "Place rack item"}</button></div></div></form><button type="button" class="rack-equipment-device-link" data-action="rack-add-network-device">${existing ? "Open the full device editor" : "Need a server or switch? Open the full device form"} ${svg("chevron", 14)}</button></div></div></section></div>`;
+}
+function rackEquipmentError(message) {
+  const error = document.getElementById("rack-equipment-error");
+  if (!error) return notify(message, true);
+  error.textContent = message;
+  error.hidden = false;
+  document.querySelector('#record-form [name="rackUnit"]')?.focus();
+}
 function renderModal() {
   const { kind, id, prefill = {} } = state.modal;
+  if (kind === "rack-equipment") return renderRackEquipmentModal();
   if (kind === "site-form") {
     const site = state.tenancy?.sites?.find((entry) => entry.id === id);
     return `<div class="modal-backdrop" data-action="close-modal"><section class="modal site-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">${site ? "SITE DETAILS" : "NEW LOCATION"}</p><h2 id="modal-title">${site ? "Edit site" : "Add a site"}</h2><p>Give this network location a clear name for inventory and agents.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><form id="site-form" data-id="${esc(id || "")}"><div class="form-grid">${field("name", "Site name", site?.name || "", { required: true, placeholder: "Toronto office" })}${field("location", "Location or address", site?.location || "", { placeholder: "Toronto, Ontario" })}</div><div class="form-actions">${site ? `<button type="button" class="btn danger" data-action="delete-site" data-id="${esc(site.id)}">Delete site</button>` : ""}<button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button class="btn primary" type="submit">${site ? "Save site" : "Create site"}</button></div></form></div></section></div>`;
@@ -1245,6 +1319,11 @@ function renderModal() {
   const recordSiteId = obj.siteId || activeSite()?.id || siteOptions[0]?.[0] || "";
   const cableSiteId = byId(obj.fromDeviceId, state.data.devices)?.siteId || activeSite()?.id || null;
   const siteField = siteOptions.length ? selectField("siteId", "Site", recordSiteId, siteOptions) : "";
+  const deviceTypes = [...new Set([
+    "server", "switch", "router", "storage", "firewall", "UPS", "patch panel", "access point", "other",
+    ...rackEquipmentPresets.map((preset) => preset.type),
+    ...(obj.type ? [obj.type] : []),
+  ])];
   let fields = "";
   if (kind === "rack")
     fields =
@@ -1279,17 +1358,7 @@ function renderModal() {
         "type",
         "Type",
         obj.type || "server",
-        [
-          "server",
-          "switch",
-          "router",
-          "storage",
-          "firewall",
-          "UPS",
-          "patch panel",
-          "access point",
-          "other",
-        ].map((v) => [v, v.charAt(0).toUpperCase() + v.slice(1)]),
+        deviceTypes.map((v) => [v, v.charAt(0).toUpperCase() + v.slice(1)]),
       ) +
       field("hostname", "Hostname", obj.hostname, {
         placeholder: "host.local",
@@ -1649,7 +1718,23 @@ async function submitRecord(form) {
   }
   if (kind === "device") {
     values.rackId = values.rackId || null;
-    values.vlanId = values.vlanId || null;
+    if (form.dataset.rackEquipment === "true" && id) delete values.vlanId;
+    else values.vlanId = values.vlanId || null;
+    if (form.dataset.rackEquipment === "true") {
+      const rack = byId(values.rackId, state.data.racks);
+      const unit = Number(values.rackUnit);
+      const height = Number(values.rackHeightU);
+      if (!rack || !Number.isInteger(unit) || !Number.isInteger(height) || unit < 1 || height < 1 || unit + height - 1 > Number(rack.heightU)) {
+        rackEquipmentError("Choose rack units that fit inside this rack.");
+        return;
+      }
+      if (state.data.devices.some((device) => device.id !== id && device.rackId === rack.id &&
+        Number(device.rackUnit) > 0 && Number(device.rackUnit) <= unit + height - 1 &&
+        Number(device.rackUnit) + Number(device.rackHeightU || 1) - 1 >= unit)) {
+        rackEquipmentError("Those rack units are occupied. Choose another position.");
+        return;
+      }
+    }
   }
   if (kind === "log") {
     values.deviceId = state.modal.prefill.deviceId;
@@ -1674,31 +1759,35 @@ async function submitRecord(form) {
         const existing = byId(id, state.data[key]);
         Object.assign(existing, values);
       } else {
+        const newId = crypto.randomUUID();
         state.data[key].push({
-          id: crypto.randomUUID(),
+          id: newId,
           ...values,
           source: "demo",
           createdAt: new Date().toISOString(),
         });
+        if (form.dataset.rackEquipment === "true") state.selectedDeviceId = newId;
       }
       recomputeDemo();
       state.modal = null;
       notify("Preview updated. Start the API to save permanent changes.");
     } else {
-      await api(`/api/${route}${id ? `/${encodeURIComponent(id)}` : ""}`, {
+      const saved = await api(`/api/${route}${id ? `/${encodeURIComponent(id)}` : ""}`, {
         method: id ? "PATCH" : "POST",
         body: JSON.stringify(values),
       });
+      if (form.dataset.rackEquipment === "true") state.selectedDeviceId = saved.id || null;
       state.modal = null;
       await loadAll(true);
       notify(
         id
           ? "Changes saved."
-          : `${kind === "log" ? "Service note" : kind.charAt(0).toUpperCase() + kind.slice(1)} added.`,
+          : form.dataset.rackEquipment === "true" ? "Rack equipment placed." : `${kind === "log" ? "Service note" : kind.charAt(0).toUpperCase() + kind.slice(1)} added.`,
       );
     }
   } catch (err) {
-    notify(err.message, true);
+    if (form.dataset.rackEquipment === "true") rackEquipmentError(err.message);
+    else notify(err.message, true);
   }
 }
 async function deleteRecord(kind, id) {
@@ -1910,11 +1999,71 @@ document.addEventListener("click", async (event) => {
     const rackId = actionEl.dataset.rackId;
     if (state.rackPlacingDeviceId) await placeDeviceInRack(state.rackPlacingDeviceId, rackId, unit);
     else {
-      state.modal = { kind: "device", prefill: { rackId, rackUnit: unit,
-        siteId: byId(rackId, state.data.racks)?.siteId || activeSite()?.id } };
+      state.modal = { kind: "rack-equipment", presetKey: rackEquipmentPresets[0].key,
+        prefill: { rackId, rackUnit: unit, siteId: byId(rackId, state.data.racks)?.siteId || activeSite()?.id } };
       render();
     }
     return;
+  }
+  if (action === "rack-add-equipment") {
+    const rackId = actionEl.dataset.rackId || state.selectedRackId;
+    if (!byId(rackId, state.data.racks)) return;
+    state.modal = { kind: "rack-equipment", presetKey: rackEquipmentPresets[0].key,
+      prefill: { rackId, siteId: byId(rackId, state.data.racks)?.siteId || activeSite()?.id } };
+    render();
+    return;
+  }
+  if (action === "rack-choose-preset") {
+    const preset = rackEquipmentPresets.find((item) => item.key === actionEl.dataset.preset);
+    if (!preset || state.modal?.kind !== "rack-equipment") return;
+    if (preset.key === state.modal.presetKey) return;
+    const catalogScroll = document.querySelector(".rack-equipment-catalog")?.scrollTop || 0;
+    const modalScroll = document.querySelector(".rack-equipment-modal")?.scrollTop || 0;
+    const currentPreset = rackEquipmentPresets.find((item) => item.key === state.modal.presetKey);
+    const existing = byId(state.modal.id, state.data.devices);
+    const form = document.getElementById("record-form");
+    const values = form ? Object.fromEntries(new FormData(form).entries()) : {};
+    state.modal.prefill = {
+      ...state.modal.prefill,
+      rackUnit: values.rackUnit || "",
+      notes: values.notes || "",
+      name: existing || values.name !== currentPreset?.name ? values.name : preset.name,
+      rackHeightU: existing || Number(values.rackHeightU) !== currentPreset?.heightU
+        ? values.rackHeightU : preset.heightU,
+      powerDrawWatts: values.powerDrawWatts || 0,
+    };
+    state.modal.presetKey = preset.key;
+    state.modal.presetChanged = true;
+    render();
+    document.querySelector(".rack-equipment-catalog")?.scrollTo(0, catalogScroll);
+    document.querySelector(".rack-equipment-modal")?.scrollTo(0, modalScroll);
+    [...document.querySelectorAll("[data-preset]")]
+      .find((button) => button.dataset.preset === preset.key)?.focus({ preventScroll: true });
+    return;
+  }
+  if (action === "rack-add-network-device") {
+    const form = document.getElementById("record-form");
+    const prefill = { ...(state.modal?.prefill || {}),
+      ...(form ? Object.fromEntries(new FormData(form).entries()) : {}) };
+    if (!state.modal?.id) {
+      const preset = rackEquipmentPresets.find((item) => item.key === state.modal?.presetKey);
+      if (prefill.name === preset?.name) prefill.name = "";
+      prefill.type = "server";
+    }
+    state.modal = { kind: "device", id: state.modal?.id, prefill };
+    render();
+    return;
+  }
+  if (action === "edit-device") {
+    const device = byId(actionEl.dataset.id, state.data.devices);
+    if (device && isPassiveRackItem(device) && device.rackId && Number(device.rackUnit) > 0) {
+      const typePresets = rackEquipmentPresets.filter((preset) => preset.type.toLowerCase() === deviceType(device));
+      const preset = typePresets.find((entry) => entry.heightU === Number(device.rackHeightU)) || typePresets[0] || rackEquipmentPresets.at(-1);
+      state.modal = { kind: "rack-equipment", id: device.id, presetKey: preset.key,
+        prefill: { rackId: device.rackId, rackUnit: device.rackUnit, siteId: device.siteId, notes: device.notes } };
+      render();
+      return;
+    }
   }
   if (action === "rack-start-place") {
     const device = byId(actionEl.dataset.id, state.data.devices);

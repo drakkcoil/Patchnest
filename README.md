@@ -8,7 +8,7 @@ It is an early, self-hosted product for homelabs and small infrastructure teams.
 
 ## What works today
 
-- **Rack studio:** Create sites, floors, rooms, and racks; place devices by rack unit in a visual rack elevation; see capacity, estimated power draw, and documented cable paths. The API prevents overlapping or out-of-range placements.
+- **Rack studio:** Create sites, floors, rooms, and racks; place devices and common rack accessories by rack unit in a visual elevation. Accessory presets include cable managers and can be named and sized before placement. See capacity, estimated power draw, and documented cable paths. The API prevents overlapping or out-of-range placements.
 - **Device inventory:** Track physical metadata, IP/MAC, VLAN, ports, status, notes, and service history. Search and filter devices in the web app.
 - **Cable paths:** Document the two devices and ports at each end of a labeled cable. Trace saved connections in an interactive diagram with port labels and cable details.
 - **Network plan:** Record VLAN IDs, subnets, gateways, sites, and notes.
@@ -19,7 +19,7 @@ It is an early, self-hosted product for homelabs and small infrastructure teams.
 - **Administrator sign-in:** Create the first local account with a one-time server token, then sign in with a password and an HttpOnly browser session. Add an authenticator app or passkeys from account settings. Microsoft Entra ID and LDAP are optional providers.
 - **Data portability:** Export the visible workspace as JSON. Sample records are clearly labeled as demo data.
 
-Switch discovery depends on device MIB support and read-only SNMP access. Neighbor reports and learned MAC entries are observations; they do not prove a physical cable path. Floor plans, QR labels, and automated reconciliation are future work.
+Switch discovery depends on device MIB support and read-only SNMP access. Neighbor reports and learned MAC entries are observations; they do not prove a physical cable path. Rack accessories are saved as inventory records and appear in Devices. They currently occupy at least 1U; vertical 0U accessories and shared shelf positions are not modeled. Floor plans, QR labels, and automated reconciliation are future work.
 
 ## Quick start
 
