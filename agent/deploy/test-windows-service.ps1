@@ -20,7 +20,7 @@ function Get-RecoveryConfiguration {
         throw "The service does not have a 90-second restart action: $actions"
     }
     $flag = (& sc.exe qfailureflag $serviceName) -join "`n"
-    if ($LASTEXITCODE -ne 0 -or $flag -notmatch ':\s*1\b') {
+    if ($LASTEXITCODE -ne 0 -or $flag -notmatch ':\s*(?:TRUE|1)\b') {
         throw "The service does not have failure actions enabled for non-crash exits: $flag"
     }
     return @{ Actions = $actions; Flag = $flag }
