@@ -13,7 +13,7 @@ It is an early, self-hosted product for homelabs and small infrastructure teams.
 - **Cable paths:** Document the two devices and ports at each end of a labeled cable. Trace saved connections in an interactive diagram with port labels and cable details.
 - **Network plan:** Record VLAN IDs, subnets, gateways, sites, and notes.
 - **Local discovery:** Run a small Windows or Linux collector on chosen private IPv4 CIDRs or explicit address ranges. It rotates through large scopes in bounded scan batches, uses TCP probes, reverse DNS, and the local neighbor table, then sends observations over an authenticated outbound connection. Manually entered names, models, rack placement, and notes survive later observations.
-- **Switch discovery:** Configure each agent's SNMP targets in the web app. SNMP v1/v2c/v3 can collect system identity, interfaces, LLDP/CDP neighbors, and bridge forwarding tables, depending on what the switch exposes. View reported topology and MAC-to-port records without overwriting manually documented cables.
+- **Switch discovery:** Configure each agent's SNMP targets in the web app. SNMP v1/v2c/v3 can collect switch hostnames, interfaces, LLDP/CDP neighbors, and bridge forwarding tables, depending on what the switch exposes. Discovered names appear in inventory, while a per-device display name override stays in place across later scans. View reported topology and MAC-to-port records without overwriting manually documented cables.
 - **Agent management:** Enroll a Windows or Linux agent at each site with that site's key, see each agent's version and configuration in the web app, and choose automatic updates or a specific official release. Each installation controls whether remote updates are allowed.
 - **Workspaces and sites:** Private hosting uses one workspace with as many sites as needed. Managed hosting can separate customer workspaces, members, inventory, and site-bound agents in one deployment.
 - **Administrator sign-in:** Create the first local account with a one-time server token, then sign in with a password and an HttpOnly browser session. Add an authenticator app or passkeys from account settings. Microsoft Entra ID and LDAP are optional providers.
@@ -74,7 +74,7 @@ Create the destination site in Patchnest and copy its enrollment key when it is 
 
 If Windows enrollment fails because the server address was mistyped, rerun setup with the correct HTTPS URL and the site's enrollment key. An unfinished installation is reconfigured rather than treated as an enrolled agent. For an existing enrolled agent, entering a new server URL or selecting a new PEM certificate updates that setting while other saved settings stay in place; a server change requires the site key to enroll with the new address.
 
-Windows installer 0.5.2 can show **Installation Aborted** after its log says the agent is installed and the Windows service is running. The service may be active, but setup stopped before writing the uninstaller and Installed Apps entry. Check the service or agent status, then rerun installer 0.5.3 to finish Windows registration.
+Windows installer 0.5.2 can show **Installation Aborted** after its log says the agent is installed and the Windows service is running. The service may be active, but setup stopped before writing the uninstaller and Installed Apps entry. Check the service or agent status, then rerun installer 0.5.3 or later to finish Windows registration.
 
 Linux hosts can also fetch the installer with `wget` from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest):
 

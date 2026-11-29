@@ -18,6 +18,7 @@ import (
 const (
 	oidSysDescription = "1.3.6.1.2.1.1.1.0"
 	oidSysName = "1.3.6.1.2.1.1.5.0"
+	oidLLDPLocSystemName = "1.0.8802.1.1.2.1.3.3.0"
 	oidIfDescription = "1.3.6.1.2.1.2.2.1.2"
 	oidIfSpeed = "1.3.6.1.2.1.2.2.1.5"
 	oidIfMAC = "1.3.6.1.2.1.2.2.1.6"

@@ -67,9 +67,10 @@ function integerValue(value: unknown, name: string, min: number, max: number): n
   }
   return value as number;
 }
-function nullableString(value: unknown, name: string): string | null {
+function nullableString(value: unknown, name: string, max = 100): string | null {
   if (value === null || value === '') return null;
-  return stringValue(value, name, 100);
+  const parsed = stringValue(value, name, max);
+  return parsed || null;
 }
 function optionalDate(value: unknown, name: string): string | null {
   if (value === null || value === '') return null;
@@ -145,7 +146,8 @@ function mapRack(row: Row): Row {
 function mapDevice(row: Row): Row {
   const status = effectiveDeviceStatus(row);
   return {
-    id: row.id, name: row.name, hostname: row.hostname, ip: row.ip, mac: row.mac,
+    id: row.id, name: row.name_override || row.name, nameOverride: row.name_override ?? null,
+    hostname: row.hostname, ip: row.ip, mac: row.mac,
     vendor: row.vendor, model: row.model, serial: row.serial, os: row.os, type: row.type,
     status, siteId: row.site_id, siteName: row.site_name ?? null, rackId: row.rack_id, rackName: row.rack_name ?? null,
     vlanId: row.vlan_id, vlanName: row.vlan_name ?? null, rackUnit: row.rack_unit,
@@ -224,11 +226,12 @@ const rackSelect = `SELECT r.*, s.name AS site_name, COALESCE(SUM(d.rack_height_
   COALESCE(SUM(d.power_draw_watts), 0) AS power_draw_watts, COUNT(d.id) AS device_count
   FROM racks r LEFT JOIN devices d ON d.rack_id = r.id AND d.tenant_id = r.tenant_id
   LEFT JOIN sites s ON s.id = r.site_id`;
-const cableSelect = `SELECT c.*, f.name AS from_device_name, t.name AS to_device_name, s.name AS site_name FROM cables c
+const cableSelect = `SELECT c.*, COALESCE(f.name_override, f.name) AS from_device_name,
+  COALESCE(t.name_override, t.name) AS to_device_name, s.name AS site_name FROM cables c
   LEFT JOIN devices f ON f.id = c.from_device_id AND f.tenant_id = c.tenant_id
   LEFT JOIN devices t ON t.id = c.to_device_id AND t.tenant_id = c.tenant_id
   LEFT JOIN sites s ON s.id = c.site_id`;
-const logSelect = `SELECT l.*, d.name AS device_name, s.name AS site_name FROM service_logs l
+const logSelect = `SELECT l.*, COALESCE(d.name_override, d.name) AS device_name, s.name AS site_name FROM service_logs l
   LEFT JOIN devices d ON d.id = l.device_id AND d.tenant_id = l.tenant_id
   LEFT JOIN sites s ON s.id = l.site_id`;
 
@@ -257,8 +260,8 @@ function listEntity(db: PatchnestDatabase, entity: Entity, query: JsonObject,
   let mapper: (row: Row) => Row;
   if (entity === 'devices') {
     sql = deviceSelect; countSql = 'SELECT COUNT(*) AS n FROM devices d LEFT JOIN agents a ON a.id = d.agent_id';
-    order = ' ORDER BY d.name COLLATE NOCASE'; mapper = mapDevice;
-    if (q) { where.push('(d.name LIKE ? OR d.hostname LIKE ? OR d.ip LIKE ? OR d.mac LIKE ?)'); args.push(...Array(4).fill(`%${q}%`)); }
+    order = ' ORDER BY COALESCE(d.name_override, d.name) COLLATE NOCASE'; mapper = mapDevice;
+    if (q) { where.push('(d.name LIKE ? OR d.name_override LIKE ? OR d.hostname LIKE ? OR d.ip LIKE ? OR d.mac LIKE ?)'); args.push(...Array(5).fill(`%${q}%`)); }
     if (source) { where.push('d.source = ?'); args.push(source); }
     if (typeof query.rackId === 'string') { where.push('d.rack_id = ?'); args.push(query.rackId); }
     if (typeof query.vlanId === 'string') { where.push('d.vlan_id = ?'); args.push(query.vlanId); }
@@ -319,6 +322,7 @@ const fields: Record<Entity, Field[]> = {
   ],
   devices: [
     { key: 'name', column: 'name', kind: 'string', required: true, max: 120 },
+    { key: 'nameOverride', column: 'name_override', kind: 'nullableString', max: 120 },
     { key: 'siteId', column: 'site_id', kind: 'string', max: 100 },
     { key: 'hostname', column: 'hostname', kind: 'string', max: 255 },
     { key: 'ip', column: 'ip', kind: 'string', max: 45 },
@@ -381,7 +385,7 @@ function parseFields(entity: Entity, body: JsonObject, create: boolean): Record<
       if ((field.required || field.key === 'siteId') && !parsed) fail(`${field.key} cannot be empty`);
       result[field.column] = field.key === 'mac' ? normalizeMac(parsed) : parsed;
     } else if (field.kind === 'nullableString') {
-      result[field.column] = nullableString(value, field.key);
+      result[field.column] = nullableString(value, field.key, field.max);
     } else if (field.kind === 'int' || field.kind === 'nullableInt') {
       result[field.column] = field.kind === 'nullableInt' && value === null ? null : integerValue(value, field.key, field.min ?? 0, field.max ?? 1_000_000);
     } else {
@@ -530,7 +534,9 @@ function updateEntity(db: PatchnestDatabase, entity: Entity, id: string, body: J
   if (entity === 'racks' && (data.site_id || data.site)) data.site = site.name;
   if (entity === 'vlans' && (data.site_id || data.site)) data.site = site.id;
   assertReferences(db, entity, data, tenant.id, site.id, current);
-  if (entity === 'devices' && current.source === 'agent') data.source = 'manual';
+  if (entity === 'devices' && current.source === 'agent' &&
+    ['name', 'hostname', 'ip', 'mac', 'os'].some((column) =>
+      data[column] !== undefined && data[column] !== current[column])) data.source = 'manual';
   data.updated_at = now();
   const columns = Object.keys(data);
   run(db, `UPDATE ${table} SET ${columns.map((column) => `${column} = ?`).join(',')} WHERE id = ? AND tenant_id = ?`,
@@ -959,11 +965,34 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
         services: [...new Set(services.map((service) => stringValue(service, 'service', 100)))],
       };
     });
+    const observedNames = new Map<string, string>();
+    for (const item of switches) {
+      for (const neighbor of item.neighbors) {
+        const ip = neighbor.remoteMgmtIp;
+        const name = neighbor.remoteSystemName;
+        if (typeof ip === 'string' && isIP(ip) && typeof name === 'string' && name && !observedNames.has(ip)) {
+          observedNames.set(ip, name);
+        }
+      }
+    }
+    // The switch's own SNMP sysName takes precedence over a neighbor's LLDP/CDP label.
+    for (const item of switches) if (item.systemName) observedNames.set(item.ip, item.systemName);
     const receivedAt = now();
     const tenantId = String(agent.tenant_id), siteId = String(agent.site_id);
     db.exec('BEGIN IMMEDIATE');
     try {
+      const previousSwitchName = db.prepare('SELECT system_name FROM switch_snapshots WHERE agent_id = ? AND ip = ?');
+      const lastKnownSwitchName = db.prepare(`SELECT observed_hostname FROM devices WHERE agent_id = ?
+        AND (observed_ip = ? OR ip = ?) AND type = 'switch' AND observed_hostname != '' LIMIT 1`);
+      const switchByIp = new Map(switches.map((item) => [item.ip, item]));
+      const hostnameFor = (ip: string, hostName = ''): string => {
+        const previous = previousSwitchName.get(id, ip) as { system_name: string } | undefined;
+        const known = lastKnownSwitchName.get(id, ip, ip) as { observed_hostname: string } | undefined;
+        return switchByIp.get(ip)?.systemName || observedNames.get(ip) || previous?.system_name ||
+          known?.observed_hostname || hostName;
+      };
       for (const host of hosts) {
+        const discoveredHostname = hostnameFor(host.ip, host.hostname);
         let device = host.mac ? get(db, `SELECT * FROM devices WHERE tenant_id = ? AND site_id = ?
           AND source != 'demo' AND (mac = ? OR observed_mac = ?)
           ORDER BY source = 'manual' DESC LIMIT 1`, tenantId, siteId, host.mac, host.mac) : undefined;
@@ -985,12 +1014,12 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
             observed_ip = ?, observed_mac = ?, observed_hostname = ?, observed_os = ?, status = 'online',
             ports_json = ?, services_json = ?, agent_id = ?, first_seen_at = COALESCE(first_seen_at, ?),
             last_seen_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND site_id = ?`,
-            manual ? String(device.name) : (host.hostname || host.ip),
-            manual ? String(device.hostname) : host.hostname,
+            manual ? String(device.name) : (discoveredHostname || host.ip),
+            manual ? String(device.hostname) : discoveredHostname,
             manual ? String(device.ip) : host.ip,
             manual ? String(device.mac) : (host.mac || String(device.mac ?? '')),
             manual ? String(device.os) : host.os,
-            host.ip, host.mac || String(device.observed_mac ?? ''), host.hostname, host.os,
+            host.ip, host.mac || String(device.observed_mac ?? ''), discoveredHostname, host.os,
             JSON.stringify(host.ports), JSON.stringify(host.services), id, receivedAt, receivedAt, receivedAt,
             String(device.id), tenantId, siteId);
         } else {
@@ -998,9 +1027,39 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
             agent_id,observed_ip,observed_mac,observed_hostname,observed_os,
             first_seen_at,last_seen_at,created_at,updated_at)
             VALUES (?,?,?,?,?,?,?,?,'online',?,?,'agent',?,?,?,?,?,?,?,?,?)`,
-            randomUUID(), tenantId, siteId, host.hostname || host.ip, host.hostname, host.ip, host.mac, host.os,
-            JSON.stringify(host.ports), JSON.stringify(host.services), id, host.ip, host.mac, host.hostname, host.os,
+            randomUUID(), tenantId, siteId, discoveredHostname || host.ip, discoveredHostname, host.ip, host.mac, host.os,
+            JSON.stringify(host.ports), JSON.stringify(host.services), id, host.ip, host.mac, discoveredHostname, host.os,
             receivedAt, receivedAt, receivedAt, receivedAt);
+        }
+      }
+      for (const item of switches) {
+        if (!item.systemName && !item.systemDescription && !item.interfaces.length &&
+          !item.neighbors.length && !item.fdb.length) continue;
+        const discoveredHostname = hostnameFor(item.ip);
+        let device = get(db, `SELECT * FROM devices WHERE tenant_id = ? AND site_id = ? AND agent_id = ?
+          AND (observed_ip = ? OR ip = ?) AND source != 'demo' LIMIT 1`,
+        tenantId, siteId, id, item.ip, item.ip);
+        if (!device) {
+          const candidates = all(db, `SELECT * FROM devices WHERE tenant_id = ? AND site_id = ?
+            AND source = 'manual' AND ip = ? LIMIT 2`, tenantId, siteId, item.ip);
+          if (candidates.length === 1) device = candidates[0];
+        }
+        if (device) {
+          const manual = device.source === 'manual';
+          run(db, `UPDATE devices SET name = ?, hostname = ?, type = ?, observed_ip = ?, observed_hostname = ?,
+            status = 'online', agent_id = ?, first_seen_at = COALESCE(first_seen_at, ?),
+            last_seen_at = ?, updated_at = ? WHERE id = ? AND tenant_id = ? AND site_id = ?`,
+          manual ? String(device.name) : (discoveredHostname || String(device.name)),
+          manual ? String(device.hostname) : (discoveredHostname || String(device.hostname)),
+          device.type === 'other' ? 'switch' : String(device.type), item.ip,
+          discoveredHostname || String(device.observed_hostname ?? ''),
+          id, receivedAt, receivedAt, receivedAt, String(device.id), tenantId, siteId);
+        } else {
+          run(db, `INSERT INTO devices (id,tenant_id,site_id,name,hostname,ip,type,status,source,agent_id,
+            observed_ip,observed_hostname,first_seen_at,last_seen_at,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,'switch','online','agent',?,?,?,?,?,?,?)`,
+          randomUUID(), tenantId, siteId, discoveredHostname || item.ip, discoveredHostname, item.ip,
+          id, item.ip, discoveredHostname, receivedAt, receivedAt, receivedAt, receivedAt);
         }
       }
       saveSwitches(db, id, observedAt, receivedAt, switches);

@@ -349,6 +349,76 @@ test('switch interfaces, LLDP/CDP neighbors, FDB entries, and polling diagnostic
     headers: { authorization: `Bearer ${registration.token}` }, payload: { observedAt, hosts: [], switches: [{ ip: 'not-an-ip' }] } })).statusCode, 400);
 });
 
+test('SNMP and LLDP names reach devices while a display name override survives rescans', async () => {
+  const { app } = await fixture();
+  const registration = (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' },
+    payload: { name: 'probe', platform: 'linux', hostname: 'probe-1' } })).json();
+  const observe = async (systemName: string, remoteName: string, includeCore = false) => app.inject({
+    method: 'POST', url: `/api/agents/${registration.agentId}/observations`,
+    headers: { authorization: `Bearer ${registration.token}` },
+    payload: {
+      observedAt: new Date().toISOString(),
+      hosts: [...(includeCore ? [{ ip: '10.0.0.2', mac: '00:11:22:33:44:55', hostname: 'reverse-dns-core' }] : []),
+        { ip: '10.0.0.3', hostname: 'reverse-dns-name' }],
+      switches: [{ ip: '10.0.0.2', systemName,
+        neighbors: [{ protocol: 'lldp', remoteMgmtIp: '10.0.0.3', remoteSystemName: remoteName }] }],
+    },
+  });
+  assert.equal((await observe('core-switch', 'access-switch')).statusCode, 200);
+  const devices = (await app.inject({ method: 'GET', url: '/api/devices' })).json().items;
+  assert.equal(devices.length, 2);
+  const core = devices.find((device: { ip: string }) => device.ip === '10.0.0.2');
+  const access = devices.find((device: { ip: string }) => device.ip === '10.0.0.3');
+  assert.equal(core.name, 'core-switch');
+  assert.equal(core.hostname, 'core-switch');
+  assert.equal(core.observedHostname, 'core-switch');
+  assert.equal(core.type, 'switch');
+  assert.equal(core.nameOverride, null);
+  assert.equal(access.hostname, 'access-switch');
+  assert.equal(access.name, 'access-switch');
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const failed = await app.inject({ method: 'POST', url: `/api/agents/${registration.agentId}/observations`,
+      headers: { authorization: `Bearer ${registration.token}` }, payload: {
+        observedAt: new Date().toISOString(), hosts: [{ ip: '10.0.0.2', hostname: 'reverse-dns-core' }],
+        switches: [{ ip: '10.0.0.2', error: 'SNMP timeout' }],
+      } });
+    assert.equal(failed.statusCode, 200);
+    const retained = (await app.inject({ method: 'GET', url: `/api/devices/${core.id}` })).json();
+    assert.equal(retained.hostname, 'core-switch');
+    assert.equal(retained.observedHostname, 'core-switch');
+  }
+
+  const renamed = await app.inject({ method: 'PATCH', url: `/api/devices/${core.id}`,
+    payload: { nameOverride: 'Main core', notes: 'Rack A' } });
+  assert.equal(renamed.statusCode, 200);
+  assert.equal(renamed.json().source, 'agent');
+  assert.equal(renamed.json().name, 'Main core');
+  assert.equal(renamed.json().nameOverride, 'Main core');
+  assert.equal((await observe('core-switch-2', 'access-switch-2', true)).statusCode, 200);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/devices' })).json().total, 2);
+  const updated = (await app.inject({ method: 'GET', url: `/api/devices/${core.id}` })).json();
+  assert.equal(updated.name, 'Main core');
+  assert.equal(updated.nameOverride, 'Main core');
+  assert.equal(updated.hostname, 'core-switch-2');
+  assert.equal(updated.observedHostname, 'core-switch-2');
+  assert.equal(updated.notes, 'Rack A');
+  const topology = (await app.inject({ method: 'GET',
+    url: `/api/agents/${registration.agentId}/topology` })).json();
+  assert.equal(topology.switches[0].deviceId, core.id);
+  assert.equal(topology.switches[0].displayName, 'Main core');
+  assert.equal(topology.switches[0].systemName, 'core-switch-2');
+
+  const cleared = await app.inject({ method: 'PATCH', url: `/api/devices/${core.id}`,
+    payload: { nameOverride: null } });
+  assert.equal(cleared.statusCode, 200);
+  assert.equal(cleared.json().nameOverride, null);
+  assert.equal(cleared.json().name, 'core-switch-2');
+  assert.equal(cleared.json().source, 'agent');
+  assert.equal((await app.inject({ method: 'GET', url: '/api/devices?q=Main%20core' })).json().total, 0);
+});
+
 test('demo data stays labeled and can be cleared without deleting manual records', async () => {
   const { app, db } = await fixture();
   await app.inject({ method: 'POST', url: '/api/racks', payload: { name: 'Real rack' } });

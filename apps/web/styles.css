@@ -727,8 +727,11 @@ body {
 .switch-choice-count { margin-left: auto; color: #9db6aa; font-size: 10px; white-space: nowrap; }
 .switch-data { min-width: 0; padding: 18px 21px 22px; }
 .switch-data-head { display: flex; justify-content: space-between; gap: 16px; align-items: start; margin-bottom: 17px; }
-.switch-data-head h3 { margin: 0 0 3px; font-size: 17px; }
+.switch-data-head > div:first-child { min-width: 0; }
+.switch-data-head h3 { margin: 0 0 3px; font-size: 17px; overflow-wrap: anywhere; }
 .switch-data-head p { margin: 0; font-size: 11px; color: #8ea6a0; }
+.switch-data-head .switch-observed-name { color: #b5dfc7; margin-bottom: 4px; }
+.switch-data-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .switch-data-section { padding: 15px 0; border-top: 1px solid #2c4140; }
 .switch-data-title { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 10px; }
 .switch-data-title h4 { margin: 0; font-size: 12px; color: #e2eee6; }
@@ -892,6 +895,56 @@ body {
   font-size: 10px;
   font-style: normal;
   margin-top: 3px;
+}
+.device-name-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 8px;
+  margin: 0 0 9px;
+  border: 1px solid #436858;
+  border-radius: 999px;
+  background: #203a2e;
+  color: #b7edbf;
+  font-size: 10px;
+  font-weight: 700;
+}
+.detail-panel .detail-actions { flex-wrap: wrap; }
+.device-name-source {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 15px;
+  margin-bottom: 20px;
+  border: 1px solid #365449;
+  border-radius: 12px;
+  background: #1c322b;
+}
+.device-name-source > span {
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  border-radius: 10px;
+  background: #2b4a39;
+  color: #bcefae;
+}
+.device-name-source div { min-width: 0; }
+.device-name-source small { display: block; color: #94b7a7; font-size: 10px; font-weight: 700; letter-spacing: .11em; }
+.device-name-source strong { display: block; margin-top: 3px; color: #edf7ef; overflow-wrap: anywhere; }
+.device-name-modal .form-grid { grid-template-columns: 1fr; }
+.device-name-modal .form-actions .device-name-clear { margin-right: auto; }
+.device-name-readonly {
+  display: flex;
+  align-items: center;
+  min-height: 39px;
+  padding: 9px 11px;
+  border: 1px solid #314b44;
+  border-radius: 9px;
+  background: #1b302a;
+  color: #d7ebdd;
+  font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 /* Tenant and site navigation */

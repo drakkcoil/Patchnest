@@ -543,8 +543,8 @@ async function loadAgentTopology(id) {
 async function loadAgentReleases(force = false) {
   if (state.releasesLoaded && !force) return;
   if (state.demo) {
-    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.5.3/";
-    state.agentReleases = [{ version: "0.5.3", tag: "v0.5.3", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.5.3", assets: {
+    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.5.4/";
+    state.agentReleases = [{ version: "0.5.4", tag: "v0.5.4", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.5.4", assets: {
       "Patchnest-Agent-Setup-amd64.exe": `${base}Patchnest-Agent-Setup-amd64.exe`,
       "Patchnest-Agent-Setup-arm64.exe": `${base}Patchnest-Agent-Setup-arm64.exe`,
       "install-linux.sh": `${base}install-linux.sh`,
@@ -711,7 +711,7 @@ function deviceStatus(d) {
   return isPassiveRackItem(d) ? `<span class="rack-item-tag">Rack item</span>` : status(d.status);
 }
 function deviceName(d) {
-  return d?.name || d?.hostname || d?.ip || "Unnamed device";
+  return d?.nameOverride || d?.name || d?.hostname || d?.ip || "Unnamed device";
 }
 function deviceType(d) {
   return String(d?.type || "device").toLowerCase();
@@ -1034,8 +1034,10 @@ function renderDevices() {
   const q = state.search.toLowerCase().trim();
   const filtered = devices.filter((d) => {
     const text = [
+      d.nameOverride,
       d.name,
       d.hostname,
+      d.observedHostname,
       d.ip,
       d.mac,
       d.vendor,
@@ -1068,7 +1070,7 @@ function renderDeviceDetail(d) {
         )
         .join("")
     : '<p class="sub">No service notes yet.</p>';
-  return `<aside class="panel detail-panel"><div class="detail-top"><span class="detail-avatar">${svg(deviceIcon(d))}</span>${deviceStatus(d)}</div><h3>${esc(deviceName(d))}</h3><p class="sub">${esc([d.vendor, d.model].filter(Boolean).join(" · ") || d.type || "Device")}</p><div class="detail-heading">Documented identity</div><div class="detail-grid"><div><label>IP address</label><span class="mono">${esc(d.ip || "—")}</span></div><div><label>MAC address</label><span class="mono">${esc(d.mac || "—")}</span></div><div><label>Hostname</label><span>${esc(d.hostname || "—")}</span></div><div><label>Last observed</label><span>${esc(dateAgo(d.lastSeenAt))}</span></div></div>${observed}<div class="detail-divider"></div><div class="detail-heading">Physical details</div><div class="detail-grid"><div><label>Rack</label><span>${esc(rackName(d.rackId))}</span></div><div><label>Rack position</label><span>${d.rackUnit ? `U${esc(d.rackUnit)} · ${esc(d.rackHeightU || 1)}U` : "—"}</span></div><div><label>VLAN</label><span>${esc(d.vlanName || byId(d.vlanId, state.data.vlans)?.name || "—")}</span></div><div><label>Power draw</label><span>${d.powerDrawWatts ? `${n(d.powerDrawWatts)} W` : "—"}</span></div><div><label>Open ports</label><span>${Array.isArray(d.ports) && d.ports.length ? esc(d.ports.join(", ")) : "—"}</span></div><div><label>Observed by agent</label><span>${d.observedByAgent ? "Yes" : "No"}</span></div></div>${d.notes ? `<div class="detail-divider"></div><div class="detail-heading">Notes</div><p class="sub">${esc(d.notes)}</p>` : ""}<div class="detail-divider"></div><div class="detail-heading">Service history</div>${history}<div class="detail-actions"><button class="btn small quiet" data-action="new-log" data-id="${esc(d.id)}">${svg("plus")}Add note</button></div><div class="detail-actions"><button class="btn small" data-action="edit-device" data-id="${esc(d.id)}">${svg("edit")}Edit</button><button class="btn small quiet" data-action="delete-device" data-id="${esc(d.id)}">${svg("trash")}Delete</button></div></aside>`;
+  return `<aside class="panel detail-panel"><div class="detail-top"><span class="detail-avatar">${svg(deviceIcon(d))}</span>${deviceStatus(d)}</div><h3>${esc(deviceName(d))}</h3>${d.nameOverride ? '<span class="device-name-badge">Custom display name</span>' : ""}<p class="sub">${esc([d.vendor, d.model].filter(Boolean).join(" · ") || d.type || "Device")}</p><div class="detail-heading">Documented identity</div><div class="detail-grid"><div><label>IP address</label><span class="mono">${esc(d.ip || "—")}</span></div><div><label>MAC address</label><span class="mono">${esc(d.mac || "—")}</span></div><div><label>Hostname</label><span>${esc(d.hostname || "—")}</span></div><div><label>Last observed</label><span>${esc(dateAgo(d.lastSeenAt))}</span></div></div>${observed}<div class="detail-divider"></div><div class="detail-heading">Physical details</div><div class="detail-grid"><div><label>Rack</label><span>${esc(rackName(d.rackId))}</span></div><div><label>Rack position</label><span>${d.rackUnit ? `U${esc(d.rackUnit)} · ${esc(d.rackHeightU || 1)}U` : "—"}</span></div><div><label>VLAN</label><span>${esc(d.vlanName || byId(d.vlanId, state.data.vlans)?.name || "—")}</span></div><div><label>Power draw</label><span>${d.powerDrawWatts ? `${n(d.powerDrawWatts)} W` : "—"}</span></div><div><label>Open ports</label><span>${Array.isArray(d.ports) && d.ports.length ? esc(d.ports.join(", ")) : "—"}</span></div><div><label>Observed by agent</label><span>${d.observedByAgent ? "Yes" : "No"}</span></div></div>${d.notes ? `<div class="detail-divider"></div><div class="detail-heading">Notes</div><p class="sub">${esc(d.notes)}</p>` : ""}<div class="detail-divider"></div><div class="detail-heading">Service history</div>${history}<div class="detail-actions"><button class="btn small quiet" data-action="new-log" data-id="${esc(d.id)}">${svg("plus")}Add note</button></div><div class="detail-actions"><button class="btn small" data-action="rename-device" data-id="${esc(d.id)}">${svg("edit")}Rename</button><button class="btn small quiet" data-action="edit-device" data-id="${esc(d.id)}">Edit details</button><button class="btn small quiet" data-action="delete-device" data-id="${esc(d.id)}">${svg("trash")}Delete</button></div></aside>`;
 }
 function renderCables() {
   const cables = state.data.cables;
@@ -1230,7 +1232,7 @@ function renderAgentTopology(agent) {
   const fdb = current?.fdb || [];
   const totalNeighbors = switches.reduce((sum, sw) => sum + (sw.neighbors?.length || 0), 0);
   const totalPorts = switches.reduce((sum, sw) => sum + (sw.interfaces?.length || 0), 0);
-  return `<section class="panel topology-panel"><div class="panel-header"><div><p class="eyebrow">TOPOLOGY EVIDENCE</p><h2 class="panel-title">${esc(agent.name || agent.hostname || "Agent")} discovery</h2><p class="panel-subtitle">Observed switch data from this agent · records stay separate from documented cables.</p></div><button class="btn small quiet" data-action="refresh-topology" data-id="${esc(agent.id)}">${svg("activity", 15)}Refresh</button></div>${state.topologyLoading && state.selectedAgentId === agent.id ? `<div class="topology-empty">Reading switch observations…</div>` : topology?.error ? `<div class="topology-empty">${esc(topology.error)}</div>` : !switches.length ? `<div class="topology-empty"><span class="empty-icon">${svg("switch")}</span><strong>No switch observations yet</strong><p>Configure a switch target and enable its SNMP, LLDP/CDP, or port-table collectors. Results appear after the agent's next scan.</p><button class="btn primary" data-action="configure-agent" data-id="${esc(agent.id)}">Configure discovery</button></div>` : `<div class="topology-stats"><div><strong>${n(switches.length)}</strong><span>switches</span></div><div><strong>${n(totalPorts)}</strong><span>interfaces</span></div><div><strong>${n(totalNeighbors)}</strong><span>neighbors</span></div><div><strong>${n(switches.reduce((sum, sw) => sum + (sw.fdb?.length || 0), 0))}</strong><span>learned MACs</span></div></div><div class="topology-workspace"><div class="switch-list">${switches.map((sw) => `<button class="switch-choice ${sw === current ? "selected" : ""}" data-switch-ip="${esc(sw.ip)}"><span class="switch-choice-icon">${svg("switch", 18)}</span><span><strong>${esc(sw.systemName || sw.ip)}</strong><small>${esc(sw.ip)} · ${esc(dateAgo(sw.observedAt))}</small></span><span class="switch-choice-count">${sw.error ? "Poll failed" : `${n(sw.neighbors?.length || 0)} links`}</span></button>`).join("")}</div><div class="switch-data"><div class="switch-data-head"><div><h3>${esc(current.systemName || current.ip)}</h3><p>${esc(current.systemDescription || current.ip)}</p></div>${current.error ? `<span class="tag amber">Poll failed</span>` : `<span class="tag green">SNMP observed</span>`}</div>${current.error ? `<div class="topology-poll-error" role="status"><strong>Switch poll failed</strong><p>${esc(current.error)}</p><small>Last attempt ${esc(dateAgo(current.observedAt))}. Check the target address, authorized CIDR or range, credentials, and enabled MIBs.</small></div>` : ""}${Array.isArray(current.warnings) && current.warnings.length ? `<div class="topology-poll-warning">${current.warnings.map((warning) => `<p>${esc(warning)}</p>`).join("")}</div>` : ""}<p class="topology-mobile-hint">Swipe tables sideways to see every column.</p><div class="switch-data-section"><div class="switch-data-title"><h4>Announced neighbors</h4><span>${n(neighbors.length)} found</span>${neighbors.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="neighbors">${state.topologyExpanded.neighbors ? "Show first 50" : `Show all ${n(neighbors.length)}`}</button>` : ""}</div>${neighbors.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>Local port</th><th>Remote device</th><th>Remote port</th><th>Protocol</th></tr></thead><tbody>${(state.topologyExpanded.neighbors ? neighbors : neighbors.slice(0, 50)).map((link) => `<tr><td class="mono">${esc(link.localPort || interfaceName(interfaces, link.localIfIndex))}</td><td><strong>${esc(link.remoteSystemName || link.remoteMgmtIp || link.remoteChassisId || "Unknown neighbor")}</strong>${link.remoteMgmtIp ? `<small>${esc(link.remoteMgmtIp)}</small>` : ""}</td><td class="mono">${esc(link.remotePortId || "—")}</td><td><span class="tag ${link.protocol === "lldp" ? "green" : "blue"}">${esc(String(link.protocol || "").toUpperCase())}</span></td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No LLDP or CDP neighbors reported.</p>`}</div><div class="switch-data-section"><div class="switch-data-title"><h4>Interfaces</h4><span>${n(interfaces.length)} reported</span>${interfaces.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="interfaces">${state.topologyExpanded.interfaces ? "Show first 50" : `Show all ${n(interfaces.length)}`}</button>` : ""}</div>${interfaces.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>Port</th><th>Alias / description</th><th>State</th><th>Speed</th></tr></thead><tbody>${(state.topologyExpanded.interfaces ? interfaces : interfaces.slice(0, 50)).map((port) => `<tr><td class="mono">${esc(port.name || `ifIndex ${port.ifIndex}`)}</td><td>${esc(port.alias || port.description || "—")}</td><td><span class="port-state ${String(port.operStatus).toLowerCase() === "up" || port.operStatus === 1 ? "up" : ""}"></span>${esc(port.operStatus || "Unknown")}</td><td>${esc(formatSpeed(port.speedBps))}</td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No interface table reported.</p>`}</div><div class="switch-data-section"><div class="switch-data-title"><h4>Forwarding table</h4><span>${n(fdb.length)} learned MACs</span>${fdb.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="fdb">${state.topologyExpanded.fdb ? "Show first 50" : `Show all ${n(fdb.length)}`}</button>` : ""}</div>${fdb.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>MAC address</th><th>Switch port</th><th>VLAN</th></tr></thead><tbody>${(state.topologyExpanded.fdb ? fdb : fdb.slice(0, 50)).map((entry) => `<tr><td class="mono">${esc(entry.mac)}</td><td class="mono">${esc(interfaceName(interfaces, entry.ifIndex) || `Bridge port ${entry.bridgePort}`)}</td><td>${esc(entry.vlan ?? "—")}</td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No forwarding entries reported.</p>`}</div></div></div>`}</section>`;
+  return `<section class="panel topology-panel"><div class="panel-header"><div><p class="eyebrow">TOPOLOGY EVIDENCE</p><h2 class="panel-title">${esc(agent.name || agent.hostname || "Agent")} discovery</h2><p class="panel-subtitle">Observed switch data from this agent · records stay separate from documented cables.</p></div><button class="btn small quiet" data-action="refresh-topology" data-id="${esc(agent.id)}">${svg("activity", 15)}Refresh</button></div>${state.topologyLoading && state.selectedAgentId === agent.id ? `<div class="topology-empty">Reading switch observations…</div>` : topology?.error ? `<div class="topology-empty">${esc(topology.error)}</div>` : !switches.length ? `<div class="topology-empty"><span class="empty-icon">${svg("switch")}</span><strong>No switch observations yet</strong><p>Configure a switch target and enable its SNMP, LLDP/CDP, or port-table collectors. Results appear after the agent's next scan.</p><button class="btn primary" data-action="configure-agent" data-id="${esc(agent.id)}">Configure discovery</button></div>` : `<div class="topology-stats"><div><strong>${n(switches.length)}</strong><span>switches</span></div><div><strong>${n(totalPorts)}</strong><span>interfaces</span></div><div><strong>${n(totalNeighbors)}</strong><span>neighbors</span></div><div><strong>${n(switches.reduce((sum, sw) => sum + (sw.fdb?.length || 0), 0))}</strong><span>learned MACs</span></div></div><div class="topology-workspace"><div class="switch-list">${switches.map((sw) => `<button class="switch-choice ${sw === current ? "selected" : ""}" data-switch-ip="${esc(sw.ip)}"><span class="switch-choice-icon">${svg("switch", 18)}</span><span><strong>${esc(sw.displayName || sw.systemName || sw.ip)}</strong><small>${esc(sw.ip)} · ${esc(dateAgo(sw.observedAt))}</small></span><span class="switch-choice-count">${sw.error ? "Poll failed" : `${n(sw.neighbors?.length || 0)} links`}</span></button>`).join("")}</div><div class="switch-data"><div class="switch-data-head"><div><h3>${esc(current.displayName || current.systemName || current.ip)}</h3>${current.displayName && current.systemName && current.displayName !== current.systemName ? `<p class="switch-observed-name">SNMP hostname: ${esc(current.systemName)}</p>` : ""}<p>${esc(current.systemDescription || current.ip)}</p></div><div class="switch-data-head-actions">${current.deviceId ? `<button class="btn small quiet" data-action="rename-device" data-id="${esc(current.deviceId)}">${svg("edit", 14)}Rename</button>` : ""}${current.error ? `<span class="tag amber">Poll failed</span>` : `<span class="tag green">SNMP observed</span>`}</div></div>${current.error ? `<div class="topology-poll-error" role="status"><strong>Switch poll failed</strong><p>${esc(current.error)}</p><small>Last attempt ${esc(dateAgo(current.observedAt))}. Check the target address, authorized CIDR or range, credentials, and enabled MIBs.</small></div>` : ""}${Array.isArray(current.warnings) && current.warnings.length ? `<div class="topology-poll-warning">${current.warnings.map((warning) => `<p>${esc(warning)}</p>`).join("")}</div>` : ""}<p class="topology-mobile-hint">Swipe tables sideways to see every column.</p><div class="switch-data-section"><div class="switch-data-title"><h4>Announced neighbors</h4><span>${n(neighbors.length)} found</span>${neighbors.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="neighbors">${state.topologyExpanded.neighbors ? "Show first 50" : `Show all ${n(neighbors.length)}`}</button>` : ""}</div>${neighbors.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>Local port</th><th>Remote device</th><th>Remote port</th><th>Protocol</th></tr></thead><tbody>${(state.topologyExpanded.neighbors ? neighbors : neighbors.slice(0, 50)).map((link) => `<tr><td class="mono">${esc(link.localPort || interfaceName(interfaces, link.localIfIndex))}</td><td><strong>${esc(link.remoteSystemName || link.remoteMgmtIp || link.remoteChassisId || "Unknown neighbor")}</strong>${link.remoteMgmtIp ? `<small>${esc(link.remoteMgmtIp)}</small>` : ""}</td><td class="mono">${esc(link.remotePortId || "—")}</td><td><span class="tag ${link.protocol === "lldp" ? "green" : "blue"}">${esc(String(link.protocol || "").toUpperCase())}</span></td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No LLDP or CDP neighbors reported.</p>`}</div><div class="switch-data-section"><div class="switch-data-title"><h4>Interfaces</h4><span>${n(interfaces.length)} reported</span>${interfaces.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="interfaces">${state.topologyExpanded.interfaces ? "Show first 50" : `Show all ${n(interfaces.length)}`}</button>` : ""}</div>${interfaces.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>Port</th><th>Alias / description</th><th>State</th><th>Speed</th></tr></thead><tbody>${(state.topologyExpanded.interfaces ? interfaces : interfaces.slice(0, 50)).map((port) => `<tr><td class="mono">${esc(port.name || `ifIndex ${port.ifIndex}`)}</td><td>${esc(port.alias || port.description || "—")}</td><td><span class="port-state ${String(port.operStatus).toLowerCase() === "up" || port.operStatus === 1 ? "up" : ""}"></span>${esc(port.operStatus || "Unknown")}</td><td>${esc(formatSpeed(port.speedBps))}</td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No interface table reported.</p>`}</div><div class="switch-data-section"><div class="switch-data-title"><h4>Forwarding table</h4><span>${n(fdb.length)} learned MACs</span>${fdb.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="fdb">${state.topologyExpanded.fdb ? "Show first 50" : `Show all ${n(fdb.length)}`}</button>` : ""}</div>${fdb.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>MAC address</th><th>Switch port</th><th>VLAN</th></tr></thead><tbody>${(state.topologyExpanded.fdb ? fdb : fdb.slice(0, 50)).map((entry) => `<tr><td class="mono">${esc(entry.mac)}</td><td class="mono">${esc(interfaceName(interfaces, entry.ifIndex) || `Bridge port ${entry.bridgePort}`)}</td><td>${esc(entry.vlan ?? "—")}</td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No forwarding entries reported.</p>`}</div></div></div>`}</section>`;
 }
 function interfaceName(interfaces, index) {
   const port = interfaces.find((item) => String(item.ifIndex) === String(index));
@@ -1289,9 +1291,10 @@ const field = (name, label, value = "", opts = {}) => {
     required = false,
     min,
     max,
+    maxLength,
     hint = "",
   } = opts;
-  return `<div class="field ${full ? "full" : ""}"><label for="f-${name}">${esc(label)}</label>${type === "textarea" ? `<textarea id="f-${name}" name="${name}" placeholder="${esc(placeholder)}">${esc(value)}</textarea>` : `<input id="f-${name}" name="${name}" type="${type}" value="${esc(value)}" placeholder="${esc(placeholder)}" ${required ? "required" : ""} ${min !== undefined ? `min="${min}"` : ""} ${max !== undefined ? `max="${max}"` : ""}>`}${hint ? `<small>${esc(hint)}</small>` : ""}</div>`;
+  return `<div class="field ${full ? "full" : ""}"><label for="f-${name}">${esc(label)}</label>${type === "textarea" ? `<textarea id="f-${name}" name="${name}" placeholder="${esc(placeholder)}">${esc(value)}</textarea>` : `<input id="f-${name}" name="${name}" type="${type}" value="${esc(value)}" placeholder="${esc(placeholder)}" ${required ? "required" : ""} ${min !== undefined ? `min="${min}"` : ""} ${max !== undefined ? `max="${max}"` : ""} ${maxLength !== undefined ? `maxlength="${maxLength}"` : ""}>`}${hint ? `<small>${esc(hint)}</small>` : ""}</div>`;
 };
 const selectField = (name, label, value, options, full = false) =>
   `<div class="field ${full ? "full" : ""}"><label for="f-${name}">${esc(label)}</label><select id="f-${name}" name="${name}">${options.map(([v, label]) => `<option value="${esc(v)}" ${String(v) === String(value ?? "") ? "selected" : ""}>${esc(label)}</option>`).join("")}</select></div>`;
@@ -1310,12 +1313,12 @@ function renderSnmpTarget(target, index) {
   const collect = target.collect || {};
   const protocols = [["MD5", "MD5"], ["SHA", "SHA-1"], ["SHA224", "SHA-224"], ["SHA256", "SHA-256"], ["SHA384", "SHA-384"], ["SHA512", "SHA-512"]];
   const privacy = [["DES", "DES"], ["AES", "AES-128"], ["AES192", "AES-192"], ["AES256", "AES-256"], ["AES192C", "AES-192 (Cisco)"], ["AES256C", "AES-256 (Cisco)"]];
-  return `<article class="snmp-target" data-target-id="${esc(target.id || crypto.randomUUID())}" data-original-version="${esc(version)}" data-original-host="${esc(target.host || "")}" data-original-port="${esc(target.port ?? 161)}" data-has-community="${target.hasCommunity ? "true" : "false"}" data-has-auth-password="${target.hasAuthPassword ? "true" : "false"}" data-has-priv-password="${target.hasPrivPassword ? "true" : "false"}"><div class="target-header"><div><span class="target-icon">${svg("switch", 20)}</span><span><strong>Switch ${String(index).padStart(2, "0")}</strong><small>Explicit management address</small></span></div><button type="button" class="icon-button" data-action="remove-snmp-target" aria-label="Remove switch target" title="Remove switch target">${svg("trash", 17)}</button></div><div class="target-body"><div class="form-grid">${configInput("host", "Management IPv4 address", target.host, index, { placeholder: "192.168.1.2", required: true, hint: "Must be inside an authorized CIDR or inclusive range in the agent's local config." })}${configInput("port", "UDP port", target.port ?? 161, index, { type: "number", min: 1, max: 65535, required: true })}${configSelect("version", "SNMP version", version, index, [["3", "SNMP v3 · recommended"], ["2c", "SNMP v2c"], ["1", "SNMP v1"]], { full: true })}</div><div class="target-credential-group legacy-credentials" ${version === "3" ? "hidden" : ""}><div class="config-advisory amber">SNMP v1 and v2c send the community string without encryption on the local network. Use v3 with authentication and privacy where supported.</div><div class="form-grid">${configInput("community", "Community string", "", index, { type: "password", full: true, placeholder: target.hasCommunity ? "Saved credential · leave blank to keep" : "Read-only community", hint: target.hasCommunity ? "A credential is saved. Enter a new value only to replace it." : "Use a read-only community with limited access." })}</div></div><div class="target-credential-group v3-credentials" ${version !== "3" ? "hidden" : ""}><div class="form-grid">${configInput("username", "Username", target.username, index, { placeholder: "snmp-reader" })}${configSelect("securityLevel", "Security level", target.securityLevel || "authPriv", index, [["authPriv", "Auth + privacy · recommended"], ["authNoPriv", "Authentication only"], ["noAuthNoPriv", "No authentication"]])}${configInput("contextName", "Context name", target.contextName, index, { placeholder: "Default context" })}${configSelect("authProtocol", "Authentication", target.authProtocol || "SHA256", index, protocols)}<div class="v3-auth-field target-field-wrap" ${(target.securityLevel || "authPriv") === "noAuthNoPriv" ? "hidden" : ""}>${configInput("authPassword", "Authentication password", "", index, { type: "password", full: true, placeholder: target.hasAuthPassword ? "Saved credential · leave blank to keep" : "Authentication password", hint: target.hasAuthPassword ? "A password is saved. Leave blank to keep it." : "Required for authenticated v3 security levels." })}</div>${configSelect("privProtocol", "Privacy encryption", target.privProtocol || "AES", index, privacy)}<div class="v3-priv-field target-field-wrap" ${(target.securityLevel || "authPriv") !== "authPriv" ? "hidden" : ""}>${configInput("privPassword", "Privacy password", "", index, { type: "password", full: true, placeholder: target.hasPrivPassword ? "Saved credential · leave blank to keep" : "Privacy password", hint: target.hasPrivPassword ? "A password is saved. Leave blank to keep it." : "Required for auth + privacy." })}</div></div></div><div class="target-divider"></div><div class="target-section-heading"><div><strong>Collect from this switch</strong><small>Each source uses SNMP MIBs exposed by the device.</small></div></div><div class="collector-grid">${configToggle("system", "System identity", "Name and description", collect.system !== false)}${configToggle("interfaces", "Port table", "Interface names, state, speed", collect.interfaces !== false)}${configToggle("lldp", "LLDP neighbors", "IEEE neighbor announcements", collect.lldp !== false)}${configToggle("cdp", "CDP neighbors", "Cisco neighbor announcements", collect.cdp !== false)}${configToggle("fdb", "MAC forwarding", "Learned MAC to switch port", collect.fdb !== false)}</div><details class="target-advanced"><summary>Timeouts & retries</summary><div class="form-grid">${configInput("timeoutMs", "Timeout (ms)", target.timeoutMs ?? 1500, index, { type: "number", min: 100, max: 5000, required: true })}${configInput("retries", "Retries", target.retries ?? 1, index, { type: "number", min: 0, max: 2, required: true })}</div></details></div></article>`;
+  return `<article class="snmp-target" data-target-id="${esc(target.id || crypto.randomUUID())}" data-original-version="${esc(version)}" data-original-host="${esc(target.host || "")}" data-original-port="${esc(target.port ?? 161)}" data-has-community="${target.hasCommunity ? "true" : "false"}" data-has-auth-password="${target.hasAuthPassword ? "true" : "false"}" data-has-priv-password="${target.hasPrivPassword ? "true" : "false"}"><div class="target-header"><div><span class="target-icon">${svg("switch", 20)}</span><span><strong>Switch ${String(index).padStart(2, "0")}</strong><small>Explicit management address</small></span></div><button type="button" class="icon-button" data-action="remove-snmp-target" aria-label="Remove switch target" title="Remove switch target">${svg("trash", 17)}</button></div><div class="target-body"><div class="form-grid">${configInput("host", "Management IPv4 address", target.host, index, { placeholder: "192.168.1.2", required: true, hint: "Must be inside an authorized CIDR or inclusive range in the agent's local config." })}${configInput("port", "UDP port", target.port ?? 161, index, { type: "number", min: 1, max: 65535, required: true })}${configSelect("version", "SNMP version", version, index, [["3", "SNMP v3 · recommended"], ["2c", "SNMP v2c"], ["1", "SNMP v1"]], { full: true })}</div><div class="target-credential-group legacy-credentials" ${version === "3" ? "hidden" : ""}><div class="config-advisory amber">SNMP v1 and v2c send the community string without encryption on the local network. Use v3 with authentication and privacy where supported.</div><div class="form-grid">${configInput("community", "Community string", "", index, { type: "password", full: true, placeholder: target.hasCommunity ? "Saved credential · leave blank to keep" : "Read-only community", hint: target.hasCommunity ? "A credential is saved. Enter a new value only to replace it." : "Use a read-only community with limited access." })}</div></div><div class="target-credential-group v3-credentials" ${version !== "3" ? "hidden" : ""}><div class="form-grid">${configInput("username", "Username", target.username, index, { placeholder: "snmp-reader" })}${configSelect("securityLevel", "Security level", target.securityLevel || "authPriv", index, [["authPriv", "Auth + privacy · recommended"], ["authNoPriv", "Authentication only"], ["noAuthNoPriv", "No authentication"]])}${configInput("contextName", "Context name", target.contextName, index, { placeholder: "Default context" })}${configSelect("authProtocol", "Authentication", target.authProtocol || "SHA256", index, protocols)}<div class="v3-auth-field target-field-wrap" ${(target.securityLevel || "authPriv") === "noAuthNoPriv" ? "hidden" : ""}>${configInput("authPassword", "Authentication password", "", index, { type: "password", full: true, placeholder: target.hasAuthPassword ? "Saved credential · leave blank to keep" : "Authentication password", hint: target.hasAuthPassword ? "A password is saved. Leave blank to keep it." : "Required for authenticated v3 security levels." })}</div>${configSelect("privProtocol", "Privacy encryption", target.privProtocol || "AES", index, privacy)}<div class="v3-priv-field target-field-wrap" ${(target.securityLevel || "authPriv") !== "authPriv" ? "hidden" : ""}>${configInput("privPassword", "Privacy password", "", index, { type: "password", full: true, placeholder: target.hasPrivPassword ? "Saved credential · leave blank to keep" : "Privacy password", hint: target.hasPrivPassword ? "A password is saved. Leave blank to keep it." : "Required for auth + privacy." })}</div></div></div><div class="target-divider"></div><div class="target-section-heading"><div><strong>Collect from this switch</strong><small>Each source uses SNMP MIBs exposed by the device.</small></div></div><div class="collector-grid">${configToggle("system", "System details", "System description (sysDescr)", collect.system !== false)}${configToggle("interfaces", "Port table", "Interface names, state, speed", collect.interfaces !== false)}${configToggle("lldp", "LLDP neighbors", "IEEE neighbor announcements", collect.lldp !== false)}${configToggle("cdp", "CDP neighbors", "Cisco neighbor announcements", collect.cdp !== false)}${configToggle("fdb", "MAC forwarding", "Learned MAC to switch port", collect.fdb !== false)}</div><details class="target-advanced"><summary>Timeouts & retries</summary><div class="form-grid">${configInput("timeoutMs", "Timeout (ms)", target.timeoutMs ?? 1500, index, { type: "number", min: 100, max: 5000, required: true })}${configInput("retries", "Retries", target.retries ?? 1, index, { type: "number", min: 0, max: 2, required: true })}</div></details></div></article>`;
 }
 function renderDiscoveryConfigModal(agent, config) {
   const snmp = config?.snmp || { enabled: false, targets: [] };
   const targets = snmp.targets || [];
-  return `<div class="modal-backdrop" data-action="close-modal"><section class="modal discovery-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">DISCOVERY SETTINGS</p><h2 id="modal-title">Configure ${esc(agent?.name || agent?.hostname || "agent")}</h2><p>Choose managed switches and the observations this agent collects.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><form id="discovery-config-form" data-agent-id="${esc(agent?.id || "")}"><div class="config-intro"><span class="config-intro-icon">${svg("network", 25)}</span><div><strong>Switch intelligence</strong><p>Poll explicit switch targets for identity, interfaces, neighbors, and MAC forwarding entries. Targets must fall inside this agent's locally authorized IPv4 CIDRs or inclusive ranges; add a management /32 or a range covering the switch IP when needed. By default, larger scopes rotate through scans of up to 1,024 addresses per pass.</p></div><label class="master-switch" aria-label="Enable SNMP discovery"><input id="snmp-enabled" type="checkbox" ${snmp.enabled ? "checked" : ""}><i></i></label></div><div class="config-advisory">For the broadest secure compatibility, use SNMP v3 with <strong>authPriv</strong> and a read-only account. LLDP and CDP data depends on what each switch exposes through SNMP.</div><div class="target-list" id="snmp-target-list">${targets.map((target, index) => renderSnmpTarget(target, index + 1)).join("")}</div><button type="button" class="add-target" data-action="add-snmp-target">${svg("plus", 18)}Add switch target <span>${n(targets.length)} / 32</span></button><p class="config-footnote">Credentials are write-only in this form. A blank password keeps the saved value. The API needs <code>PATCHNEST_CREDENTIAL_KEY</code> configured to store them securely.</p><div id="config-error" class="config-error" role="alert" hidden></div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">Save discovery settings</button></div></form></div></section></div>`;
+  return `<div class="modal-backdrop" data-action="close-modal"><section class="modal discovery-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">DISCOVERY SETTINGS</p><h2 id="modal-title">Configure ${esc(agent?.name || agent?.hostname || "agent")}</h2><p>Choose managed switches and the observations this agent collects.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><form id="discovery-config-form" data-agent-id="${esc(agent?.id || "")}"><div class="config-intro"><span class="config-intro-icon">${svg("network", 25)}</span><div><strong>Switch intelligence</strong><p>Poll explicit switch targets for hostnames, system details, interfaces, neighbors, and MAC forwarding entries. The agent always reads each switch hostname with SNMP sysName, even when System details is off. Targets must fall inside this agent's locally authorized IPv4 CIDRs or inclusive ranges; add a management /32 or a range covering the switch IP when needed. By default, larger scopes rotate through scans of up to 1,024 addresses per pass.</p></div><label class="master-switch" aria-label="Enable SNMP discovery"><input id="snmp-enabled" type="checkbox" ${snmp.enabled ? "checked" : ""}><i></i></label></div><div class="config-advisory">For the broadest secure compatibility, use SNMP v3 with <strong>authPriv</strong> and a read-only account. LLDP and CDP data depends on what each switch exposes through SNMP.</div><div class="target-list" id="snmp-target-list">${targets.map((target, index) => renderSnmpTarget(target, index + 1)).join("")}</div><button type="button" class="add-target" data-action="add-snmp-target">${svg("plus", 18)}Add switch target <span>${n(targets.length)} / 32</span></button><p class="config-footnote">Credentials are write-only in this form. A blank password keeps the saved value. The API needs <code>PATCHNEST_CREDENTIAL_KEY</code> configured to store them securely.</p><div id="config-error" class="config-error" role="alert" hidden></div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">Save discovery settings</button></div></form></div></section></div>`;
 }
 function renderInstallModal() {
   const sites = state.tenancy?.sites || [];
@@ -1350,7 +1353,7 @@ function renderRackEquipmentModal() {
   const itemPower = keepExisting ? existing.powerDrawWatts : prefill.powerDrawWatts ?? 0;
   const itemNotes = prefill.notes ?? existing?.notes ?? "";
   const cards = rackEquipmentPresets.map((item) => `<button type="button" class="rack-equipment-preset ${item.key === preset.key ? "selected" : ""}" data-action="rack-choose-preset" data-preset="${item.key}" aria-pressed="${item.key === preset.key}"><span class="rack-equipment-preset-icon">${svg(item.icon, 19)}</span><span><strong>${esc(item.label)}</strong><small>${esc(item.description)}</small></span><span class="rack-equipment-preset-face">${rackFacePattern(item)}</span></button>`).join("");
-  return `<div class="modal-backdrop" data-action="close-modal"><section class="modal rack-equipment-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">RACK STUDIO</p><h2 id="modal-title">${existing ? "Edit rack item" : "Add rack equipment"}</h2><p>${existing ? "Update its rack position and details in" : "Choose a cabinet item, then name and size it for"} ${esc(rack.name)}.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="rack-equipment-layout"><div class="rack-equipment-catalog"><p class="eyebrow">COMMON RACK ITEMS</p><div class="rack-equipment-preset-list">${cards}</div></div><div class="rack-equipment-config"><div class="rack-equipment-selected"><span>${svg(preset.icon, 22)}</span><div><p class="eyebrow">SELECTED EQUIPMENT</p><strong>${esc(preset.label)}</strong><small>${esc(preset.description)}</small></div></div><form id="record-form" data-kind="device" data-rack-equipment="true" data-id="${esc(existing?.id || "")}"><input type="hidden" name="type" value="${esc(itemType)}"><input type="hidden" name="rackId" value="${esc(rack.id)}">${siteId ? `<input type="hidden" name="siteId" value="${esc(siteId)}">` : ""}<input type="hidden" name="status" value="${esc(existing?.status || "unknown")}"><div class="form-grid">${field("name", "Name", itemName, { required: true, placeholder: "Name this rack item" })}${field("rackUnit", "Bottom unit (U)", unit, { type: "number", required: true, min: 1, max: rack.heightU, hint: `Choose from U1 to U${rack.heightU}.` })}${field("rackHeightU", "Height (U)", itemHeight, { type: "number", required: true, min: 1, max: rack.heightU, hint: "Adjust to match your actual equipment." })}${field("powerDrawWatts", "Power draw (W)", itemPower, { type: "number", min: 0, hint: "Leave at 0 for passive equipment." })}${field("notes", "Notes", itemNotes, { type: "textarea", full: true, placeholder: "Optional mounting or cabling notes" })}</div><div class="rack-equipment-form-foot"><p>${unit ? `Starting at U${unit}.` : "Choose an open unit in the rack, or enter its number here."} Each item occupies its full U height.</p><div id="rack-equipment-error" class="rack-equipment-error" role="alert" hidden></div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">${existing ? "Save rack item" : "Place rack item"}</button></div></div></form><button type="button" class="rack-equipment-device-link" data-action="rack-add-network-device">${existing ? "Open the full device editor" : "Need a server or switch? Open the full device form"} ${svg("chevron", 14)}</button></div></div></section></div>`;
+  return `<div class="modal-backdrop" data-action="close-modal"><section class="modal rack-equipment-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">RACK STUDIO</p><h2 id="modal-title">${existing ? "Edit rack item" : "Add rack equipment"}</h2><p>${existing ? "Update its rack position and details in" : "Choose a cabinet item, then name and size it for"} ${esc(rack.name)}.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="rack-equipment-layout"><div class="rack-equipment-catalog"><p class="eyebrow">COMMON RACK ITEMS</p><div class="rack-equipment-preset-list">${cards}</div></div><div class="rack-equipment-config"><div class="rack-equipment-selected"><span>${svg(preset.icon, 22)}</span><div><p class="eyebrow">SELECTED EQUIPMENT</p><strong>${esc(preset.label)}</strong><small>${esc(preset.description)}</small></div></div><form id="record-form" data-kind="device" data-rack-equipment="true" data-id="${esc(existing?.id || "")}"><input type="hidden" name="type" value="${esc(itemType)}"><input type="hidden" name="rackId" value="${esc(rack.id)}">${siteId ? `<input type="hidden" name="siteId" value="${esc(siteId)}">` : ""}<input type="hidden" name="status" value="${esc(existing?.status || "unknown")}"><div class="form-grid">${existing?.nameOverride ? field("nameOverride", "Display name override", itemName, { maxLength: 120, placeholder: "Name this rack item", hint: "Clear to use the saved rack item name." }) : field("name", "Name", itemName, { required: true, placeholder: "Name this rack item" })}${field("rackUnit", "Bottom unit (U)", unit, { type: "number", required: true, min: 1, max: rack.heightU, hint: `Choose from U1 to U${rack.heightU}.` })}${field("rackHeightU", "Height (U)", itemHeight, { type: "number", required: true, min: 1, max: rack.heightU, hint: "Adjust to match your actual equipment." })}${field("powerDrawWatts", "Power draw (W)", itemPower, { type: "number", min: 0, hint: "Leave at 0 for passive equipment." })}${field("notes", "Notes", itemNotes, { type: "textarea", full: true, placeholder: "Optional mounting or cabling notes" })}</div><div class="rack-equipment-form-foot"><p>${unit ? `Starting at U${unit}.` : "Choose an open unit in the rack, or enter its number here."} Each item occupies its full U height.</p><div id="rack-equipment-error" class="rack-equipment-error" role="alert" hidden></div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">${existing ? "Save rack item" : "Place rack item"}</button></div></div></form><button type="button" class="rack-equipment-device-link" data-action="rack-add-network-device">${existing ? "Open the full device editor" : "Need a server or switch? Open the full device form"} ${svg("chevron", 14)}</button></div></div></section></div>`;
 }
 function rackEquipmentError(message) {
   const error = document.getElementById("rack-equipment-error");
@@ -1362,6 +1365,13 @@ function rackEquipmentError(message) {
 function renderModal() {
   const { kind, id, prefill = {} } = state.modal;
   if (kind === "rack-equipment") return renderRackEquipmentModal();
+  if (kind === "device-name") {
+    const device = byId(id, state.data.devices);
+    if (!device) return "";
+    const discovered = device.observedHostname || device.hostname || device.ip || "Not observed yet";
+    const fallback = device.source === "agent" ? "discovered hostname" : "saved device name";
+    return `<div class="modal-backdrop" data-action="close-modal"><section class="modal device-name-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">DEVICE IDENTITY</p><h2 id="modal-title">Choose a display name</h2><p>Give this device a familiar label throughout Patchnest.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><div class="device-name-source"><span>${svg(deviceIcon(device), 19)}</span><div><small>${device.source === "agent" ? "DISCOVERED HOSTNAME" : "DOCUMENTED IDENTITY"}</small><strong>${esc(discovered)}</strong></div></div><form id="device-name-form" data-id="${esc(id)}"><div class="form-grid">${field("nameOverride", "Display name override", device.nameOverride || "", { full: true, placeholder: "e.g. Main office core switch", maxLength: 120, hint: device.source === "agent" ? `Leave blank to use the ${fallback}. Scans keep updating the observed hostname.` : `Leave blank to use the ${fallback}.` })}</div><div class="form-actions"><button type="button" class="btn quiet device-name-clear" data-action="clear-device-name-override" ${device.nameOverride ? "" : "disabled"}>Clear override</button><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">Save name</button></div></form></div></section></div>`;
+  }
   if (kind === "site-form") {
     const site = state.tenancy?.sites?.find((entry) => entry.id === id);
     return `<div class="modal-backdrop" data-action="close-modal"><section class="modal site-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">${site ? "SITE DETAILS" : "NEW LOCATION"}</p><h2 id="modal-title">${site ? "Edit site" : "Add a site"}</h2><p>Give this network location a clear name for inventory and agents.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><form id="site-form" data-id="${esc(id || "")}"><div class="form-grid">${field("name", "Site name", site?.name || "", { required: true, placeholder: "Toronto office" })}${field("location", "Location or address", site?.location || "", { placeholder: "Toronto, Ontario" })}</div><div class="form-actions">${site ? `<button type="button" class="btn danger" data-action="delete-site" data-id="${esc(site.id)}">Delete site</button>` : ""}<button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button class="btn primary" type="submit">${site ? "Save site" : "Create site"}</button></div></form></div></section></div>`;
@@ -1396,6 +1406,8 @@ function renderModal() {
   };
   const [label, item] = map[kind] || ["Record", null];
   const obj = { ...item, ...prefill };
+  const discoveredDevice = kind === "device" && item?.source === "agent";
+  const usesNameOverride = discoveredDevice || Boolean(item?.nameOverride);
   const siteOptions = (state.tenancy?.sites || []).map((site) => [site.id, site.name]);
   const recordSiteId = obj.siteId || activeSite()?.id || siteOptions[0]?.[0] || "";
   const cableSiteId = byId(obj.fromDeviceId, state.data.devices)?.siteId || activeSite()?.id || null;
@@ -1430,10 +1442,16 @@ function renderModal() {
       field("notes", "Notes", obj.notes, { type: "textarea", full: true });
   if (kind === "device")
     fields =
-      field("name", "Device name", obj.name, {
-        required: true,
-        placeholder: "core-switch-01",
-      }) +
+      (usesNameOverride
+        ? field("nameOverride", "Display name override", obj.nameOverride || "", {
+            maxLength: 120,
+            placeholder: "e.g. Main office core switch",
+            hint: discoveredDevice ? "Optional. Clear this to follow the hostname discovered by the agent." : "Optional. Clear this to use the saved device name.",
+          })
+        : field("name", "Device name", obj.name, {
+            required: true,
+            placeholder: "core-switch-01",
+          })) +
       siteField +
       selectField(
         "type",
@@ -1441,9 +1459,11 @@ function renderModal() {
         obj.type || "server",
         deviceTypes.map((v) => [v, v.charAt(0).toUpperCase() + v.slice(1)]),
       ) +
-      field("hostname", "Hostname", obj.hostname, {
-        placeholder: "host.local",
-      }) +
+      (discoveredDevice
+        ? `<div class="field"><label>Discovered hostname</label><div class="device-name-readonly">${esc(obj.observedHostname || obj.hostname || "Not observed yet")}</div><small>Updated by the agent during discovery.</small></div>`
+        : field("hostname", "Hostname", obj.hostname, {
+            placeholder: "host.local",
+          })) +
       field("ip", "IP address", obj.ip, { placeholder: "192.168.1.10" }) +
       field("mac", "MAC address", obj.mac, {
         placeholder: "AA:BB:CC:DD:EE:FF",
@@ -1779,10 +1799,41 @@ async function submitDiscoveryConfig(form) {
     configError(err.status === 409 ? "This agent's configuration changed in another session. Close and reopen settings before saving." : err.message);
   }
 }
+async function submitDeviceName(form) {
+  const device = byId(form.dataset.id, state.data.devices);
+  if (!device) return;
+  const override = String(new FormData(form).get("nameOverride") || "").trim() || null;
+  if (override === (device.nameOverride || null)) {
+    state.modal = null;
+    render();
+    return;
+  }
+  const button = form.querySelector('button[type="submit"]');
+  button.disabled = true;
+  try {
+    if (state.demo) {
+      device.nameOverride = override;
+      state.modal = null;
+      render();
+      notify("Preview updated. Start the API to save permanent changes.");
+    } else {
+      await api(`/api/devices/${encodeURIComponent(device.id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ nameOverride: override }),
+      });
+      state.modal = null;
+      await loadAll(true);
+      notify(override ? "Display name saved." : "Display name reset to the discovered or saved name.");
+    }
+  } catch (err) {
+    button.disabled = false;
+    notify(err.message, true);
+  }
+}
 async function submitRecord(form) {
   const kind = form.dataset.kind;
   const id = form.dataset.id;
-  const values = Object.fromEntries(new FormData(form).entries());
+  let values = Object.fromEntries(new FormData(form).entries());
   const numberFields =
     {
       rack: ["heightU", "powerCapacityWatts"],
@@ -1798,6 +1849,14 @@ async function submitRecord(form) {
         : Number(values[key]);
   }
   if (kind === "device") {
+    const existingDevice = id ? byId(id, state.data.devices) : null;
+    if ("nameOverride" in values) values.nameOverride = String(values.nameOverride).trim() || null;
+    if (existingDevice?.source === "agent" && form.dataset.rackEquipment !== "true") {
+      delete values.name;
+      delete values.hostname;
+    } else if (existingDevice?.nameOverride) {
+      delete values.name;
+    }
     values.rackId = values.rackId || null;
     if (form.dataset.rackEquipment === "true" && id) delete values.vlanId;
     else values.vlanId = values.vlanId || null;
@@ -1815,6 +1874,10 @@ async function submitRecord(form) {
         rackEquipmentError("Those rack units are occupied. Choose another position.");
         return;
       }
+    }
+    if (existingDevice?.source === "agent" && form.dataset.rackEquipment !== "true") {
+      values = Object.fromEntries(Object.entries(values).filter(([key, value]) =>
+        String(existingDevice[key] ?? "") !== String(value ?? "")));
     }
   }
   if (kind === "log") {
@@ -1835,6 +1898,11 @@ async function submitRecord(form) {
   }[kind];
   const route = kind === "log" ? "service-logs" : key;
   try {
+    if (kind === "device" && id && !Object.keys(values).length) {
+      state.modal = null;
+      render();
+      return;
+    }
     if (state.demo) {
       if (id) {
         const existing = byId(id, state.data[key]);
@@ -2241,6 +2309,27 @@ document.addEventListener("click", async (event) => {
     }
     state.modal = { kind: "device", id: state.modal?.id, prefill };
     render();
+    return;
+  }
+  if (action === "rename-device") {
+    let device = byId(actionEl.dataset.id, state.data.devices);
+    if (!device && !state.demo) {
+      await loadAll(true);
+      device = byId(actionEl.dataset.id, state.data.devices);
+    }
+    if (!device) return;
+    state.modal = { kind: "device-name", id: device.id };
+    render();
+    document.querySelector('#device-name-form [name="nameOverride"]')?.focus();
+    return;
+  }
+  if (action === "clear-device-name-override") {
+    const input = document.querySelector('#device-name-form [name="nameOverride"]');
+    if (input) {
+      input.value = "";
+      input.focus();
+      actionEl.disabled = true;
+    }
     return;
   }
   if (action === "edit-device") {
@@ -2804,6 +2893,11 @@ document.addEventListener("submit", async (event) => {
     await submitRecord(event.target);
     return;
   }
+  if (event.target.id === "device-name-form") {
+    event.preventDefault();
+    await submitDeviceName(event.target);
+    return;
+  }
   if (event.target.id === "auth-join-form") {
     event.preventDefault();
     const form = event.target;
@@ -2918,6 +3012,10 @@ document.addEventListener("submit", async (event) => {
   }
 });
 document.addEventListener("input", (event) => {
+  if (event.target.matches('#device-name-form [name="nameOverride"]')) {
+    const clear = document.querySelector('.device-name-clear');
+    if (clear) clear.disabled = !event.target.value.trim();
+  }
   if (event.target.id === "device-search") {
     const cursor = event.target.selectionStart;
     state.search = event.target.value;

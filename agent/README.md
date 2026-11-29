@@ -42,7 +42,7 @@ To keep scanning, omit `-once`. The default interval is 15 minutes. Set `scan_in
 
 After the agent registers, open **Agents**, select it, and enable SNMP discovery. Add each switch by its management IPv4 address. Each target can use SNMPv1, v2c, or v3, an alternate UDP port, a request timeout, retries, and an SNMPv3 context name. For v1/v2c, supply a community string. For v3, choose `noAuthNoPriv`, `authNoPriv`, or `authPriv` with the matching username, authentication password, and privacy password. Supported authentication algorithms are MD5, SHA, SHA224, SHA256, SHA384, and SHA512. Privacy options are DES, AES, AES192, AES256, AES192C, and AES256C. Prefer v3 with authentication and privacy where the switch supports it; older versions and algorithms are available for legacy equipment.
 
-The System, Interfaces, LLDP, CDP, and Forwarding table switches are independent for each target. LLDP/CDP are read from the switch's SNMP MIBs; the agent does not sniff link-layer packets. Interface and bridge port indices are joined to place neighbors and learned MAC addresses on switch ports. If a switch has no Q-BRIDGE forwarding table, the agent tries BRIDGE-MIB. A shared filtering database may prevent assigning a unique VLAN to a learned MAC, so such entries omit the VLAN.
+The agent queries the switch's SNMP `sysName.0` for its hostname on every target. If it is unavailable and LLDP collection is enabled, it tries the local LLDP system name. The System option collects the system description; Interfaces, LLDP, CDP, and Forwarding table options control their respective data. LLDP/CDP are read from the switch's SNMP MIBs; the agent does not sniff link-layer packets. Interface and bridge port indices are joined to place neighbors and learned MAC addresses on switch ports. If a switch has no Q-BRIDGE forwarding table, the agent tries BRIDGE-MIB. A shared filtering database may prevent assigning a unique VLAN to a learned MAC, so such entries omit the VLAN.
 
 The agent fetches the latest settings from `GET /api/agents/<agentId>/config` using its own token before each scan. Credentials stay in memory and are never written to the agent's state file. If the API cannot provide settings, TCP host discovery continues. SNMP errors and truncated tables are included as target diagnostics in the web app.
 
@@ -53,7 +53,7 @@ The API contract is:
 ```text
 POST /api/agents/register
 X-Bootstrap-Key: <site enrollment key>
-{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.5.3"}
+{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.5.4"}
 {"agentId":"...","token":"...","siteId":"...","siteName":"Toronto","tenantId":"..."}
 
 GET /api/agents/<agentId>/config
@@ -66,11 +66,11 @@ Authorization: Bearer <agent token>
 
 POST /api/agents/<agentId>/status
 Authorization: Bearer <agent token>
-{"version":"0.5.3","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","totalAuthorizedHosts":254,"maxHosts":1024,"updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
+{"version":"0.5.4","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","totalAuthorizedHosts":254,"maxHosts":1024,"updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
 
 GET /api/agents/<agentId>/update
 Authorization: Bearer <agent token>
-{"desiredVersion":"0.5.3"}
+{"desiredVersion":"0.5.4"}
 ```
 
 ## Install on Linux (systemd)
@@ -85,7 +85,7 @@ awk '$2 == "install-linux.sh" { print }' SHA256SUMS | sha256sum -c - && sudo bas
 
 The last command runs the installer only after its checksum matches. The installer then downloads the matching binary and project license, verifies both against `SHA256SUMS`, and installs a license copy under `/usr/share/doc/patchnest-agent/`; this guided path needs `curl` and `sha256sum` on the host. On ARM64, it selects the ARM64 binary automatically.
 
-For a host with `wget` but no `curl`, download the installer, binary, license, and checksums from one pinned release. Change `v0.5.3` to the version shown on **Agents** when a newer release is available:
+For a host with `wget` but no `curl`, download the installer, binary, license, and checksums from one pinned release. Change `v0.5.4` to the version shown on **Agents** when a newer release is available:
 
 ```sh
 patchnest_arch="$(uname -m)"
@@ -94,7 +94,7 @@ case "$patchnest_arch" in
   aarch64|arm64) patchnest_arch=arm64 ;;
   *) echo 'Unsupported Linux architecture' >&2; false ;;
 esac &&
-patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.5.3' &&
+patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.5.4' &&
 wget -O install-linux.sh "$patchnest_base/install-linux.sh" &&
 wget -O "patchnest-agent-linux-$patchnest_arch" "$patchnest_base/patchnest-agent-linux-$patchnest_arch" &&
 wget -O LICENSE "$patchnest_base/LICENSE" &&
@@ -116,7 +116,7 @@ Download `Patchnest-Agent-Setup-amd64.exe` (x64) or `Patchnest-Agent-Setup-arm64
 
 If the first enrollment fails, rerun setup with the corrected HTTPS URL and the site enrollment key. The wizard treats a saved configuration without registration state as unfinished, so it uses the new entries. For an enrolled agent, **Keep existing settings** preserves the scan scope, budget, name, interval, and update preference, while a newly entered server URL or selected PEM certificate replaces its saved value. Changing the server URL requires the site's enrollment key for a new registration. Setup reports the effective URL before enrollment so you can catch a wrong address in the installation log.
 
-Installer 0.5.2 can show **Installation Aborted** even after its log says the Windows service is running. The service may already be active, but setup stopped before writing the uninstaller and Installed Apps entry. Check the agent in Patchnest or run `Get-Service PatchnestAgent`, then rerun installer 0.5.3 to complete Windows registration.
+Installer 0.5.2 can show **Installation Aborted** even after its log says the Windows service is running. The service may already be active, but setup stopped before writing the uninstaller and Installed Apps entry. Check the agent in Patchnest or run `Get-Service PatchnestAgent`, then rerun installer 0.5.3 or later to complete Windows registration.
 
 For an offline or scripted installation, build or download the matching agent `.exe` and keep `install-windows.ps1` and `LICENSE` beside it. In an elevated PowerShell window:
 

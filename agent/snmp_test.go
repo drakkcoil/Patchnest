@@ -14,12 +14,20 @@ import (
 
 type fakeSNMPReader struct {
 	getPacket *gosnmp.SnmpPacket
+	getPackets map[string]*gosnmp.SnmpPacket
+	getErrors map[string]error
+	getCalls []string
 	columns map[string][]gosnmp.SnmpPDU
 	walkCalls int
 	bulkCalls int
 }
 
-func (f *fakeSNMPReader) Get(_ []string) (*gosnmp.SnmpPacket, error) {
+func (f *fakeSNMPReader) Get(oids []string) (*gosnmp.SnmpPacket, error) {
+	if len(oids) == 1 {
+		f.getCalls = append(f.getCalls, oids[0])
+		if err := f.getErrors[oids[0]]; err != nil { return nil, err }
+		if f.getPackets != nil { return f.getPackets[oids[0]], nil }
+	}
 	if f.getPacket == nil { return nil, errors.New("unavailable") }
 	return f.getPacket, nil
 }
@@ -146,6 +154,73 @@ func TestCollectSwitchTablesAndPortMappings(t *testing.T) {
 	if !reflect.DeepEqual(result.FDB, []snmpFDBEntry{{MAC: "aa:bb:cc:dd:ee:ff", BridgePort: 5, IfIndex: 12, VLAN: 20}}) {
 		t.Fatalf("unexpected VLAN-aware FDB: %+v", result.FDB)
 	}
+}
+
+func TestCollectSwitchHostnameWithoutSystemDescription(t *testing.T) {
+	f := &fakeSNMPReader{
+		getPackets: map[string]*gosnmp.SnmpPacket{
+			oidSysName: {Variables: []gosnmp.SnmpPDU{{Name: "." + oidSysName, Type: gosnmp.OctetString, Value: []byte("edge-switch-3.example")}}},
+		},
+		getErrors: map[string]error{oidSysDescription: errors.New("sysDescr unavailable")},
+		columns: map[string][]gosnmp.SnmpPDU{},
+	}
+	withoutSystem := switchObservation{IP: "192.168.40.3"}
+	collectSNMP(f, "2c", snmpCollect{LLDP: true}, &withoutSystem)
+	if withoutSystem.SystemName != "edge-switch-3.example" || withoutSystem.Error != "" {
+		t.Fatalf("hostname should be reported for neighbor-only scans: %+v", withoutSystem)
+	}
+	if !reflect.DeepEqual(f.getCalls, []string{oidSysName}) {
+		t.Fatalf("unexpected SNMP queries with system collection off: %v", f.getCalls)
+	}
+	f.getCalls = nil
+	withSystem := switchObservation{IP: "192.168.40.3"}
+	collectSNMP(f, "2c", snmpCollect{System: true}, &withSystem)
+	if withSystem.SystemName != "edge-switch-3.example" || withSystem.Error != "" || len(withSystem.Warnings) != 1 {
+		t.Fatalf("a failed description lookup should not discard the hostname: %+v", withSystem)
+	}
+	if !reflect.DeepEqual(f.getCalls, []string{oidSysName, oidSysDescription}) {
+		t.Fatalf("unexpected system identity queries: %v", f.getCalls)
+	}
+}
+
+func TestCollectSwitchHostnameFallsBackToLocalLLDPName(t *testing.T) {
+	f := &fakeSNMPReader{
+		getPackets: map[string]*gosnmp.SnmpPacket{
+			oidSysName: {Variables: []gosnmp.SnmpPDU{{Name: "." + oidSysName, Type: gosnmp.NoSuchInstance}}},
+			oidLLDPLocSystemName: {Variables: []gosnmp.SnmpPDU{{Name: "." + oidLLDPLocSystemName, Type: gosnmp.OctetString, Value: []byte("distribution-01")}}},
+		},
+		columns: map[string][]gosnmp.SnmpPDU{},
+	}
+	result := switchObservation{IP: "192.168.40.4"}
+	collectSNMP(f, "2c", snmpCollect{LLDP: true}, &result)
+	if result.SystemName != "distribution-01" || result.Error != "" {
+		t.Fatalf("local LLDP name should identify the polled switch: %+v", result)
+	}
+	if !reflect.DeepEqual(f.getCalls, []string{oidSysName, oidLLDPLocSystemName}) {
+		t.Fatalf("unexpected identity queries: %v", f.getCalls)
+	}
+}
+
+func TestSuccessfulSwitchPollWarnsWhenHostnameUnavailable(t *testing.T) {
+	f := &fakeSNMPReader{
+		getPackets: map[string]*gosnmp.SnmpPacket{
+			oidSysName: {Variables: []gosnmp.SnmpPDU{{Name: "." + oidSysName, Type: gosnmp.NoSuchInstance}}},
+			oidLLDPLocSystemName: {Variables: []gosnmp.SnmpPDU{{Name: "." + oidLLDPLocSystemName, Type: gosnmp.NoSuchInstance}}},
+		},
+		columns: map[string][]gosnmp.SnmpPDU{oidIfName: {pdu(oidIfName, "7", []byte("Gi1/0/7"))}},
+	}
+	result := switchObservation{IP: "192.168.40.5"}
+	collectSNMP(f, "2c", snmpCollect{Interfaces: true, LLDP: true}, &result)
+	if result.Error != "" || len(result.Interfaces) != 1 || result.SystemName != "" {
+		t.Fatalf("expected a successful interface poll without a hostname: %+v", result)
+	}
+	if !reflect.DeepEqual(result.Warnings, []string{"No switch hostname was available from SNMP sysName or LLDP local system name"}) {
+		t.Fatalf("missing or unexpected hostname warning: %v", result.Warnings)
+	}
+	f.getCalls = nil
+	bounded := switchObservation{IP: "192.168.40.5", Warnings: make([]string, 16)}
+	collectSNMP(f, "2c", snmpCollect{Interfaces: true, LLDP: true}, &bounded)
+	if len(bounded.Warnings) != 16 { t.Fatalf("warning limit exceeded: %d", len(bounded.Warnings)) }
 }
 
 func TestFDBFallsBackToBridgeMIB(t *testing.T) {

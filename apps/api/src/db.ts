@@ -58,6 +58,7 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
     CREATE TABLE IF NOT EXISTS devices (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
+      name_override TEXT,
       hostname TEXT NOT NULL DEFAULT '',
       ip TEXT NOT NULL DEFAULT '',
       mac TEXT NOT NULL DEFAULT '',
@@ -279,6 +280,9 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
     db.exec("ALTER TABLE racks ADD COLUMN floor TEXT NOT NULL DEFAULT ''");
   }
   const deviceColumns = db.prepare('PRAGMA table_info(devices)').all() as Array<{ name: string }>;
+  if (!deviceColumns.some((column) => column.name === 'name_override')) {
+    db.exec('ALTER TABLE devices ADD COLUMN name_override TEXT');
+  }
   if (!deviceColumns.some((column) => column.name === 'vlan_id')) {
     db.exec('ALTER TABLE devices ADD COLUMN vlan_id TEXT REFERENCES vlans(id) ON DELETE SET NULL');
   }

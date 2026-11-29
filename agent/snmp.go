@@ -333,17 +333,22 @@ type snmpReader interface {
 }
 
 func collectSNMP(reader snmpReader, version string, flags snmpCollect, result *switchObservation) {
+	// A switch's own sysName is its best available identity. Collect it even
+	// when the optional System collector is off, so port/neighbor-only scans
+	// can still name their switch in the device inventory.
+	var nameErr error
+	result.SystemName, nameErr = readSNMPText(reader, oidSysName)
 	if flags.System {
-		if packet, err := reader.Get([]string{oidSysName, oidSysDescription}); err == nil && packet != nil && packet.Error == gosnmp.NoError {
-			for _, pdu := range packet.Variables {
-				switch strings.TrimPrefix(pdu.Name, ".") {
-				case oidSysName: result.SystemName = snmpText(pdu.Value)
-				case oidSysDescription: result.SystemDescription = snmpText(pdu.Value)
-				}
-			}
-		} else {
+		var descriptionErr error
+		result.SystemDescription, descriptionErr = readSNMPText(reader, oidSysDescription)
+		if nameErr != nil || descriptionErr != nil {
 			result.Warnings = append(result.Warnings, "System MIB query failed")
 		}
+	}
+	if result.SystemName == "" && flags.LLDP {
+		// Some devices publish their local LLDP identity even when sysName is
+		// unset or inaccessible under the selected SNMP credentials.
+		result.SystemName, _ = readSNMPText(reader, oidLLDPLocSystemName)
 	}
 	if flags.Interfaces {
 		result.Interfaces = collectInterfaces(reader, version, result)
@@ -363,6 +368,27 @@ func collectSNMP(reader snmpReader, version string, flags snmpCollect, result *s
 	if result.SystemName == "" && result.SystemDescription == "" && len(result.Interfaces) == 0 && len(result.Neighbors) == 0 && len(result.FDB) == 0 {
 		result.Error = "SNMP did not return usable data; check access and credentials"
 	}
+	if result.Error == "" && result.SystemName == "" && len(result.Warnings) < 16 {
+		sources := "SNMP sysName"
+		if flags.LLDP { sources += " or LLDP local system name" }
+		result.Warnings = append(result.Warnings, "No switch hostname was available from " + sources)
+	}
+}
+
+func readSNMPText(reader snmpReader, oid string) (string, error) {
+	packet, err := reader.Get([]string{oid})
+	if err != nil { return "", err }
+	if packet == nil || packet.Error != gosnmp.NoError {
+		return "", errors.New("SNMP scalar query failed")
+	}
+	for _, pdu := range packet.Variables {
+		if strings.TrimPrefix(pdu.Name, ".") != oid { continue }
+		if pdu.Type == gosnmp.NoSuchObject || pdu.Type == gosnmp.NoSuchInstance || pdu.Type == gosnmp.EndOfMibView {
+			return "", nil
+		}
+		return snmpText(pdu.Value), nil
+	}
+	return "", nil
 }
 
 var errWalkLimit = errors.New("SNMP table row limit reached")
