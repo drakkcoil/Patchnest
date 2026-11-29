@@ -136,6 +136,8 @@ test('agent status and web-managed updates use only complete official releases',
     'https://github.com/drakkcoil/Patchnest/releases/download/v0.4.0/install-linux.sh');
   assert.equal(listed[0].assets['SHA256SUMS'],
     'https://github.com/drakkcoil/Patchnest/releases/download/v0.4.0/SHA256SUMS');
+  assert.equal(parseOfficialAgentReleases([release('v0.4.2', [...completeAssets, 'LICENSE'])])[0].assets.LICENSE,
+    'https://github.com/drakkcoil/Patchnest/releases/download/v0.4.2/LICENSE');
 
   const db = openDatabase(':memory:');
   let lookups = 0;

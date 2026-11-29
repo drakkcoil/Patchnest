@@ -24,6 +24,7 @@ $installBinary = Join-Path $binDir 'patchnest-agent.exe'
 $configPath = Join-Path $dataDir 'config.json'
 $statePath = Join-Path $dataDir 'state.json'
 $runnerPath = Join-Path $installDir 'run-windows.ps1'
+$licensePath = Join-Path $installDir 'LICENSE.txt'
 
 if ($FromEnvironment) {
     $ServerUrl = $env:PATCHNEST_SETUP_SERVER_URL
@@ -65,6 +66,24 @@ function Parse-Networks([string]$Value) {
         }
     }
     return @($entries | Select-Object -Unique)
+}
+
+function Install-LicenseCopy {
+    # NSIS embeds LICENSE.txt. A standalone script accepts LICENSE beside it
+    # or from the source checkout; neither path requires network access.
+    if (Test-Path -LiteralPath $licensePath) { return }
+    foreach ($candidate in @((Join-Path $PSScriptRoot 'LICENSE'),
+            (Join-Path $PSScriptRoot '..\..\LICENSE'))) {
+        if (Test-Path -LiteralPath $candidate) {
+            $header = (Get-Content -LiteralPath $candidate -TotalCount 2) -join "`n"
+            if ($header -notmatch 'GNU AFFERO GENERAL PUBLIC LICENSE') { continue }
+            Copy-Item -LiteralPath $candidate -Destination $licensePath -Force
+            return
+        }
+    }
+    if (-not (Test-Path -LiteralPath $licensePath)) {
+        Write-Warning 'No local LICENSE was supplied. GNU AGPLv3 text is at https://github.com/drakkcoil/Patchnest/blob/main/LICENSE.'
+    }
 }
 
 function Protect-Paths {
@@ -341,6 +360,7 @@ try {
     $installStage = 'copy agent executable'
     Write-Host "Install: $installStage"
     if ($sourceBinary -ne $installBinary) { Copy-Item -LiteralPath $sourceBinary -Destination $installBinary -Force }
+    Install-LicenseCopy
     # Keep advanced discovery and scan settings when reinstalling. The Go
     # decoder rejects unknown fields, so only carry forward supported keys.
     $config = [ordered]@{}

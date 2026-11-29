@@ -36,6 +36,7 @@ cleanup() {
 trap cleanup EXIT
 binary="${arguments[0]:-}"
 supplied_config="${arguments[1]:-}"
+license_source=""
 if [[ -n "$binary" && ! -f "$binary" ]]; then echo "Agent binary does not exist: $binary" >&2; exit 1; fi
 if [[ -n "$supplied_config" && ! -f "$supplied_config" ]]; then echo "Configuration does not exist: $supplied_config" >&2; exit 1; fi
 
@@ -66,7 +67,31 @@ if [[ -z "$binary" ]]; then
     echo "Release binary did not match SHA256SUMS." >&2
     exit 1
   }
+  license_source="$work_dir/LICENSE"
+  license_checksum="$(awk 'NF == 2 && $2 == "LICENSE" { print $1 }' "$work_dir/SHA256SUMS")"
+  if [[ ! "$license_checksum" =~ ^[[:xdigit:]]{64}$ ]]; then
+    echo "Release checksum is missing, duplicated, or invalid for LICENSE." >&2
+    exit 1
+  fi
+  curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' \
+    "$release_base/LICENSE" --output "$license_source"
+  printf '%s  %s\n' "$license_checksum" "$license_source" | sha256sum --check --status - || {
+    echo "Release LICENSE did not match SHA256SUMS." >&2
+    exit 1
+  }
   chmod 0750 "$binary"
+fi
+
+# Offline installs can use a LICENSE beside the script or the repository root.
+# Do not require a download when a local binary was supplied.
+if [[ -z "$license_source" ]]; then
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  for candidate in "$script_dir/LICENSE" "$script_dir/../../LICENSE"; do
+    if [[ -f "$candidate" ]] && head -n 2 "$candidate" | grep -q 'GNU AFFERO GENERAL PUBLIC LICENSE'; then
+      license_source="$candidate"
+      break
+    fi
+  done
 fi
 
 # Offline binaries may arrive without execute permission (for example after a
@@ -189,5 +214,11 @@ chown root:root /etc/systemd/system/patchnest-agent.service
 chmod 0644 /etc/systemd/system/patchnest-agent.service
 
 systemctl daemon-reload
+if [[ -n "$license_source" ]]; then
+  install -d -o root -g root -m 0755 /usr/share/doc/patchnest-agent
+  install -o root -g root -m 0644 "$license_source" /usr/share/doc/patchnest-agent/LICENSE
+else
+  echo "No local LICENSE was supplied; see https://github.com/drakkcoil/Patchnest/blob/main/LICENSE for the GNU AGPLv3 text." >&2
+fi
 systemctl enable --now patchnest-agent.service
 echo "Patchnest agent installed. View logs with: journalctl -u patchnest-agent -f"

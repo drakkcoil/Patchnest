@@ -58,7 +58,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
             export PATCHNEST_AGENT_VERSION="${GITHUB_REF_NAME#v}"
           else
-            export PATCHNEST_AGENT_VERSION="0.4.1-dev.${GITHUB_SHA::7}"
+            export PATCHNEST_AGENT_VERSION="0.4.2-dev.${GITHUB_SHA::7}"
           fi
           ./build.sh
           (cd dist && sha256sum patchnest-agent-* > SHA256SUMS)
@@ -100,7 +100,7 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
             $version = $env:GITHUB_REF_NAME.Substring(1)
           } else {
-            $version = '0.4.1'
+            $version = '0.4.2'
           }
           foreach ($arch in @('amd64', 'arm64')) {
             makensis "/DARCH=$arch" "/DVERSION=$version" agent/deploy/patchnest-agent.nsi
@@ -136,10 +136,11 @@ jobs:
         shell: bash
         run: |
           (cd dist && sha256sum -c SHA256SUMS)
+          cmp LICENSE dist/LICENSE
           cp agent/deploy/install-linux.sh dist/install-linux.sh
           cp agent/deploy/install-windows.ps1 dist/install-windows.ps1
           cp agent/deploy/uninstall-windows.ps1 dist/uninstall-windows.ps1
-          (cd dist && sha256sum patchnest-agent-* Patchnest-Agent-Setup-*.exe install-linux.sh install-windows.ps1 uninstall-windows.ps1 THIRD_PARTY_NOTICES.txt > SHA256SUMS)
+          (cd dist && sha256sum patchnest-agent-* Patchnest-Agent-Setup-*.exe install-linux.sh install-windows.ps1 uninstall-windows.ps1 LICENSE THIRD_PARTY_NOTICES.txt > SHA256SUMS)
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

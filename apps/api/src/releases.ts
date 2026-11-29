@@ -61,7 +61,7 @@ export function parseOfficialAgentReleases(payload: unknown): AgentRelease[] {
     if (!requiredAssets.every((name) => uploaded.has(name))) continue;
     const links: Record<string, string> = {};
     for (const name of uploaded) {
-      if (/^(patchnest-agent-(?:linux|windows)-(?:amd64|arm64)(?:\.exe)?|Patchnest-Agent-Setup-(?:amd64|arm64)\.exe|SHA256SUMS|THIRD_PARTY_NOTICES\.txt|install-(?:linux\.sh|windows\.ps1))$/.test(name)) {
+      if (/^(patchnest-agent-(?:linux|windows)-(?:amd64|arm64)(?:\.exe)?|Patchnest-Agent-Setup-(?:amd64|arm64)\.exe|SHA256SUMS|LICENSE|THIRD_PARTY_NOTICES\.txt|install-(?:linux\.sh|windows\.ps1))$/.test(name)) {
         links[name] = `https://github.com/${repository}/releases/download/${tag}/${name}`;
       }
     }

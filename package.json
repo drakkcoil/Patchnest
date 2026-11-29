@@ -1,6 +1,7 @@
 {
   "name": "patchnest",
-  "version": "0.4.1",
+  "version": "0.4.2",
+  "license": "AGPL-3.0-only",
   "private": true,
   "description": "Open source rack documentation and local network discovery",
   "workspaces": [

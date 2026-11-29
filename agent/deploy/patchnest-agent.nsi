@@ -1,5 +1,5 @@
 ; Build from the repository root:
-; makensis /DARCH=amd64 /DVERSION=0.4.1 agent/deploy/patchnest-agent.nsi
+; makensis /DARCH=amd64 /DVERSION=0.4.2 agent/deploy/patchnest-agent.nsi
 !ifndef ARCH
   !error "Pass /DARCH=amd64 or /DARCH=arm64"
 !endif
@@ -27,6 +27,7 @@ VIAddVersionKey "FileDescription" "Patchnest Agent setup"
 
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "..\dist\LICENSE"
 Page custom ConnectionPage ConnectionLeave
 Page custom DiscoveryPage DiscoveryLeave
 !insertmacro MUI_PAGE_INSTFILES
@@ -183,6 +184,7 @@ Section "Install"
   SetOutPath "$INSTDIR"
   File "install-windows.ps1"
   File "uninstall-windows.ps1"
+  File "/oname=LICENSE.txt" "..\dist\LICENSE"
 
   StrCpy $NativePowerShell "$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe"
   System::Call 'kernel32::SetEnvironmentVariableW(w, w)i ("PATCHNEST_SETUP_SERVER_URL", "$ServerUrl").r0'
@@ -239,6 +241,7 @@ Section "Uninstall"
   Delete "$INSTDIR\run-windows.ps1"
   Delete "$INSTDIR\install-windows.ps1"
   Delete "$INSTDIR\uninstall-windows.ps1"
+  Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Patchnest Agent"

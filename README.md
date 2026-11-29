@@ -4,7 +4,7 @@
 
 It is an early, self-hosted product for homelabs and small infrastructure teams. The web app and API run on Node.js with SQLite. A small Go agent runs inside an explicitly configured Windows or Linux network and reports observed hosts back to the API.
 
-![License: MIT](https://img.shields.io/badge/license-MIT-A9ED76) ![Status: early release](https://img.shields.io/badge/status-early%20release-7CD5D7)
+![License: AGPLv3](https://img.shields.io/badge/license-AGPLv3-A9ED76) ![Status: early release](https://img.shields.io/badge/status-early%20release-7CD5D7)
 
 ## What works today
 
@@ -89,7 +89,7 @@ go test ./...
 ./build.sh
 ```
 
-The build script creates Windows and Linux binaries for amd64 and arm64 in `agent/dist/`. Linux systemd and Windows service installers live in [`agent/deploy`](agent/deploy). GitHub Actions tests the agent on both platforms, builds the Windows setup wizard, and attaches installers, binaries, and checksums to tagged releases.
+The build script creates Windows and Linux binaries for amd64 and arm64 in `agent/dist/`. Linux systemd and Windows service installers live in [`agent/deploy`](agent/deploy). GitHub Actions tests the agent on both platforms, builds the Windows setup wizard, and attaches installers, binaries, the project license, and checksums to tagged releases.
 
 After enrollment, open **Agents → Configure** in the web app. Add a switch management IPv4 address, choose its SNMP version and read-only credentials, then turn on the system, interface, LLDP, CDP, and forwarding-table collectors you need. The management address must be within a CIDR allowed by the agent's local config; add a `/32` there for a separate management subnet. Results and poll errors appear in the agent's topology panel after its next scan.
 
@@ -121,4 +121,6 @@ Keep Patchnest behind HTTPS and restrict who can reach it. Back up the SQLite da
 
 Issues and pull requests are welcome. Please run `npm test` for API changes and `go test ./...` in `agent/` for collector changes. Keep new capabilities usable without a paid service.
 
-Patchnest is independently developed and is not affiliated with RackTrace. Licensed under [MIT](LICENSE).
+## License
+
+Patchnest is licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`). Modified versions served over a network must offer their users the corresponding source, as described in section 13 of the license. Earlier tagged releases retain the license under which they were published. The vendored [SimpleWebAuthn browser bundle](apps/web/vendor/simplewebauthn-LICENSE.md) and the agent's [third-party dependencies](agent/THIRD_PARTY_NOTICES.txt) retain their own licenses.

@@ -53,7 +53,7 @@ The API contract is:
 ```text
 POST /api/agents/register
 X-Bootstrap-Key: <site enrollment key>
-{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.4.1"}
+{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.4.2"}
 {"agentId":"...","token":"...","siteId":"...","siteName":"Toronto","tenantId":"..."}
 
 GET /api/agents/<agentId>/config
@@ -66,16 +66,16 @@ Authorization: Bearer <agent token>
 
 POST /api/agents/<agentId>/status
 Authorization: Bearer <agent token>
-{"version":"0.4.1","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
+{"version":"0.4.2","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
 
 GET /api/agents/<agentId>/update
 Authorization: Bearer <agent token>
-{"desiredVersion":"0.4.1"}
+{"desiredVersion":"0.4.2"}
 ```
 
 ## Install on Linux (systemd)
 
-On a systemd host, open **Agents** in Patchnest and use **Download the agent** to save `install-linux.sh`, the binary for your architecture, and `SHA256SUMS`. You can also fetch the installer with `wget`:
+On a systemd host, open **Agents** in Patchnest and use **Download the agent** to save `install-linux.sh`, the binary for your architecture, `LICENSE`, and `SHA256SUMS`. You can also fetch the installer with `wget`:
 
 ```sh
 wget -O install-linux.sh https://github.com/drakkcoil/Patchnest/releases/latest/download/install-linux.sh
@@ -83,9 +83,9 @@ wget -O SHA256SUMS https://github.com/drakkcoil/Patchnest/releases/latest/downlo
 awk '$2 == "install-linux.sh" { print }' SHA256SUMS | sha256sum -c - && sudo bash ./install-linux.sh
 ```
 
-The last command runs the installer only after its checksum matches. The installer then downloads the matching binary and verifies it against `SHA256SUMS`; this guided path needs `curl` and `sha256sum` on the host. On ARM64, it selects the ARM64 binary automatically.
+The last command runs the installer only after its checksum matches. The installer then downloads the matching binary and project license, verifies both against `SHA256SUMS`, and installs a license copy under `/usr/share/doc/patchnest-agent/`; this guided path needs `curl` and `sha256sum` on the host. On ARM64, it selects the ARM64 binary automatically.
 
-For a host with `wget` but no `curl`, download all three assets from one pinned release. Change `v0.4.1` to the version shown on **Agents** when a newer release is available:
+For a host with `wget` but no `curl`, download the installer, binary, license, and checksums from one pinned release. Change `v0.4.2` to the version shown on **Agents** when a newer release is available:
 
 ```sh
 patchnest_arch="$(uname -m)"
@@ -94,26 +94,27 @@ case "$patchnest_arch" in
   aarch64|arm64) patchnest_arch=arm64 ;;
   *) echo 'Unsupported Linux architecture' >&2; false ;;
 esac &&
-patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.4.1' &&
+patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.4.2' &&
 wget -O install-linux.sh "$patchnest_base/install-linux.sh" &&
 wget -O "patchnest-agent-linux-$patchnest_arch" "$patchnest_base/patchnest-agent-linux-$patchnest_arch" &&
+wget -O LICENSE "$patchnest_base/LICENSE" &&
 wget -O SHA256SUMS "$patchnest_base/SHA256SUMS" &&
-awk -v binary="patchnest-agent-linux-$patchnest_arch" 'NF == 2 && ($2 == "install-linux.sh" || $2 == binary) { print; seen[$2]++ } END { if (seen["install-linux.sh"] != 1 || seen[binary] != 1) exit 1 }' SHA256SUMS > patchnest-selected.sha256 &&
+awk -v binary="patchnest-agent-linux-$patchnest_arch" 'NF == 2 && ($2 == "install-linux.sh" || $2 == binary || $2 == "LICENSE") { print; seen[$2]++ } END { if (seen["install-linux.sh"] != 1 || seen[binary] != 1 || seen["LICENSE"] != 1) exit 1 }' SHA256SUMS > patchnest-selected.sha256 &&
 sha256sum -c patchnest-selected.sha256 &&
 sudo bash ./install-linux.sh "./patchnest-agent-linux-$patchnest_arch"
 ```
 
-The two checksum checks must pass before the installer runs. If you downloaded the same three files from the web app, skip the `wget` lines and run the checksum checks and final install command. Passing a local binary lets the installer run without `curl`. From a repository checkout, use `sudo ./deploy/install-linux.sh` instead.
+All three checksum checks must pass before the installer runs. If you downloaded the same files from the web app, skip the `wget` lines and run the checksum checks and final install command. Passing a local binary lets the installer run without `curl`. From a repository checkout, use `sudo ./deploy/install-linux.sh` instead.
 
 When no local binary is supplied, the installer downloads the latest official Linux amd64 or arm64 binary and `SHA256SUMS` over HTTPS and verifies the binary. It prompts for the Patchnest URL, agent name, allowed CIDRs, scan interval, maximum addresses, update check interval, and web-managed update opt-in. It prompts for the site's enrollment key without echoing it, enrolls and reports status immediately, then starts the service. The first network scan runs in the background. For an offline install, pass a local binary and optionally a config: `sudo ./deploy/install-linux.sh ./dist/patchnest-agent-linux-amd64 ./config.json`. Re-running the installer keeps the existing config and enrollment; use `--reconfigure` to edit settings. If the server URL changes, it enrolls with the new server before stopping the existing service.
 
-The agent runs as the unprivileged `patchnest-agent` user. Its config is `/etc/patchnest-agent/config.json`, its token is `/var/lib/patchnest-agent/state.json`, and its executable is `/var/lib/patchnest-agent/bin/patchnest-agent`. The binary directory is writable only by the dedicated agent account and root so a verified update can atomically replace the executable; systemd restarts it. The service sets `PATCHNEST_STATE_FILE` to its protected state path even if the copied config contains a relative `state_file`.
+The agent runs as the unprivileged `patchnest-agent` user. Its config is `/etc/patchnest-agent/config.json`, its token is `/var/lib/patchnest-agent/state.json`, and its executable is `/var/lib/patchnest-agent/bin/patchnest-agent`. The binary directory is writable only by the dedicated agent account and root so a verified update can atomically replace the executable; systemd restarts it. The service sets `PATCHNEST_STATE_FILE` to its protected state path even if the copied config contains a relative `state_file`. For an offline install, keep `LICENSE` beside the installer script so it can install that copy too.
 
 ## Install on Windows (service)
 
 Download `Patchnest-Agent-Setup-amd64.exe` (x64) or `Patchnest-Agent-Setup-arm64.exe` (Windows on ARM) from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest). Run the setup program as an administrator. Its wizard collects the server URL, allowed CIDRs, agent name, scan interval, and site enrollment key, and lets you enable web-managed updates. It installs `PatchnestAgent` as an automatically starting Windows service under Local Service, reports status immediately, and starts the first scan in the background. Re-running setup can preserve the existing registration and settings or reconfigure the agent. Windows lists the uninstaller in Installed Apps; it can keep or remove registration data.
 
-For an offline or scripted installation, build or download the matching agent `.exe` and keep `install-windows.ps1` beside it. In an elevated PowerShell window:
+For an offline or scripted installation, build or download the matching agent `.exe` and keep `install-windows.ps1` and `LICENSE` beside it. In an elevated PowerShell window:
 
 ```powershell
 .\deploy\install-windows.ps1 -BinaryPath .\dist\patchnest-agent-windows-amd64.exe -ServerUrl https://patchnest.example -Networks @('192.168.1.0/24')
@@ -130,3 +131,7 @@ When enabled, the agent checks for a requested release every `update_check_inter
 ## Limits and privacy
 
 The agent sends IP addresses, MAC addresses when locally visible, reverse DNS names, and lists of open TCP ports with port-based service guesses. When SNMP is enabled, it also sends switch system names and descriptions, interface metadata, LLDP/CDP neighbor identities and addresses, and forwarding-table MAC/port/VLAN mappings. It does not inspect traffic, open interactive device sessions, collect files, or run remote commands. A network separated by a router may not expose MAC addresses to this agent. Install one agent on each segment where MAC coverage matters.
+
+## License
+
+The Patchnest agent is licensed under [GNU AGPLv3 only](../LICENSE) (`AGPL-3.0-only`). Its Go dependencies retain the licenses listed in [third-party notices](THIRD_PARTY_NOTICES.txt).
