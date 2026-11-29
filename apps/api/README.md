@@ -8,10 +8,15 @@ From the repository root:
 
 ```sh
 npm install
-PATCHNEST_BOOTSTRAP_KEY='replace-with-a-long-random-value' npm run dev -w apps/api
+cp .env.example .env
+# Set separate long random values for the admin token, agent bootstrap key,
+# and credential key before starting.
+npm run dev
 ```
 
-The API listens on `127.0.0.1:4100` by default. Set `HOST=0.0.0.0` to accept connections from agents elsewhere on the LAN. `PATCHNEST_ADMIN_TOKEN` is required for any non-loopback listen address. Put TLS in front of the API when accessing it across machines. The buildless `apps/web` app is served by the API on the same origin.
+The API listens on `127.0.0.1:4100` by default and serves the buildless `apps/web` app on the same origin. Open `http://127.0.0.1:4100`, enter the configured admin token once to create the first local administrator, then use that account to sign in. Local accounts can add an authenticator app and passkeys. The browser uses an HttpOnly session cookie after sign-in.
+
+For access from another machine, put a TLS reverse proxy in front of the API and set `PATCHNEST_PUBLIC_ORIGIN` to the exact HTTPS browser origin. Keep `HOST=127.0.0.1` if the proxy runs on the API host. If the proxy runs elsewhere, bind the API to a reachable address and restrict direct access to its port. Set `PATCHNEST_TRUST_PROXY` to the proxy's exact source IP or CIDR so login throttling uses the forwarded client address. Leave it unset without a proxy; never trust all forwarded addresses on an exposed API. `PATCHNEST_ADMIN_TOKEN` is required for every startup, including loopback development. A non-loopback bind also requires `PATCHNEST_PUBLIC_ORIGIN`.
 
 | Variable | Purpose |
 | --- | --- |
@@ -19,15 +24,55 @@ The API listens on `127.0.0.1:4100` by default. Set `HOST=0.0.0.0` to accept con
 | `HOST` | Listen address; default `127.0.0.1` |
 | `PATCHNEST_DB_PATH` | SQLite file; default `<repo>/data/patchnest.sqlite`, independent of working directory |
 | `PATCHNEST_BOOTSTRAP_KEY` | Required to enroll agents; enrollment is disabled when unset |
-| `PATCHNEST_ADMIN_TOKEN` | When set, read and inventory mutation APIs require `Authorization: Bearer <token>` |
-| `PATCHNEST_CREDENTIAL_KEY` | At least 32 random characters; encrypts SNMP credentials in SQLite. Keep it stable and back it up separately. Required before saving discovery settings. |
+| `PATCHNEST_ADMIN_TOKEN` | Long random token required at startup and used for first local administrator setup. Before local setup and without SSO, existing token-based API access remains available. After setup or when SSO is configured, bearer access is disabled unless legacy mode is enabled. |
+| `PATCHNEST_CREDENTIAL_KEY` | At least 32 random characters; encrypts SNMP credentials and local TOTP secrets in SQLite. Keep it stable and back it up separately. Required for authenticator setup and saving discovery settings. |
+| `PATCHNEST_PUBLIC_ORIGIN` | Exact browser origin, such as `https://patchnest.example.com` or local `http://127.0.0.1:4100`. No path, query, or trailing slash. Required for a non-loopback bind; remote origins must use HTTPS and require an admin token. |
+| `PATCHNEST_TRUST_PROXY` | Optional exact source IP or CIDR of your reverse proxy (for example, `127.0.0.1` when it runs on the same host). Enables per-client login throttling from forwarded addresses. Leave unset without a proxy; do not trust all clients. |
+| `PATCHNEST_ENABLE_LEGACY_TOKEN_AUTH=1` | Re-enables admin bearer-token access after local setup or alongside SSO for older API clients. This bypasses account MFA; leave unset unless needed during migration. |
 | `PATCHNEST_DEMO=1` | Add labeled demo records at startup |
 
-Agent tokens are random and only their SHA-256 hashes are stored in SQLite. Remove an agent with `DELETE /api/agents/:id` to revoke its token.
+The agent bootstrap key is independent of the admin token. Each enrolled agent receives a random token; only its SHA-256 hash is stored in SQLite. Remove an agent with `DELETE /api/agents/:id` to revoke that token.
+
+### Optional Microsoft Entra ID
+
+Set all four variables to enable one tenant and a specific list of allowed people:
+
+| Variable | Value |
+| --- | --- |
+| `PATCHNEST_ENTRA_TENANT_ID` | Tenant GUID |
+| `PATCHNEST_ENTRA_CLIENT_ID` | Application (client) GUID |
+| `PATCHNEST_ENTRA_CLIENT_SECRET` | Application client secret |
+| `PATCHNEST_ENTRA_ALLOWED_OBJECT_IDS` | Comma-separated Entra **user object IDs** (GUIDs); at least one is required |
+
+Register the redirect URI as the exact `PATCHNEST_PUBLIC_ORIGIN` plus `/api/auth/entra/callback`. For example, `https://patchnest.example.com/api/auth/entra/callback`. The provider checks the tenant and user object ID; an email address or group membership alone does not grant access. Use HTTPS outside localhost.
+
+### Optional LDAP
+
+Any nonempty `PATCHNEST_LDAP_*` setting enables LDAP configuration validation. Supply the URL, service bind credentials, search base, and allowed group:
+
+| Variable | Value |
+| --- | --- |
+| `PATCHNEST_LDAP_URL` | `ldaps://host:636`, or `ldap://host:389` with `PATCHNEST_LDAP_STARTTLS=1` |
+| `PATCHNEST_LDAP_STARTTLS` | `1` for `ldap://`; `0` or unset for `ldaps://` |
+| `PATCHNEST_LDAP_BIND_DN` | Service account distinguished name used to search users |
+| `PATCHNEST_LDAP_BIND_PASSWORD` | Service account password |
+| `PATCHNEST_LDAP_USER_BASE_DN` | Distinguished name below which users are searched |
+| `PATCHNEST_LDAP_ALLOWED_GROUP_DN` | Distinguished name of the group allowed to sign in |
+| `PATCHNEST_LDAP_USER_ATTRIBUTE` | Login attribute; default `uid` |
+| `PATCHNEST_LDAP_GROUP_MEMBER_ATTRIBUTE` | Group member attribute; default `member` (`memberUid` is supported) |
+| `PATCHNEST_LDAP_DISPLAY_NAME_ATTRIBUTE` | Display name attribute; default `displayName` |
+| `PATCHNEST_LDAP_EMAIL_ATTRIBUTE` | Email attribute; default `mail` |
+| `PATCHNEST_LDAP_TLS_CA_FILE` | Optional absolute path to a trusted directory CA certificate |
+
+The directory connection must be TLS-protected; the API rejects cleartext LDAP. A user must authenticate with their own password and be present in the configured allowed group. Configure the optional attribute names to match your directory schema.
 
 ## API
 
-`GET /api/health` returns `{ "status": "ok", "time": "..." }`. `GET /api/auth/check` returns `{ "authenticated": true, "required": true|false }`; if an admin token is configured, send it as a Bearer token or the check returns 401. Agent enrollment and observations use their own credentials and do not need the admin token.
+`GET /api/health` returns `{ "status": "ok", "time": "..." }`. `GET /api/auth/options` tells the browser whether first-time setup is required and which sign-in methods are configured. `GET /api/auth/check` checks the current signed-in browser session. Agent enrollment and observations use their own credentials and do not need an administrator session.
+
+The first local account requires the configured admin token plus a username and password of at least 12 characters. Passwords are stored as scrypt hashes. An enabled authenticator uses six-digit, 30-second TOTP codes; save the one-time recovery codes when they are shown. `PATCHNEST_CREDENTIAL_KEY` protects the stored TOTP secret. Passkeys require HTTPS or a localhost secure context and are bound to the configured public origin. Keep the same browser hostname when registering and using a passkey; `localhost` and `127.0.0.1` are distinct origins.
+
+After local setup or when SSO is configured, normal inventory requests use a signed-in session. The original admin bearer token stops authorizing dashboard APIs by default. Set `PATCHNEST_ENABLE_LEGACY_TOKEN_AUTH=1` only while migrating integrations that still need it, because bearer access skips MFA.
 
 `GET /api/summary` returns counts and power/space totals:
 
@@ -86,15 +131,15 @@ An enrolled agent reports details to `POST /api/agents/:id/status` with its own 
 
 `installType` is `systemd`, `windows-task`, or `manual`. `updateState` is `idle`, `downloading`, `applying`, `succeeded`, or `failed`; a failed update can include `updateError`. The API records server-side heartbeat and update timestamps. Administrator `GET /api/agents` and `GET /api/agents/:id` include these details, configured networks, and update policy. Tokens and local config paths are never returned.
 
-Administrators can list official complete stable releases with `GET /api/agent-releases`. A release is listed only after all Linux and Windows agent binaries, both Windows setup installers, and `SHA256SUMS` are uploaded to the official [Patchnest GitHub releases](https://github.com/drakkcoil/Patchnest/releases). The catalog is cached for ten minutes when populated and 30 seconds when empty; failed fetches are cached for 30 seconds. The GitHub request has a six-second timeout.
+Signed-in administrators can list official complete stable releases with `GET /api/agent-releases`. A release is listed only after all Linux and Windows agent binaries, both Windows setup installers, and `SHA256SUMS` are uploaded to the official [Patchnest GitHub releases](https://github.com/drakkcoil/Patchnest/releases). The catalog is cached for ten minutes when populated and 30 seconds when empty; failed fetches are cached for 30 seconds. The GitHub request has a six-second timeout.
 
-Use `PATCH /api/agents/:id/update` with an admin bearer token to set the policy. `{"autoUpdate":true,"desiredVersion":null}` tracks the newest listed stable release. `{"autoUpdate":false,"desiredVersion":"0.3.0"}` requests and pins a specific listed release. `{"autoUpdate":false,"desiredVersion":null}` turns updates off and clears a pin. Versions are plain `X.Y.Z`, without a leading `v`. Arbitrary download URLs and unlisted releases are rejected.
+Use `PATCH /api/agents/:id/update` with an authenticated administrator session to set the policy. `{"autoUpdate":true,"desiredVersion":null}` tracks the newest listed stable release. `{"autoUpdate":false,"desiredVersion":"0.3.0"}` requests and pins a specific listed release. `{"autoUpdate":false,"desiredVersion":null}` turns updates off and clears a pin. Versions are plain `X.Y.Z`, without a leading `v`. Arbitrary download URLs and unlisted releases are rejected.
 
 The agent polls `GET /api/agents/:id/update` with its own bearer token and receives `{ "desiredVersion": "0.3.0" }` or `null`. It constructs download URLs under the fixed official repository and verifies the matching `SHA256SUMS` entry before replacing its binary. The local `allow_remote_updates` setting must also be enabled; this is a separate control from the server policy. The agent reports its configured update check interval. A long scan can delay a check.
 
 ## SNMP discovery settings and switch topology
 
-An administrator can configure each agent in the Agents page or with `GET` and `PATCH /api/agents/:id/config`. `PATCH` accepts a full `snmp` object and optional `revision`; a stale revision returns 409. Each target has a stable `id` assigned on first save. For example:
+An authenticated administrator can configure each agent in the Agents page or with `GET` and `PATCH /api/agents/:id/config`. `PATCH` accepts a full `snmp` object and optional `revision`; a stale revision returns 409. Each target has a stable `id` assigned on first save. For example:
 
 ```json
 {

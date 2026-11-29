@@ -302,6 +302,9 @@ test('the API serves the buildless web app without masking unknown API routes', 
   const stylesheet = await app.inject({ method: 'GET', url: '/core.css' });
   assert.equal(stylesheet.statusCode, 200);
   assert.match(stylesheet.headers['content-type'] ?? '', /text\/css/);
+  const passkeyBrowser = await app.inject({ method: 'GET', url: '/vendor/simplewebauthn-browser.js' });
+  assert.equal(passkeyBrowser.statusCode, 200);
+  assert.match(passkeyBrowser.headers['content-type'] ?? '', /javascript/);
   assert.equal((await app.inject({ method: 'GET', url: '/api/does-not-exist' })).statusCode, 404);
   assert.equal((await app.inject({ method: 'GET', url: '/api' })).statusCode, 404);
   assert.equal((await app.inject({ method: 'GET', url: '/package.json' })).statusCode, 404);

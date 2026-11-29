@@ -8,6 +8,9 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { openDatabase, type PatchnestDatabase } from './db.js';
 import { createReleaseCatalog, isStableVersion, type AgentRelease } from './releases.js';
 import { listSwitches, parseSwitches, readAgentConfig, redactAgentConfig, sanitizeSwitchDiagnostics, saveSwitches, writeAgentConfig } from './discovery.js';
+import { registerAuthRoutes } from './auth/routes.js';
+import type { EntraProvider } from './auth/entra.js';
+import type { LdapConfig, LdapIdentity } from './auth/ldap.js';
 
 type Row = Record<string, unknown>;
 type JsonObject = Record<string, unknown>;
@@ -20,6 +23,13 @@ export interface ServerOptions {
   bootstrapKey?: string;
   adminToken?: string;
   credentialKey?: string;
+  publicOrigin?: string;
+  allowLegacyBearer?: boolean;
+  authEnv?: NodeJS.ProcessEnv;
+  trustProxy?: string;
+  entraProvider?: EntraProvider;
+  ldapConfig?: LdapConfig | null;
+  ldapAuthenticator?: (config: LdapConfig, username: string, password: string) => Promise<LdapIdentity | null>;
   serveWeb?: boolean;
   webDist?: string;
   logger?: boolean;
@@ -440,7 +450,8 @@ function registerCrud(app: FastifyInstance, db: PatchnestDatabase, entity: Entit
 function serveBuiltWeb(app: FastifyInstance, webDist: string): void {
   const root = resolve(webDist);
   if (!existsSync(join(root, 'index.html'))) return;
-  const publicFiles = new Set(['index.html', 'app.js', 'core.css', 'styles.css', 'favicon.svg']);
+  const publicFiles = new Set(['index.html', 'app.js', 'core.css', 'styles.css', 'favicon.svg',
+    'vendor/simplewebauthn-browser.js', 'vendor/simplewebauthn-LICENSE.md']);
   const mimes: Record<string, string> = {
     '.html': 'text/html; charset=utf-8', '.js': 'application/javascript; charset=utf-8',
     '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png',
@@ -462,7 +473,10 @@ function serveBuiltWeb(app: FastifyInstance, webDist: string): void {
 export async function buildServer(options: ServerOptions = {}): Promise<FastifyInstance> {
   const ownedDb = !options.db;
   const db = options.db ?? openDatabase(options.dbPath);
-  const app = Fastify({ logger: options.logger ?? false, bodyLimit: 5 * 1024 * 1024 });
+  const app = Fastify({
+    logger: options.logger ?? false, bodyLimit: 5 * 1024 * 1024,
+    trustProxy: options.trustProxy ?? process.env.PATCHNEST_TRUST_PROXY ?? false,
+  });
   if (ownedDb) app.addHook('onClose', async () => db.close());
   app.setErrorHandler((error, _request, reply) => {
     const message = error instanceof Error ? error.message : 'Internal Server Error';
@@ -473,30 +487,33 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     reply.code(code).send({ error: code === 500 ? 'Internal Server Error' : message });
   });
   await app.register(cors, {
+    credentials: true,
     origin(origin, callback) {
-      callback(null, !origin || /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin));
+      const publicOrigin = options.publicOrigin ?? process.env.PATCHNEST_PUBLIC_ORIGIN;
+      callback(null, Boolean(origin && publicOrigin && origin === publicOrigin));
     },
   });
   const adminToken = options.adminToken ?? process.env.PATCHNEST_ADMIN_TOKEN;
   const credentialKey = options.credentialKey ?? process.env.PATCHNEST_CREDENTIAL_KEY;
   const releaseCatalog = createReleaseCatalog(options.releaseProvider);
-  if (adminToken) app.addHook('onRequest', async (request) => {
+  const auth = registerAuthRoutes(app, {
+    db, adminToken, credentialKey,
+    publicUrl: options.publicOrigin ?? process.env.PATCHNEST_PUBLIC_ORIGIN,
+    allowLegacyBearer: options.allowLegacyBearer ?? process.env.PATCHNEST_ENABLE_LEGACY_TOKEN_AUTH === '1',
+    env: options.authEnv,
+    entraProvider: options.entraProvider,
+    ldapConfig: options.ldapConfig,
+    ldapAuthenticator: options.ldapAuthenticator,
+  });
+  app.addHook('onRequest', async (request) => {
     const path = request.url.split('?', 1)[0];
-    if (!path.startsWith('/api/') || path === '/api/health' || path === '/api/auth/check' || path === '/api/agents/register' ||
+    if (!path.startsWith('/api/') || path === '/api/health' || path.startsWith('/api/auth/') || path === '/api/agents/register' ||
       /^\/api\/agents\/[^/]+\/observations$/.test(path) ||
       (request.method === 'GET' && /^\/api\/agents\/[^/]+\/(?:config|update)$/.test(path)) ||
       (request.method === 'POST' && /^\/api\/agents\/[^/]+\/status$/.test(path))) return;
-    const header = request.headers.authorization;
-    const supplied = header?.startsWith('Bearer ') ? header.slice(7) : request.headers['x-admin-token'];
-    if (typeof supplied !== 'string' || !equalSecrets(supplied, adminToken)) fail('Invalid admin token', 401);
+    await auth.authorizeAdmin(request);
   });
   app.get('/api/health', async () => ({ status: 'ok', time: now() }));
-  app.get('/api/auth/check', async (request) => {
-    if (!adminToken) return { authenticated: true, required: false };
-    const header = request.headers.authorization;
-    if (!header?.startsWith('Bearer ') || !equalSecrets(header.slice(7), adminToken)) fail('Invalid admin token', 401);
-    return { authenticated: true, required: true };
-  });
   app.get('/api/summary', async () => summary(db));
   for (const entity of ['racks', 'devices', 'cables', 'vlans', 'service-logs'] as Entity[]) registerCrud(app, db, entity);
   app.get('/api/agent-releases', async () => {
@@ -599,10 +616,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     const header = request.headers.authorization;
     const bearer = header?.startsWith('Bearer ') ? header.slice(7) : '';
     const agentAuthenticated = Boolean(bearer && equalSecrets(hashToken(bearer), String(agent.token_hash)));
-    if (!agentAuthenticated && adminToken) {
-      const supplied = bearer || request.headers['x-admin-token'];
-      if (typeof supplied !== 'string' || !equalSecrets(supplied, adminToken)) fail('Invalid token', 401);
-    }
+    if (!agentAuthenticated) await auth.authorizeAdmin(request);
     const config = readAgentConfig(db, id, credentialKey);
     return agentAuthenticated ? config : redactAgentConfig(config);
   });

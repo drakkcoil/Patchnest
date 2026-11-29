@@ -341,7 +341,12 @@ const state = {
   apiError: false,
   loading: true,
   needsAuth: false,
-  adminToken: sessionStorage.getItem("patchnest_admin_token") || "",
+  authOptions: null,
+  authUser: null,
+  authView: "login",
+  authMethod: "local",
+  passkeys: [],
+  securityLoading: false,
   search: "",
   filter: "all",
   selectedRackId: null,
@@ -371,11 +376,10 @@ const navPrimary = [
 async function api(path, options = {}) {
   const response = await fetch(`${API_BASE}${path}`, {
     ...options,
+    credentials: API_BASE ? "include" : "same-origin",
+    cache: "no-store",
     headers: {
       ...(options.body ? { "Content-Type": "application/json" } : {}),
-      ...(state.adminToken
-        ? { Authorization: `Bearer ${state.adminToken}` }
-        : {}),
       ...(options.headers || {}),
     },
   });
@@ -465,7 +469,8 @@ async function loadAll(silent = false) {
     render();
   }
   try {
-    await api("/api/auth/check");
+    const auth = await api("/api/auth/check");
+    state.authUser = auth.user || null;
     const keys = [
       "summary",
       "devices",
@@ -498,6 +503,14 @@ async function loadAll(silent = false) {
       state.needsAuth = true;
       state.demo = false;
       state.apiError = false;
+      state.authUser = null;
+      try {
+        state.authOptions = await api("/api/auth/options");
+        state.authView = state.authOptions.setupRequired ? "setup" : "login";
+        state.authMethod = state.authOptions.methods?.local === false && state.authOptions.methods?.ldap ? "ldap" : "local";
+      } catch {
+        state.authOptions = null;
+      }
     } else if (!silent || !state.demo) {
       state.data = demoData();
       state.demo = true;
@@ -555,7 +568,26 @@ function render() {
   app.innerHTML = `<div class="shell"><div class="mobile-overlay ${state.mobileOpen ? "show" : ""}" data-action="close-mobile"></div><aside class="sidebar ${state.mobileOpen ? "open" : ""}"><a href="#overview" class="brand" data-page="overview"><span class="brand-mark">${svg("rack", 21)}</span><span><span class="brand-name">PATCHNEST</span><span class="brand-sub">Infrastructure mapped</span></span></a><div class="nav-label">Workspace</div><nav class="nav" aria-label="Main navigation">${navPrimary.map(([id, icon, label]) => `<button class="nav-item ${page === id ? "active" : ""}" data-page="${id}">${svg(icon)}<span>${label}</span>${id === "agents" && state.data.agents.length ? `<span class="nav-badge">${state.data.agents.length}</span>` : ""}</button>`).join("")}</nav><div class="nav-spacer"></div><div class="nav-label">Manage</div><nav class="nav"><button class="nav-item ${page === "settings" ? "active" : ""}" data-page="settings">${svg("settings")}<span>Settings</span></button></nav><div class="sidebar-bottom"><div class="community-card"><p class="eyebrow">OPEN SOURCE & FREE</p><strong>Your infrastructure,<br>your source of truth.</strong><p>Bring racks, network records and live discovery together.</p><a href="https://github.com/drakkcoil/Patchnest" target="_blank" rel="noopener">View project on GitHub</a></div><div class="sidebar-footer"><i class="status-dot ${state.demo ? "" : "online"}"></i>${state.demo ? "Preview mode · sample data" : "Connected to Patchnest API"}</div></div></aside><main class="main"><header class="topbar"><div class="breadcrumb"><button class="icon-button mobile-header" data-action="open-mobile" aria-label="Open menu">${svg("menu")}</button><span>Workspace</span>${svg("chevron", 13)}<strong>${esc(page === "devices" ? "Devices" : page.charAt(0).toUpperCase() + page.slice(1))}</strong></div><div class="top-actions"><span class="live"><i class="status-dot ${state.demo ? "" : "online"}"></i>${state.demo ? "Demo preview" : "Local workspace"}</span><span class="top-divider"></span><button class="icon-button" data-action="refresh" aria-label="Refresh data" title="Refresh data">${svg("activity")}</button><div class="avatar" aria-label="Patchnest workspace">PN</div></div></header><div class="content">${state.demo ? `<div class="banner">${svg("info")}<span><strong>Preview mode.</strong> This is sample data. Start the API and choose Retry to see your own infrastructure.</span><button class="btn small" data-action="refresh">Retry</button></div>` : ""}${state.loading ? `<div class="panel">${empty("Loading workspace", "Connecting to your Patchnest API…", "", "activity")}</div>` : renderPage()}<div class="footer-note">Patchnest · Open source infrastructure mapping</div></div></main></div>${state.modal ? renderModal() : ""}${state.toast ? `<div class="toast ${state.toast.error ? "error" : ""}" role="status">${esc(state.toast.message)}</div>` : ""}`;
 }
 function renderLogin() {
-  return `<div class="login-screen"><div class="login-ambient"></div><div class="login-card"><div class="brand"><span class="brand-mark">${svg("rack", 21)}</span><span><span class="brand-name">PATCHNEST</span><span class="brand-sub">Infrastructure mapped</span></span></div><p class="eyebrow">SECURE WORKSPACE</p><h1>Welcome back.</h1><p>Enter the administrator token configured on your Patchnest server to open your workspace.</p><form id="login-form"><div class="field"><label for="admin-token">Administrator token</label><input id="admin-token" name="token" type="password" autocomplete="off" required autofocus placeholder="Paste your token"></div><button class="btn primary" type="submit">Open workspace</button></form><small>Your token stays in this browser tab’s session storage.</small></div></div>${state.toast ? `<div class="toast ${state.toast.error ? "error" : ""}" role="status">${esc(state.toast.message)}</div>` : ""}`;
+  const methods = state.authOptions?.methods || { local: true };
+  const setup = state.authView === "setup";
+  const mfa = state.authView === "mfa";
+  const ldap = state.authMethod === "ldap" && methods.ldap && !setup && !mfa;
+  const title = setup ? "Make it yours." : mfa ? "One more step." : "Welcome back.";
+  const subtitle = setup
+    ? "Create the first local administrator account to secure this workspace."
+    : mfa
+      ? "Enter the code from your authenticator app or a recovery code."
+      : "Sign in to see the full picture of your infrastructure.";
+  const canLocal = methods.local !== false;
+  const credentialForm = canLocal || methods.ldap ? `<div class="auth-tabs" role="tablist" aria-label="Sign-in method">${canLocal ? `<button type="button" role="tab" aria-selected="${!ldap}" class="${!ldap ? "active" : ""}" data-action="auth-method-local">Local account</button>` : ""}${methods.ldap ? `<button type="button" role="tab" aria-selected="${ldap}" class="${ldap ? "active" : ""}" data-action="auth-method-ldap">Directory</button>` : ""}</div><form id="auth-login-form" class="auth-form"><label class="auth-field"><span>${ldap ? "Directory username" : "Username"}</span><input name="username" autocomplete="username" required autofocus placeholder="you@example.com"></label><label class="auth-field"><span>Password</span><input name="password" type="password" autocomplete="current-password" required placeholder="Enter your password"></label><button class="auth-submit" type="submit">Sign in ${svg("chevron", 18)}</button></form>${!ldap && canLocal && methods.passkeys ? `<button type="button" class="auth-passkey" data-action="auth-passkey-login">${svg("check", 18)} Sign in with a passkey</button>` : ""}` : "";
+  const loginForm = `${credentialForm}${methods.entra ? `<div class="auth-separator"><span>or continue with</span></div><a class="auth-provider" href="${esc(API_BASE)}/api/auth/entra/start"><span class="microsoft-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Microsoft Entra ID ${svg("chevron", 16)}</a>` : ""}${state.authOptions?.setupAvailable ? `<button type="button" class="auth-text-action" data-action="auth-view-setup">Create a local administrator</button>` : ""}<p class="auth-help">${ldap ? "Use your directory credentials. Your directory administrator manages access." : canLocal ? "Your session is protected with a secure browser cookie." : "Your organization manages sign-in for this workspace."}</p>`;
+  const form = setup
+    ? `<form id="auth-setup-form" class="auth-form">${state.authOptions?.setupTokenRequired ? `<label class="auth-field"><span>Administrator token</span><input name="token" type="password" autocomplete="off" required autofocus placeholder="From your server configuration"></label>` : ""}<label class="auth-field"><span>Username</span><input name="username" autocomplete="username" minlength="3" maxlength="64" required placeholder="Choose a username"></label><label class="auth-field"><span>Password</span><input name="password" type="password" autocomplete="new-password" minlength="12" required placeholder="At least 12 characters"></label><label class="auth-field"><span>Confirm password</span><input name="confirm" type="password" autocomplete="new-password" required placeholder="Repeat your password"></label><button class="auth-submit" type="submit">Create administrator ${svg("chevron", 18)}</button></form>${state.authOptions?.setupTokenRequired ? `<p class="auth-help">The token is used once for setup and is not saved in your browser.</p>` : ""}`
+    : mfa
+      ? `<form id="auth-mfa-form" class="auth-form"><label class="auth-field"><span>Verification or recovery code</span><input name="code" inputmode="text" autocomplete="one-time-code" required autofocus placeholder="6-digit code or recovery code"></label><button class="auth-submit" type="submit">Verify and sign in ${svg("chevron", 18)}</button></form><button type="button" class="auth-text-action" data-action="auth-back">Back to sign in</button>`
+      : loginForm;
+  const setupAlternatives = setup && (methods.entra || methods.ldap) ? `<div class="auth-separator"><span>or sign in with</span></div>${methods.entra ? `<a class="auth-provider" href="${esc(API_BASE)}/api/auth/entra/start"><span class="microsoft-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Microsoft Entra ID ${svg("chevron", 16)}</a>` : ""}${methods.ldap ? `<button type="button" class="auth-provider" data-action="auth-view-ldap">${svg("network", 17)} LDAP directory ${svg("chevron", 16)}</button>` : ""}<button type="button" class="auth-text-action" data-action="auth-view-login">Back to sign in</button>` : "";
+  return `<div class="auth-screen"><section class="auth-story"><div class="auth-story-head"><span class="brand-mark">${svg("rack", 22)}</span><span><strong>PATCHNEST</strong><small>Infrastructure mapped</small></span></div><div class="auth-story-body"><span class="auth-overline"><i></i> OPEN SOURCE & FREE</span><h1>See the whole<br><em>connection.</em></h1><p>Racks, devices, cables, and live network discovery—thoughtfully mapped in one place.</p><div class="auth-network" aria-hidden="true"><span class="auth-node main">${svg("rack", 25)}</span><span class="auth-node node-one">${svg("switch", 21)}</span><span class="auth-node node-two">${svg("server", 21)}</span><span class="auth-node node-three">${svg("network", 19)}</span><span class="auth-node node-four">${svg("devices", 19)}</span><i class="auth-wire wire-one"></i><i class="auth-wire wire-two"></i><i class="auth-wire wire-three"></i><i class="auth-wire wire-four"></i></div></div><div class="auth-story-foot"><span class="auth-story-pulse"></span> Your infrastructure, your source of truth.</div></section><main class="auth-main"><div class="auth-mobile-brand"><span class="brand-mark">${svg("rack", 19)}</span><strong>PATCHNEST</strong></div><section class="auth-card" aria-labelledby="auth-title"><div class="auth-card-top"><span class="auth-eyebrow">${setup ? "FIRST-TIME SETUP" : mfa ? "VERIFY IDENTITY" : "SECURE WORKSPACE"}</span><span class="auth-lock">${svg("check", 17)}</span></div><h2 id="auth-title">${title}</h2><p class="auth-subtitle">${subtitle}</p><div id="auth-error" class="auth-error" role="alert" hidden></div>${form}${setupAlternatives}</section><p class="auth-main-foot">Patchnest · Made for the networks you care about</p></main></div>${state.toast ? `<div class="toast ${state.toast.error ? "error" : ""}" role="status">${esc(state.toast.message)}</div>` : ""}`;
 }
 function renderPage() {
   switch (state.page) {
@@ -787,7 +819,12 @@ function interfaceName(interfaces, index) {
   return port?.name || (index != null ? `ifIndex ${index}` : "—");
 }
 function renderSettings() {
-  return `${pageHeader("Workspace settings", "Settings", "Export your records and manage this browser’s connection to the API.", `<button class="btn quiet" data-action="refresh">${svg("activity")}Refresh</button>`)}<div class="split"><section class="panel onboarding"><p class="eyebrow">DATA PORTABILITY</p><h2>Your records are yours.</h2><p>Download the visible workspace data as JSON. In preview mode, this exports sample data; with an API connection, it exports your current inventory.</p><button class="btn primary" data-action="export">${svg("download")}Export workspace JSON</button></section><section class="panel onboarding"><p class="eyebrow">CONNECTION</p><h2>${state.demo ? "Preview mode" : "API connected"}</h2><p>${state.demo ? "The API is not currently reachable. Run the API locally and refresh to connect." : "Your inventory is coming from the Patchnest API."}</p><div class="code-block">${esc(API_BASE || location.origin)}</div><div class="detail-actions"><button class="btn" data-action="refresh">Retry connection</button></div></section></div>`;
+  const user = state.authUser;
+  const isLocal = user?.provider === "local";
+  const provider = user?.provider === "entra" ? "Microsoft Entra ID" : user?.provider === "ldap" ? "LDAP directory" : "Local account";
+  const mfa = Boolean(user?.mfaEnabled || user?.totpEnabled);
+  const security = user ? `<section class="panel security-panel"><div class="security-heading"><div><p class="eyebrow">ACCOUNT SECURITY</p><h2>Sign-in & protection</h2><p>Manage the ways you access this workspace.</p></div><span class="security-shield">${svg("check", 23)}</span></div><div class="security-identity"><span class="security-avatar">${esc(String(user.displayName || user.username || "P").slice(0, 1).toUpperCase())}</span><div><strong>${esc(user.displayName || user.username || "Administrator")}</strong><small>${esc(provider)}${user.email ? ` · ${esc(user.email)}` : ""}</small></div><button class="btn quiet" data-action="auth-logout">Sign out</button></div>${isLocal ? `<div class="security-methods"><div class="security-method"><span class="security-method-icon">${svg("clock", 20)}</span><div><strong>Authenticator app</strong><p>Use a changing six-digit code as a second step.</p></div><span class="security-badge ${mfa ? "enabled" : ""}">${mfa ? "Enabled" : "Off"}</span>${!mfa ? `<button class="btn small" data-action="auth-enable-totp">Set up</button>` : ""}</div><div class="security-method"><span class="security-method-icon">${svg("check", 20)}</span><div><strong>Passkeys</strong><p>Sign in with your device, fingerprint, or security key.</p></div><span class="security-badge ${state.passkeys.length ? "enabled" : ""}">${n(state.passkeys.length)} saved</span><button class="btn small" data-action="auth-add-passkey">Add passkey</button></div></div>${state.passkeys.length ? `<div class="security-passkeys"><h3>Your passkeys</h3>${state.passkeys.map((key) => `<div class="security-passkey"><span>${svg("check", 17)}</span><div><strong>${esc(key.name || "Passkey")}</strong><small>Added ${esc(key.createdAt ? new Date(key.createdAt).toLocaleDateString() : "recently")}</small></div><button class="icon-button" data-action="auth-remove-passkey" data-id="${esc(key.id)}" aria-label="Remove ${esc(key.name || "passkey")}" title="Remove passkey">${svg("trash", 17)}</button></div>`).join("")}</div>` : ""}</section>` : `<div class="security-provider-note">Your organization manages sign-in through ${esc(provider)}. Ask your administrator about MFA and passkeys for this account.</div></section>`} ` : "";
+  return `${pageHeader("Workspace settings", "Settings", "Your account, security, and workspace data in one place.", `<button class="btn quiet" data-action="refresh">${svg("activity")}Refresh</button>`)}${security}<div class="split"><section class="panel onboarding"><p class="eyebrow">DATA PORTABILITY</p><h2>Your records are yours.</h2><p>Download the visible workspace data as JSON. In preview mode, this exports sample data; with an API connection, it exports your current inventory.</p><button class="btn primary" data-action="export">${svg("download")}Export workspace JSON</button></section><section class="panel onboarding"><p class="eyebrow">CONNECTION</p><h2>${state.demo ? "Preview mode" : "API connected"}</h2><p>${state.demo ? "The API is not currently reachable. Run the API locally and refresh to connect." : "Your inventory is coming from the Patchnest API."}</p><div class="code-block">${esc(API_BASE || location.origin)}</div><div class="detail-actions"><button class="btn" data-action="refresh">Retry connection</button></div></section></div>`;
 }
 const field = (name, label, value = "", opts = {}) => {
   const {
@@ -847,6 +884,14 @@ function renderModal() {
   if (kind === "discovery-config")
     return renderDiscoveryConfigModal(byId(id, state.data.agents), state.modal.config);
   if (kind === "install") return renderInstallModal();
+  if (kind === "totp-setup")
+    return `<div class="modal-backdrop" data-action="close-modal"><section class="modal security-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">ACCOUNT SECURITY</p><h2 id="modal-title">Set up an authenticator</h2><p>Add a second step to your local account.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><ol class="security-steps"><li>Open your authenticator app and choose <strong>Add account</strong>.</li><li>Enter this setup key manually, or open the setup link on this device.</li><li>Enter the six-digit code to finish.</li></ol><div class="security-secret"><span>SETUP KEY</span><code>${esc(state.modal.secret)}</code><button class="btn small quiet" data-action="auth-copy-secret">${svg("copy", 15)}Copy</button></div><a class="security-setup-link" href="${esc(state.modal.otpauthUri)}">Open in authenticator app ${svg("chevron", 15)}</a><form id="auth-totp-form"><label class="auth-field"><span>Six-digit code</span><input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required placeholder="000000"></label><div id="security-error" class="auth-error" role="alert" hidden></div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">Enable MFA</button></div></form></div></section></div>`;
+  if (kind === "recovery-codes")
+    return `<div class="modal-backdrop"><section class="modal security-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">SAVE THESE NOW</p><h2 id="modal-title">Your recovery codes</h2><p>Each code works once if your authenticator is unavailable.</p></div></div><div class="modal-body"><div class="recovery-codes">${(state.modal.codes || []).map((code) => `<code>${esc(code)}</code>`).join("")}</div><p class="security-warning">Store these codes in a safe place. They will not be shown again.</p><div class="form-actions"><button type="button" class="btn quiet" data-action="auth-copy-codes">${svg("copy", 16)}Copy codes</button><button type="button" class="btn primary" data-action="close-modal">I saved my codes</button></div></div></section></div>`;
+  if (kind === "add-passkey")
+    return `<div class="modal-backdrop" data-action="close-modal"><section class="modal security-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">PASSWORDLESS SIGN-IN</p><h2 id="modal-title">Add a passkey</h2><p>Use this device or a nearby security key to sign in next time.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><form id="auth-passkey-form"><label class="auth-field"><span>Name this passkey</span><input name="name" maxlength="80" required autofocus placeholder="MacBook Touch ID, YubiKey…"></label><p class="auth-help">Your browser will ask you to approve the passkey after you continue.</p><div id="security-error" class="auth-error" role="alert" hidden></div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">Continue</button></div></form></div></section></div>`;
+  if (kind === "remove-passkey")
+    return `<div class="modal-backdrop" data-action="close-modal"><section class="modal security-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">ACCOUNT SECURITY</p><h2 id="modal-title">Remove passkey?</h2><p>${esc(state.modal.name || "This passkey")} will no longer be able to sign in.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><div id="security-error" class="auth-error" role="alert" hidden></div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Keep passkey</button><button type="button" class="btn danger" data-action="auth-confirm-remove-passkey">Remove passkey</button></div></div></section></div>`;
   const map = {
     rack: ["Rack", byId(id, state.data.racks)],
     device: ["Device", byId(id, state.data.devices)],
@@ -1351,6 +1396,92 @@ function exportData() {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   notify("Workspace exported as JSON.");
 }
+function showAuthError(message, elementId = "auth-error") {
+  const error = document.getElementById(elementId);
+  if (!error) {
+    notify(message, true);
+    return;
+  }
+  error.textContent = message;
+  error.hidden = false;
+}
+function authBusy(form, busy) {
+  const button = form?.querySelector('[type="submit"]');
+  if (button) button.disabled = busy;
+  if (form) form.setAttribute("aria-busy", String(busy));
+}
+async function signedIn() {
+  state.needsAuth = false;
+  state.authView = "login";
+  state.authMethod = "local";
+  await loadAll();
+}
+async function loadSecurity() {
+  if (state.demo || state.authUser?.provider !== "local" || state.securityLoading) return;
+  state.securityLoading = true;
+  try {
+    const [me, keys] = await Promise.all([
+      api("/api/auth/check"),
+      api("/api/auth/local/passkeys"),
+    ]);
+    state.authUser = me.user || me;
+    state.passkeys = keys.items || (Array.isArray(keys) ? keys : []);
+  } catch (err) {
+    notify(err.message, true);
+  } finally {
+    state.securityLoading = false;
+    if (state.page === "settings") render();
+  }
+}
+async function signInWithPasskey(username) {
+  if (!window.SimpleWebAuthnBrowser?.startAuthentication) {
+    showAuthError("Passkeys are not available in this browser.");
+    return;
+  }
+  if (!username) {
+    showAuthError("Enter your username first, then choose passkey sign-in.");
+    document.querySelector('#auth-login-form [name="username"]')?.focus();
+    return;
+  }
+  const button = document.querySelector('[data-action="auth-passkey-login"]');
+  if (button) button.disabled = true;
+  try {
+    const begin = await api("/api/auth/local/passkeys/authentication/options", {
+      method: "POST", body: JSON.stringify({ username }),
+    });
+    const response = await window.SimpleWebAuthnBrowser.startAuthentication({ optionsJSON: begin.optionsJSON || begin.options || begin });
+    await api("/api/auth/local/passkeys/authentication/verify", {
+      method: "POST", body: JSON.stringify({ response }),
+    });
+    await signedIn();
+  } catch (err) {
+    showAuthError(err.name === "NotAllowedError" ? "Passkey sign-in was cancelled or timed out." : err.message);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+async function registerPasskey(form) {
+  if (!window.SimpleWebAuthnBrowser?.startRegistration) {
+    showAuthError("Passkeys are not available in this browser.", "security-error");
+    return;
+  }
+  authBusy(form, true);
+  try {
+    const name = String(new FormData(form).get("name") || "").trim();
+    const begin = await api("/api/auth/local/passkeys/registration/options", { method: "POST" });
+    const response = await window.SimpleWebAuthnBrowser.startRegistration({ optionsJSON: begin.optionsJSON || begin.options || begin });
+    await api("/api/auth/local/passkeys/registration/verify", {
+      method: "POST", body: JSON.stringify({ name, response }),
+    });
+    state.modal = null;
+    await loadSecurity();
+    notify("Passkey added. You can use it to sign in next time.");
+  } catch (err) {
+    showAuthError(err.name === "NotAllowedError" ? "Passkey setup was cancelled or timed out." : err.message, "security-error");
+  } finally {
+    authBusy(form, false);
+  }
+}
 document.addEventListener("click", async (event) => {
   const pageEl = event.target.closest("[data-page]");
   if (pageEl) {
@@ -1361,6 +1492,7 @@ document.addEventListener("click", async (event) => {
     state.filter = "all";
     location.hash = state.page;
     render();
+    if (state.page === "settings") void loadSecurity();
     if (state.page === "agents") void loadAgentReleases();
     window.scrollTo({ top: 0, behavior: "smooth" });
     return;
@@ -1407,6 +1539,90 @@ document.addEventListener("click", async (event) => {
     event.target !== actionEl
   )
     return;
+  if (action === "auth-method-local" || action === "auth-method-ldap") {
+    state.authMethod = action === "auth-method-ldap" ? "ldap" : "local";
+    render();
+    return;
+  }
+  if (action === "auth-view-ldap") {
+    state.authView = "login";
+    state.authMethod = "ldap";
+    render();
+    return;
+  }
+  if (action === "auth-view-setup" || action === "auth-view-login") {
+    state.authView = action === "auth-view-setup" ? "setup" : "login";
+    render();
+    return;
+  }
+  if (action === "auth-back") {
+    state.authView = "login";
+    render();
+    return;
+  }
+  if (action === "auth-passkey-login") {
+    const username = document.querySelector('#auth-login-form [name="username"]')?.value.trim();
+    await signInWithPasskey(username);
+    return;
+  }
+  if (action === "auth-logout") {
+    actionEl.disabled = true;
+    try {
+      await api("/api/auth/logout", { method: "POST" });
+      state.authUser = null;
+      state.passkeys = [];
+      await loadAll();
+    } catch (err) {
+      notify(err.message, true);
+    }
+    return;
+  }
+  if (action === "auth-enable-totp") {
+    actionEl.disabled = true;
+    try {
+      const result = await api("/api/auth/local/totp/begin", { method: "POST" });
+      state.modal = { kind: "totp-setup", secret: result.secret, otpauthUri: result.otpauthUri };
+      render();
+    } catch (err) {
+      notify(err.message, true);
+    }
+    return;
+  }
+  if (action === "auth-copy-secret" || action === "auth-copy-codes") {
+    try {
+      const text = action === "auth-copy-secret" ? state.modal?.secret : state.modal?.codes?.join("\n");
+      await navigator.clipboard.writeText(text || "");
+      notify(action === "auth-copy-secret" ? "Setup key copied." : "Recovery codes copied.");
+    } catch {
+      showAuthError("Copy was blocked by your browser. Select the text and copy it manually.", "security-error");
+    }
+    return;
+  }
+  if (action === "auth-add-passkey") {
+    state.modal = { kind: "add-passkey" };
+    render();
+    return;
+  }
+  if (action === "auth-remove-passkey") {
+    const key = state.passkeys.find((item) => item.id === actionEl.dataset.id);
+    if (!key) return;
+    state.modal = { kind: "remove-passkey", id: key.id, name: key.name };
+    render();
+    return;
+  }
+  if (action === "auth-confirm-remove-passkey") {
+    actionEl.disabled = true;
+    try {
+      await api(`/api/auth/local/passkeys/${encodeURIComponent(state.modal.id)}`, { method: "DELETE" });
+      state.modal = null;
+      await loadSecurity();
+      notify("Passkey removed.");
+    } catch (err) {
+      showAuthError(err.message, "security-error");
+      actionEl.disabled = false;
+    }
+    return;
+  }
   if (action === "close-mobile") {
     state.mobileOpen = false;
     render();
@@ -1536,20 +1752,89 @@ document.addEventListener("submit", async (event) => {
     await submitRecord(event.target);
     return;
   }
-  if (event.target.id === "login-form") {
+  if (event.target.id === "auth-setup-form") {
     event.preventDefault();
-    const token = new FormData(event.target).get("token");
-    state.adminToken = String(token || "");
-    try {
-      await api("/api/auth/check");
-      sessionStorage.setItem("patchnest_admin_token", state.adminToken);
-      state.needsAuth = false;
-      await loadAll();
-    } catch (err) {
-      state.adminToken = "";
-      sessionStorage.removeItem("patchnest_admin_token");
-      notify("That administrator token was not accepted.", true);
+    const form = event.target;
+    const data = new FormData(form);
+    const password = String(data.get("password") || "");
+    if (password !== String(data.get("confirm") || "")) {
+      showAuthError("Passwords do not match.");
+      return;
     }
+    authBusy(form, true);
+    try {
+      await api("/api/auth/local/setup", {
+        method: "POST",
+        headers: state.authOptions?.setupTokenRequired ? { Authorization: `Bearer ${String(data.get("token") || "")}` } : {},
+        body: JSON.stringify({ username: String(data.get("username") || "").trim(), password }),
+      });
+      sessionStorage.removeItem("patchnest_admin_token");
+      await signedIn();
+    } catch (err) {
+      showAuthError(err.message);
+    } finally {
+      authBusy(form, false);
+    }
+    return;
+  }
+  if (event.target.id === "auth-login-form") {
+    event.preventDefault();
+    const form = event.target;
+    const data = new FormData(form);
+    authBusy(form, true);
+    try {
+      const result = await api(state.authMethod === "ldap" ? "/api/auth/ldap/login" : "/api/auth/local/login", {
+        method: "POST",
+        body: JSON.stringify({ username: String(data.get("username") || "").trim(), password: String(data.get("password") || "") }),
+      });
+      if (result?.mfaRequired) {
+        state.authView = "mfa";
+        render();
+      } else {
+        await signedIn();
+      }
+    } catch (err) {
+      showAuthError(err.message);
+    } finally {
+      authBusy(form, false);
+    }
+    return;
+  }
+  if (event.target.id === "auth-mfa-form") {
+    event.preventDefault();
+    const form = event.target;
+    authBusy(form, true);
+    try {
+      await api("/api/auth/local/mfa", { method: "POST", body: JSON.stringify({ code: String(new FormData(form).get("code") || "").trim() }) });
+      await signedIn();
+    } catch (err) {
+      showAuthError(err.message);
+    } finally {
+      authBusy(form, false);
+    }
+    return;
+  }
+  if (event.target.id === "auth-totp-form") {
+    event.preventDefault();
+    const form = event.target;
+    authBusy(form, true);
+    try {
+      const result = await api("/api/auth/local/totp/confirm", {
+        method: "POST", body: JSON.stringify({ code: String(new FormData(form).get("code") || "").trim() }),
+      });
+      state.authUser = { ...state.authUser, mfaEnabled: true };
+      state.modal = { kind: "recovery-codes", codes: result.recoveryCodes || [] };
+      render();
+    } catch (err) {
+      showAuthError(err.message, "security-error");
+    } finally {
+      authBusy(form, false);
+    }
+    return;
+  }
+  if (event.target.id === "auth-passkey-form") {
+    event.preventDefault();
+    await registerPasskey(event.target);
     return;
   }
 });
@@ -1575,6 +1860,7 @@ document.addEventListener("change", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && state.modal) {
+    if (state.modal.kind === "recovery-codes") return;
     state.modal = null;
     render();
   }

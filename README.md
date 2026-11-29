@@ -15,6 +15,7 @@ It is an early, self-hosted product for homelabs and small infrastructure teams.
 - **Local discovery:** Run a small Windows or Linux collector on chosen private CIDRs. It uses bounded TCP probes, reverse DNS, and the local neighbor table, then sends observations over an authenticated outbound connection. Manually entered names, models, rack placement, and notes survive later observations.
 - **Switch discovery:** Configure each agent's SNMP targets in the web app. SNMP v1/v2c/v3 can collect system identity, interfaces, LLDP/CDP neighbors, and bridge forwarding tables, depending on what the switch exposes. View reported topology and MAC-to-port records without overwriting manually documented cables.
 - **Agent management:** Install from guided Linux or Windows setup, see each agent's version and configuration in the web app, and choose automatic updates or a specific official release. Each installation controls whether remote updates are allowed.
+- **Administrator sign-in:** Create the first local account with a one-time server token, then sign in with a password and an HttpOnly browser session. Add an authenticator app or passkeys from account settings. Microsoft Entra ID and LDAP are optional providers.
 - **Data portability:** Export the visible workspace as JSON. Sample records are clearly labeled as demo data.
 
 Switch discovery depends on device MIB support and read-only SNMP access. Neighbor reports and learned MAC entries are observations; they do not prove a physical cable path. Floor plans, QR labels, multi-tenant access, and automated reconciliation are future work.
@@ -27,18 +28,29 @@ Requires Node.js **24.12+** and npm. No separate database server or frontend bui
 git clone https://github.com/drakkcoil/Patchnest.git
 cd Patchnest
 cp .env.example .env
-# Edit .env: set separate, long random values for all three secrets.
+# Edit .env: set separate long random secrets for the admin token,
+# agent bootstrap key, and credential key (at least 32 characters).
 npm install
 npm run dev
 ```
 
-Open **http://127.0.0.1:4100**. Enter the value of `PATCHNEST_ADMIN_TOKEN` from your `.env` file. The token is kept in the browser tab's session storage.
+Open **http://127.0.0.1:4100**. At first setup, enter `PATCHNEST_ADMIN_TOKEN` from `.env` and choose a local administrator username and password. The token is used to create that account; subsequent browser visits use account sign-in and an HttpOnly session cookie. In account settings, you can add an authenticator app and save the one-time recovery codes, or add a passkey. Keep `PATCHNEST_CREDENTIAL_KEY` stable so existing authenticator secrets and saved SNMP credentials remain readable.
+
+`PATCHNEST_BOOTSTRAP_KEY` is separate. Agents use it only for first enrollment, then receive their own token. Once a local administrator exists or an SSO provider is configured, the admin bearer token no longer opens the dashboard API by default. Existing token-based integrations can opt back in with `PATCHNEST_ENABLE_LEGACY_TOKEN_AUTH=1`; that mode bypasses account MFA, so use it only during a planned migration.
 
 To explore with clearly labeled sample records, add `PATCHNEST_DEMO=1` to `.env` before starting. Run `npm run demo:clear` to remove those records. Patchnest stores SQLite data at `./data/patchnest.sqlite` by default.
 
 ### Connect from another machine
 
-The API binds to `127.0.0.1` by default. For an agent on another machine, set `HOST=0.0.0.0` and keep `PATCHNEST_ADMIN_TOKEN` configured. Put a trusted TLS reverse proxy in front of the API and set the agent's `server_url` to its HTTPS origin. Do not expose port 4100 directly to the internet. The agent uses a separate bootstrap key for first enrollment and a per-agent token afterward. Set `PATCHNEST_CREDENTIAL_KEY` to a stable, separate secret to encrypt SNMP credentials stored by the server.
+The API binds to `127.0.0.1` by default and requires `PATCHNEST_ADMIN_TOKEN` for every startup. Put a trusted TLS reverse proxy in front of port 4100 and set `PATCHNEST_PUBLIC_ORIGIN` to the exact public HTTPS origin (for example, `https://patchnest.example.com`). Keep `HOST=127.0.0.1` when the proxy runs on the same machine. If the proxy is elsewhere, bind the API to a reachable address and restrict direct access to port 4100. Set `PATCHNEST_TRUST_PROXY` to the proxy's exact source IP or CIDR so login throttling uses client addresses; leave it unset without a proxy. Set each agent's `server_url` to the public HTTPS origin. The public origin contains no path or trailing slash.
+
+### Optional sign-in providers
+
+Local account sign-in works without a directory or identity provider. To enable **Microsoft Entra ID**, set `PATCHNEST_ENTRA_TENANT_ID`, `PATCHNEST_ENTRA_CLIENT_ID`, `PATCHNEST_ENTRA_CLIENT_SECRET`, and `PATCHNEST_ENTRA_ALLOWED_OBJECT_IDS` in `.env`. The last value is a comma-separated allowlist of user object IDs, not group IDs. Configure the Entra app registration's redirect URI as your exact `PATCHNEST_PUBLIC_ORIGIN` plus `/api/auth/entra/callback`. Patchnest accepts users from the configured tenant only when their object ID is on that allowlist.
+
+To enable **LDAP**, set the `PATCHNEST_LDAP_*` variables shown in [.env.example](.env.example): server URL, service bind DN and password, user base DN, and allowed group DN. Use `ldaps://` or `ldap://` with `PATCHNEST_LDAP_STARTTLS=1`; plain LDAP is rejected. The optional CA file path must be absolute. Set the user and group attribute names if your directory differs from the defaults.
+
+Passkeys require a browser secure context. Use HTTPS for a remote deployment; `http://localhost` or `http://127.0.0.1` works for local development. Keep the browser address consistent with `PATCHNEST_PUBLIC_ORIGIN` because passkeys are bound to that origin.
 
 See [API setup](apps/api/README.md) and [agent setup](agent/README.md) for configuration, endpoints, installers, and scan limits.
 
@@ -82,9 +94,9 @@ The web UI is served directly from `apps/web`, so refresh the browser after chan
 
 ## Security and privacy
 
-The agent scans only configured IPv4 CIDRs, caps the total address count and concurrency, and does not inspect traffic, collect files, or run commands remotely. SNMP polling uses only credentials and targets explicitly configured for that agent. Public CIDRs require an explicit agent setting. Remote updates require local opt-in and use fixed official release URLs with SHA-256 verification. The API stores hashes of agent tokens and encrypts SNMP credentials with `PATCHNEST_CREDENTIAL_KEY`; an administrator can revoke a token by deleting the agent. Read and write inventory endpoints require the admin token when it is configured; a non-loopback API bind refuses to start without one.
+The agent scans only configured IPv4 CIDRs, caps the total address count and concurrency, and does not inspect traffic, collect files, or run commands remotely. SNMP polling uses only credentials and targets explicitly configured for that agent. Public CIDRs require an explicit agent setting. Remote updates require local opt-in and use fixed official release URLs with SHA-256 verification. The API stores hashes of agent tokens and encrypts SNMP credentials and local authenticator secrets with `PATCHNEST_CREDENTIAL_KEY`; an administrator can revoke an agent token by deleting the agent. Inventory endpoints require an authenticated browser session after local setup or when SSO is configured. Before either, the administrator token continues to authorize existing API clients; the optional legacy bearer mode can preserve that behavior afterward.
 
-The browser uses the administrator token for API requests. Keep Patchnest behind HTTPS and restrict who can reach it. Back up the SQLite database and keep `.env`, agent `config.json`, and agent state files private. Review the [agent's limits](agent/README.md#limits-and-privacy) before scanning a network.
+Keep Patchnest behind HTTPS and restrict who can reach it. Back up the SQLite database and keep `.env`, agent `config.json`, and agent state files private. Save local account recovery codes separately. Review the [agent's limits](agent/README.md#limits-and-privacy) before scanning a network.
 
 ## Contributing
 

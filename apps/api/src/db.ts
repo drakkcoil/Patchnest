@@ -149,6 +149,60 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
       PRIMARY KEY (agent_id, ip)
     );
     CREATE INDEX IF NOT EXISTS idx_switch_snapshots_received ON switch_snapshots(received_at DESC);
+    CREATE TABLE IF NOT EXISTS auth_users (
+      id TEXT PRIMARY KEY,
+      provider TEXT NOT NULL CHECK (provider IN ('local', 'entra', 'ldap')),
+      subject TEXT NOT NULL,
+      username TEXT NOT NULL,
+      display_name TEXT NOT NULL,
+      email TEXT,
+      passkey_user_handle TEXT,
+      created_at TEXT NOT NULL,
+      last_login_at TEXT,
+      UNIQUE(provider, subject)
+    );
+    CREATE TABLE IF NOT EXISTS local_credentials (
+      user_id TEXT PRIMARY KEY REFERENCES auth_users(id) ON DELETE CASCADE,
+      username_fold TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      totp_secret_ciphertext TEXT,
+      totp_last_step INTEGER NOT NULL DEFAULT -1
+    );
+    CREATE TABLE IF NOT EXISTS auth_sessions (
+      id_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+      auth_method TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at);
+    CREATE TABLE IF NOT EXISTS auth_flows (
+      id_hash TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      user_id TEXT REFERENCES auth_users(id) ON DELETE CASCADE,
+      session_id_hash TEXT,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_auth_flows_expiry ON auth_flows(expires_at);
+    CREATE TABLE IF NOT EXISTS auth_recovery_codes (
+      user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+      code_hash TEXT NOT NULL,
+      PRIMARY KEY(user_id, code_hash)
+    );
+    CREATE TABLE IF NOT EXISTS auth_passkeys (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,
+      public_key BLOB NOT NULL,
+      counter INTEGER NOT NULL DEFAULT 0,
+      transports_json TEXT NOT NULL DEFAULT '[]',
+      name TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      last_used_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_auth_passkeys_user ON auth_passkeys(user_id);
   `);
   const rackColumns = db.prepare('PRAGMA table_info(racks)').all() as Array<{ name: string }>;
   const agentColumns = db.prepare('PRAGMA table_info(agents)').all() as Array<{ name: string }>;
