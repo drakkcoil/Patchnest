@@ -9,6 +9,7 @@ import { DEFAULT_SITE_ID, DEFAULT_TENANT_ID, openDatabase, type PatchnestDatabas
 import { createReleaseCatalog, isStableVersion, type AgentRelease } from './releases.js';
 import { listSwitches, parseSwitches, readAgentConfig, redactAgentConfig, sanitizeSwitchDiagnostics, saveSwitches, writeAgentConfig } from './discovery.js';
 import { listObservedTopology } from './observed-topology.js';
+import { cableAlreadyExists, clearCableSuppression, suppressCablePair, wireObservedCables } from './cable-wiring.js';
 import { registerAuthRoutes } from './auth/routes.js';
 import type { EntraProvider } from './auth/entra.js';
 import type { LdapConfig, LdapIdentity } from './auth/ldap.js';
@@ -447,6 +448,12 @@ function assertReferences(db: PatchnestDatabase, entity: Entity, data: Record<st
       if (!device) fail(`${key} does not exist`);
       if (device.site_id !== siteId) fail(`${key} belongs to another site`);
     }
+    const fromId = String(data.from_device_id === undefined ? current?.from_device_id : data.from_device_id);
+    const toId = String(data.to_device_id === undefined ? current?.to_device_id : data.to_device_id);
+    const fromPort = String(data.from_port === undefined ? current?.from_port : data.from_port);
+    const toPort = String(data.to_port === undefined ? current?.to_port : data.to_port);
+    if (cableAlreadyExists(db, tenantId, siteId, fromId, fromPort, toId, toPort,
+      current?.id ? String(current.id) : undefined)) fail('A cable already connects those ports', 409);
   }
   if (entity === 'vlans') {
     const number = data.number === undefined ? current?.number : data.number;
@@ -513,6 +520,8 @@ function insertEntity(db: PatchnestDatabase, entity: Entity, body: JsonObject,
   const values: Scalar[] = [id, tenant.id, ...Object.values(data), 'manual', timestamp];
   if (entity !== 'service-logs') { columns.push('updated_at'); values.push(timestamp); }
   run(db, `INSERT INTO ${table} (${columns.join(',')}) VALUES (${columns.map(() => '?').join(',')})`, ...values);
+  if (entity === 'cables') clearCableSuppression(db, tenant.id, site.id,
+    String(data.from_device_id), String(data.from_port), String(data.to_device_id), String(data.to_port));
   return readEntity(db, entity, id, tenant.id)!;
 }
 
@@ -544,11 +553,31 @@ function updateEntity(db: PatchnestDatabase, entity: Entity, id: string, body: J
   const columns = Object.keys(data);
   run(db, `UPDATE ${table} SET ${columns.map((column) => `${column} = ?`).join(',')} WHERE id = ? AND tenant_id = ?`,
     ...Object.values(data), id, tenant.id);
+  if (entity === 'cables') {
+    const nextFrom = String(data.from_device_id ?? current.from_device_id);
+    const nextTo = String(data.to_device_id ?? current.to_device_id);
+    const nextFromPort = String(data.from_port ?? current.from_port);
+    const nextToPort = String(data.to_port ?? current.to_port);
+    const previousSite = String(current.site_id);
+    const previousToken = `${current.from_device_id}\u0000${current.from_port}\u0000${current.to_device_id}\u0000${current.to_port}`;
+    const nextToken = `${nextFrom}\u0000${nextFromPort}\u0000${nextTo}\u0000${nextToPort}`;
+    if (previousToken !== nextToken || previousSite !== site.id) {
+      suppressCablePair(db, tenant.id, previousSite, String(current.from_device_id), String(current.from_port),
+        String(current.to_device_id), String(current.to_port), now());
+    }
+    clearCableSuppression(db, tenant.id, site.id, nextFrom, nextFromPort, nextTo, nextToPort);
+  }
   return readEntity(db, entity, id, tenant.id)!;
 }
 
 function deleteEntity(db: PatchnestDatabase, entity: Entity, id: string, tenantId: string): void {
   const table = entity === 'service-logs' ? 'service_logs' : entity;
+  if (entity === 'cables') {
+    const current = get(db, 'SELECT * FROM cables WHERE id = ? AND tenant_id = ?', id, tenantId);
+    if (!current) fail('Not found', 404);
+    suppressCablePair(db, tenantId, String(current.site_id), String(current.from_device_id), String(current.from_port),
+      String(current.to_device_id), String(current.to_port), now());
+  }
   const result = db.prepare(`DELETE FROM ${table} WHERE id = ? AND tenant_id = ?`).run(id, tenantId);
   if (result.changes === 0) fail('Not found', 404);
 }
@@ -615,7 +644,7 @@ function registerCrud(app: FastifyInstance, db: PatchnestDatabase, entity: Entit
 function serveBuiltWeb(app: FastifyInstance, webDist: string): void {
   const root = resolve(webDist);
   if (!existsSync(join(root, 'index.html'))) return;
-  const publicFiles = new Set(['index.html', 'app.js', 'core.css', 'styles.css', 'cable-map.js', 'cable-map.css', 'favicon.svg',
+  const publicFiles = new Set(['index.html', 'app.js', 'core.css', 'styles.css', 'cable-map.js', 'cable-map.css', 'observed-map.js', 'favicon.svg',
     'vendor/simplewebauthn-browser.js', 'vendor/simplewebauthn-LICENSE.md']);
   const mimes: Record<string, string> = {
     '.html': 'text/html; charset=utf-8', '.js': 'application/javascript; charset=utf-8',
@@ -1054,6 +1083,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     for (const item of switches) if (item.systemName) observedNames.set(item.ip, item.systemName);
     const receivedAt = now();
     const tenantId = String(agent.tenant_id), siteId = String(agent.site_id);
+    let cablesWired = 0;
     db.exec('BEGIN IMMEDIATE');
     try {
       const previousSwitchName = db.prepare('SELECT system_name FROM switch_snapshots WHERE agent_id = ? AND ip = ?');
@@ -1146,6 +1176,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
         }
       }
       saveSwitches(db, id, observedAt, receivedAt, switches);
+      cablesWired = wireObservedCables(db, tenantId, siteId, receivedAt);
       run(db, 'UPDATE agents SET last_seen_at = ? WHERE id = ? AND tenant_id = ? AND site_id = ?',
         receivedAt, id, tenantId, siteId);
       run(db, 'INSERT INTO agent_runs (id,agent_id,observed_at,received_at,host_count,switch_count) VALUES (?,?,?,?,?,?)',
@@ -1165,7 +1196,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
         message: item.warnings.join(' · '), targetIp: item.ip });
     }
     recordServerEvents(id, observationEvents);
-    return { accepted: true, count: hosts.length, switchCount: switches.length, observedAt };
+    return { accepted: true, count: hosts.length, switchCount: switches.length, cablesWired, observedAt };
   });
   app.get('/api/agents/:id/runs', async (request) => {
     const tenant = await tenancy.select(request);

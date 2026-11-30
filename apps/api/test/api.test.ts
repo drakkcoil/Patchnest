@@ -525,34 +525,36 @@ test('observed cable evidence deduplicates neighbors and labels cautious FDB ass
   const registration = (await app.inject({ method: 'POST', url: '/api/agents/register',
     headers: { 'x-bootstrap-key': 'test-bootstrap' },
     payload: { name: 'closet-probe', platform: 'linux', hostname: 'closet-probe' } })).json();
-  const observedAt = new Date().toISOString();
-  const response = await app.inject({ method: 'POST', url: `/api/agents/${registration.agentId}/observations`,
-    headers: { authorization: `Bearer ${registration.token}` },
-    payload: { observedAt,
-      hosts: [
-        { ip: '10.0.0.20', mac: '00:11:22:33:44:20', hostname: 'server-20' },
-        { ip: '10.0.0.21', mac: '00:11:22:33:44:21', hostname: 'server-21' },
+  const payload = { observedAt: new Date().toISOString(),
+    hosts: [
+      { ip: '10.0.0.20', mac: '00:11:22:33:44:20', hostname: 'server-20' },
+      { ip: '10.0.0.21', mac: '00:11:22:33:44:21', hostname: 'server-21' },
+    ],
+    switches: [
+      { ip: '10.0.0.2', systemName: 'core', interfaces: [
+        { ifIndex: 1, name: 'Gi1' }, { ifIndex: 2, name: 'Gi2' }, { ifIndex: 3, name: 'Gi3' }],
+      neighbors: [
+        { protocol: 'lldp', localIfIndex: 1, localPort: 'Gi1', remoteMgmtIp: '10.0.0.3',
+          remoteSystemName: 'edge', remotePortId: 'Eth1' },
+        { protocol: 'cdp', localIfIndex: 1, localPort: 'Gi1', remoteMgmtIp: '10.0.0.3',
+          remoteSystemName: 'edge', remotePortId: 'Eth1' },
       ],
-      switches: [
-        { ip: '10.0.0.2', systemName: 'core', interfaces: [
-          { ifIndex: 1, name: 'Gi1' }, { ifIndex: 2, name: 'Gi2' }, { ifIndex: 3, name: 'Gi3' }],
-        neighbors: [
-          { protocol: 'lldp', localIfIndex: 1, localPort: 'Gi1', remoteMgmtIp: '10.0.0.3',
-            remoteSystemName: 'edge', remotePortId: 'Eth1' },
-          { protocol: 'cdp', localIfIndex: 1, localPort: 'Gi1', remoteMgmtIp: '10.0.0.3',
-            remoteSystemName: 'edge', remotePortId: 'Eth1' },
-        ],
-        fdb: [
-          { mac: '00:11:22:33:44:20', bridgePort: 2, ifIndex: 2 },
-          { mac: '00:11:22:33:44:21', bridgePort: 3, ifIndex: 3 },
-          { mac: '00:11:22:33:44:99', bridgePort: 3, ifIndex: 3 },
-        ] },
-        { ip: '10.0.0.3', systemName: 'edge', interfaces: [{ ifIndex: 1, name: 'Eth1' }],
-          neighbors: [{ protocol: 'lldp', localIfIndex: 1, localPort: 'Eth1',
-            remoteMgmtIp: '10.0.0.2', remoteSystemName: 'core', remotePortId: 'Gi1' }] },
-      ],
-    },
-  });
+      fdb: [
+        { mac: '00:11:22:33:44:20', bridgePort: 2, ifIndex: 2 },
+        { mac: '00:11:22:33:44:21', bridgePort: 3, ifIndex: 3 },
+        { mac: '00:11:22:33:44:99', bridgePort: 3, ifIndex: 3 },
+      ] },
+      { ip: '10.0.0.3', systemName: 'edge', interfaces: [{ ifIndex: 1, name: 'Eth1' }],
+        neighbors: [{ protocol: 'lldp', localIfIndex: 1, localPort: 'Eth1',
+          remoteMgmtIp: '10.0.0.2', remoteSystemName: 'core', remotePortId: 'Gi1' }] },
+    ],
+  };
+  const observe = () => {
+    payload.observedAt = new Date().toISOString();
+    return app.inject({ method: 'POST', url: `/api/agents/${registration.agentId}/observations`,
+      headers: { authorization: `Bearer ${registration.token}` }, payload });
+  };
+  const response = await observe();
   assert.equal(response.statusCode, 200);
   const topologyResponse = await app.inject({ method: 'GET', url: '/api/topology/observed',
     headers: { authorization: 'Bearer test-admin' } });
@@ -572,7 +574,40 @@ test('observed cable evidence deduplicates neighbors and labels cautious FDB ass
   assert.equal(possible.protocol, 'fdb');
   assert.equal(possible.localPort, 'Gi2');
   assert.equal(possible.remoteName, 'server-20');
+  assert.equal(response.json().cablesWired, 1);
+  const firstCables = (await app.inject({ method: 'GET', url: '/api/cables' })).json();
+  assert.equal(firstCables.total, 1);
+  const wired = firstCables.items[0];
+  assert.equal(wired.source, 'agent');
+  assert.equal(wired.fromDeviceId, direct.sourceDeviceId);
+  assert.equal(wired.toDeviceId, direct.remoteDeviceId);
+  assert.equal(wired.fromPort, 'Gi1');
+  assert.equal(wired.toPort, 'Eth1');
+  assert.equal((await observe()).json().cablesWired, 0);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/cables' })).json().total, 1);
+  assert.equal((await app.inject({ method: 'DELETE', url: `/api/cables/${wired.id}` })).statusCode, 204);
   assert.equal((await app.inject({ method: 'GET', url: '/api/cables' })).json().total, 0);
+  assert.equal((await observe()).json().cablesWired, 0);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/cables' })).json().total, 0);
+  const manual = await app.inject({ method: 'POST', url: '/api/cables', payload: {
+    fromDeviceId: direct.remoteDeviceId, fromPort: 'eth1', toDeviceId: direct.sourceDeviceId, toPort: 'gi1', label: 'Checked',
+  } });
+  assert.equal(manual.statusCode, 201, manual.body);
+  assert.equal((await observe()).json().cablesWired, 0);
+  const afterManual = (await app.inject({ method: 'GET', url: '/api/cables' })).json();
+  assert.equal(afterManual.total, 1);
+  assert.equal(afterManual.items[0].id, manual.json().id);
+  assert.equal(afterManual.items[0].source, 'manual');
+  const duplicate = await app.inject({ method: 'POST', url: '/api/cables', payload: {
+    fromDeviceId: direct.sourceDeviceId, fromPort: 'Gi1', toDeviceId: direct.remoteDeviceId, toPort: 'Eth1',
+  } });
+  assert.equal(duplicate.statusCode, 409);
+  const edited = await app.inject({ method: 'PATCH', url: `/api/cables/${manual.json().id}`, payload: { toPort: 'Gi9' } });
+  assert.equal(edited.statusCode, 200, edited.body);
+  assert.equal((await observe()).json().cablesWired, 0);
+  const afterEdit = (await app.inject({ method: 'GET', url: '/api/cables' })).json();
+  assert.equal(afterEdit.total, 1);
+  assert.equal(afterEdit.items[0].toPort, 'Gi9');
 });
 
 test('FDB-only switch polling keeps tentative ifIndex links and one current snapshot per site IP', async () => {
@@ -702,6 +737,9 @@ test('the API serves the buildless web app without masking unknown API routes', 
   const cableMapStylesheet = await app.inject({ method: 'GET', url: '/cable-map.css' });
   assert.equal(cableMapStylesheet.statusCode, 200);
   assert.match(cableMapStylesheet.headers['content-type'] ?? '', /text\/css/);
+  const observedMapScript = await app.inject({ method: 'GET', url: '/observed-map.js' });
+  assert.equal(observedMapScript.statusCode, 200);
+  assert.match(observedMapScript.headers['content-type'] ?? '', /javascript/);
   const passkeyBrowser = await app.inject({ method: 'GET', url: '/vendor/simplewebauthn-browser.js' });
   assert.equal(passkeyBrowser.statusCode, 200);
   assert.match(passkeyBrowser.headers['content-type'] ?? '', /javascript/);

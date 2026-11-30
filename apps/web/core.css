@@ -746,6 +746,19 @@
 .right {
   text-align: right !important;
 }
+.row-actions {
+  display: inline-flex;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.tag-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.form-actions .form-delete {
+  margin-right: auto;
+}
 .empty {
   padding: 48px 25px;
   text-align: center;

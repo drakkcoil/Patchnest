@@ -1,6 +1,7 @@
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (character) =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 
+const portKey = (value) => String(value ?? '').trim().toLowerCase().slice(0, 100);
 const displayName = (item) => item?.displayName || item?.systemName || item?.sourceName || item?.ip || 'Unknown switch';
 const linkForSwitch = (link, sw) => {
   if (link.sourceIp === sw.ip) return link;
@@ -56,9 +57,12 @@ export function renderObservedMap({ topology, selectedSwitchIp, page = 0, refres
     const protocol = possibleLink ? 'MAC TABLE' : String(link.protocol || 'neighbor').toUpperCase();
     const from = String(link.localPort || 'Unknown port');
     const to = String(link.remotePort || 'Port unknown');
-    const saved = documentedCables.some((cable) =>
-      ((cable.fromDeviceId === link.sourceDeviceId && cable.toDeviceId === link.remoteDeviceId && cable.fromPort === from && cable.toPort === to) ||
-       (cable.toDeviceId === link.sourceDeviceId && cable.fromDeviceId === link.remoteDeviceId && cable.toPort === from && cable.fromPort === to)));
+    const sameCable = (cable, fromDevice, fromPort, toDevice, toPort) =>
+      cable.fromDeviceId === fromDevice && cable.toDeviceId === toDevice &&
+      portKey(cable.fromPort) === portKey(fromPort) && portKey(cable.toPort) === portKey(toPort);
+    const saved = Boolean(link.sourceDeviceId && link.remoteDeviceId && documentedCables.some((cable) =>
+      sameCable(cable, link.sourceDeviceId, link.localPort, link.remoteDeviceId, link.remotePort) ||
+      sameCable(cable, link.remoteDeviceId, link.remotePort, link.sourceDeviceId, link.localPort)));
     const canDocument = !possibleLink && !saved && link.sourceDeviceId && link.remoteDeviceId && from !== 'Unknown port' && to !== 'Port unknown';
     return `<div class="observed-peer ${possibleLink ? 'possible' : ''} ${link.stale ? 'stale' : ''}" style="top:${75 + index * 116}px"><div class="observed-peer-top"><span class="observed-peer-name" title="${escape(link.remoteName || link.remoteMgmtIp || 'Unknown neighbor')}">${icon(link.remoteDeviceId ? 'devices' : 'network', 16)}<strong>${escape(link.remoteName || link.remoteMgmtIp || 'Unknown neighbor')}</strong></span><span class="observed-protocol ${possibleLink ? 'possible' : ''}">${escape(protocol)}</span></div><div class="observed-peer-ports"><span title="Switch port">${escape(from)}</span><i aria-hidden="true">→</i><span title="Neighbor port">${escape(to)}</span></div><div class="observed-peer-foot"><small>${escape(link.remoteMgmtIp || (possibleLink ? 'Inferred from learned MAC' : 'Address not reported'))}${link.stale ? ' · older snapshot' : ''}</small>${saved ? '<span class="observed-saved">Documented</span>' : canDocument ? `<button type="button" data-action="document-observed-link" data-id="${escape(link.id)}">Document cable ${icon('chevron', 13)}</button>` : ''}</div></div>`;
   }).join('');
@@ -66,5 +70,5 @@ export function renderObservedMap({ topology, selectedSwitchIp, page = 0, refres
   const body = bySource.length
     ? `<div class="observed-map-scroll" tabindex="0" aria-label="Observed connection diagram; scroll to explore"><div class="observed-map-canvas" style="height:${height}px"><span class="observed-map-side-label source">SELECTED SWITCH</span><span class="observed-map-side-label peer">REPORTED NEIGHBORS & ENDPOINTS</span><svg class="observed-map-lines" viewBox="0 0 970 ${height}" preserveAspectRatio="xMinYMin meet" aria-hidden="true">${wires}</svg>${source}${cards}</div></div>${paging}`
     : `<div class="observed-map-no-links">${icon('link', 24)}<strong>No connection evidence from this switch yet</strong><p>Check its LLDP/CDP and forwarding table settings. Some equipment does not publish neighbor data through SNMP.</p></div>`;
-  return `<section class="panel observed-map" aria-label="Discovered connection map">${head}<div class="observed-map-summary"><span><i class="observed-key neighbor"></i>${known.toLocaleString()} announced neighbors</span><span><i class="observed-key possible"></i>${possible.toLocaleString()} possible endpoints</span>${selected.error ? '<span class="observed-map-alert">Latest poll failed · showing last good snapshot</span>' : ''}<small>${selectedStale ? 'Older snapshot · ' : ''}Last seen ${escape(relativeDate(selected.observedAt))}</small></div><div class="observed-map-layout"><div class="observed-map-switches"><div class="observed-map-switches-head"><strong>Switches</strong><span>${switches.length}</span></div>${selectors}</div><div class="observed-map-stage">${body}</div></div><p class="observed-map-caption">Solid paths come from LLDP/CDP. Dashed paths are MAC table hints and may pass through other equipment. Save a cable record after checking the physical route.${topology?.truncated ? ' This overview is capped at 2,000 paths; inspect each switch in Agents for more.' : ''}</p></section>`;
+  return `<section class="panel observed-map" aria-label="Discovered connection map">${head}<div class="observed-map-summary"><span><i class="observed-key neighbor"></i>${known.toLocaleString()} announced neighbors</span><span><i class="observed-key possible"></i>${possible.toLocaleString()} possible endpoints</span>${selected.error ? '<span class="observed-map-alert">Latest poll failed · showing last good snapshot</span>' : ''}<small>${selectedStale ? 'Older snapshot · ' : ''}Last seen ${escape(relativeDate(selected.observedAt))}</small></div><div class="observed-map-layout"><div class="observed-map-switches"><div class="observed-map-switches-head"><strong>Switches</strong><span>${switches.length}</span></div>${selectors}</div><div class="observed-map-stage">${body}</div></div><p class="observed-map-caption">Solid paths come from LLDP/CDP and are saved as cables when both ports are known. Dashed paths are MAC table hints and are not saved as cables. Delete a cable to keep that connection off the map.${topology?.truncated ? ' This overview is capped at 2,000 paths; inspect each switch in Agents for more.' : ''}</p></section>`;
 }

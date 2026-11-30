@@ -1501,6 +1501,9 @@ body {
 .rack-inspector-add { display: grid; place-items: center; width: 30px; height: 30px; border: 1px solid #537a61; border-radius: 8px; background: #284332; color: #c7f3aa; }
 .rack-inspector-add:hover { background: #3b6040; }
 .rack-inspector-links { display: grid; gap: 6px; margin-top: 12px; }
+.rack-inspector-link-row { display: flex; align-items: center; gap: 6px; }
+.rack-inspector-link-row .rack-inspector-link { flex: 1; min-width: 0; }
+.rack-inspector-link-row .icon-button { flex: none; }
 .rack-inspector-link { display: flex; align-items: center; gap: 9px; width: 100%; padding: 10px; border: 1px solid #3c5c53; border-radius: 9px; background: #182c2d; color: #d8eadd; text-align: left; }
 .rack-inspector-link:hover { border-color: #93c790; }
 .rack-inspector-link > span:nth-child(2) { flex: 1; min-width: 0; }

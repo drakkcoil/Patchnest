@@ -150,6 +150,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
+          agent_version=$(sed -n 's/^var version = "\([^"]*\)"$/\1/p' agent/api.go)
+          tag_version="${GITHUB_REF_NAME#v}"
+          if [[ "$agent_version" != "$tag_version" ]]; then
+            echo "Agent remains v${agent_version}. ${GITHUB_REF_NAME} does not publish new agent binaries."
+            exit 0
+          fi
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           else

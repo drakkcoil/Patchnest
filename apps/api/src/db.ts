@@ -100,9 +100,19 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
       type TEXT NOT NULL DEFAULT 'ethernet',
       color TEXT NOT NULL DEFAULT '',
       notes TEXT NOT NULL DEFAULT '',
-      source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'demo')),
+      source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'demo', 'agent')),
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS cable_suppressions (
+      tenant_id TEXT NOT NULL,
+      site_id TEXT NOT NULL,
+      device_a_id TEXT NOT NULL,
+      port_a TEXT NOT NULL,
+      device_b_id TEXT NOT NULL,
+      port_b TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, site_id, device_a_id, port_a, device_b_id, port_b)
     );
     CREATE TABLE IF NOT EXISTS vlans (
       id TEXT PRIMARY KEY,
@@ -373,6 +383,43 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
       db.prepare(`INSERT OR IGNORE INTO tenant_memberships (user_id,tenant_id,role,created_at)
         SELECT id, ?, 'owner', ? FROM auth_users`).run(DEFAULT_TENANT_ID, timestamp);
       db.prepare('INSERT INTO schema_migrations (name,applied_at) VALUES (?,?)').run('tenancy-v1', timestamp);
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      db.close();
+      throw error;
+    }
+  }
+  const cableDefinition = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'cables'").get() as { sql?: string } | undefined;
+  if (!String(cableDefinition?.sql || '').includes("'agent'")) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        DROP TRIGGER IF EXISTS trg_sites_no_delete_with_data;
+        CREATE TABLE cables_agent_source (
+          id TEXT PRIMARY KEY,
+          from_device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+          from_port TEXT NOT NULL,
+          to_device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+          to_port TEXT NOT NULL,
+          label TEXT NOT NULL DEFAULT '',
+          type TEXT NOT NULL DEFAULT 'ethernet',
+          color TEXT NOT NULL DEFAULT '',
+          notes TEXT NOT NULL DEFAULT '',
+          source TEXT NOT NULL DEFAULT 'manual' CHECK (source IN ('manual', 'demo', 'agent')),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          tenant_id TEXT NOT NULL DEFAULT '${DEFAULT_TENANT_ID}',
+          site_id TEXT NOT NULL DEFAULT '${DEFAULT_SITE_ID}'
+        );
+        INSERT INTO cables_agent_source (
+          id, from_device_id, from_port, to_device_id, to_port, label, type, color, notes,
+          source, created_at, updated_at, tenant_id, site_id)
+        SELECT id, from_device_id, from_port, to_device_id, to_port, label, type, color, notes,
+          source, created_at, updated_at, tenant_id, site_id FROM cables;
+        DROP TABLE cables;
+        ALTER TABLE cables_agent_source RENAME TO cables;
+      `);
       db.exec('COMMIT');
     } catch (error) {
       db.exec('ROLLBACK');
