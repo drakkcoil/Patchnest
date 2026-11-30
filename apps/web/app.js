@@ -1195,6 +1195,7 @@ function renderDevices() {
       d.hostname,
       d.observedHostname,
       d.ip,
+      ...(d.otherAddresses || []),
       d.mac,
       d.vendor,
       d.model,
@@ -1216,7 +1217,7 @@ function renderDeviceDetail(d) {
     .filter((x) => x.deviceId === d.id)
     .slice(0, 3);
   const observed = d.observedByAgent
-    ? `<div class="observation-card"><div class="detail-heading">Latest agent observation</div><div class="detail-grid"><div><label>Observed IP</label><span class="mono">${esc(d.observedIp || "—")}${d.observedIp && d.ip && d.observedIp !== d.ip ? '<em class="observed-diff">Differs from record</em>' : ""}</span></div><div><label>Observed MAC</label><span class="mono">${esc(d.observedMac || "—")}</span></div><div><label>Observed hostname</label><span>${esc(d.observedHostname || "—")}</span></div><div><label>Reported by</label><span>${esc(d.agentName || "Agent")}</span></div></div></div>`
+    ? `<div class="observation-card"><div class="detail-heading">Latest agent observation</div><div class="detail-grid"><div><label>Observed IP</label><span class="mono">${esc(d.observedIp || "—")}${d.observedIp && d.ip && d.observedIp !== d.ip ? '<em class="observed-diff">Differs from record</em>' : ""}</span></div><div><label>Observed MAC</label><span class="mono">${esc(d.observedMac || "—")}</span></div><div><label>Observed hostname</label><span>${esc(d.observedHostname || "—")}</span></div><div><label>Reported by</label><span>${esc(d.agentName || "Agent")}</span></div>${d.otherAddresses?.length ? `<div><label>Also answers at</label><span class="mono">${d.otherAddresses.map(esc).join(", ")}</span></div>` : ""}</div></div>`
     : "";
   const history = logs.length
     ? logs

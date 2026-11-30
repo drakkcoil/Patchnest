@@ -75,7 +75,7 @@ export function clearCableSuppression(db: PatchnestDatabase, tenantId: string, s
   }
 }
 
-function untouchedAgentCable(row: CableRow): boolean {
+export function untouchedAgentCable(row: Pick<CableRow, 'source' | 'created_at' | 'updated_at'>): boolean {
   return row.source === 'agent' && row.updated_at === row.created_at;
 }
 
@@ -110,17 +110,31 @@ export function mergeDuplicateCables(db: PatchnestDatabase, tenantId: string, si
 export function wireObservedCables(db: PatchnestDatabase, tenantId: string, siteId: string, timestamp: string): number {
   mergeDuplicateCables(db, tenantId, siteId);
   const { links } = listObservedTopology(db, tenantId, siteId);
-  const rows = db.prepare(`SELECT id, from_device_id, from_port, to_device_id, to_port, type, source, created_at, updated_at
-    FROM cables WHERE tenant_id = ? AND site_id = ?`).all(tenantId, siteId) as Array<CableRow & { type: string }>;
+  const rows = db.prepare(`SELECT id, from_device_id, from_port, to_device_id, to_port, label, type, source, created_at, updated_at
+    FROM cables WHERE tenant_id = ? AND site_id = ?`).all(tenantId, siteId) as Array<CableRow & { label: string; type: string }>;
   const existing = rows.map(endsOf);
-  // The agent keeps the media type current on cables it saved until a person edits them.
+  // The agent keeps the media type and port names current on cables it saved until a person edits them.
   const setType = db.prepare('UPDATE cables SET type = ? WHERE id = ? AND tenant_id = ?');
+  const setPorts = db.prepare('UPDATE cables SET from_port = ?, to_port = ?, label = ? WHERE id = ? AND tenant_id = ?');
   const linkByCable = new Map(links.filter((link) => link.cableId).map((link) => [link.cableId, link]));
-  for (const row of rows) {
-    if (!untouchedAgentCable(row)) continue;
-    const type = cableTypeForMedium(linkByCable.get(row.id)?.medium ?? null);
+  rows.forEach((row, index) => {
+    if (!untouchedAgentCable(row)) return;
+    const link = linkByCable.get(row.id);
+    const type = cableTypeForMedium(link?.medium ?? null);
     if (type && type !== row.type) setType.run(type, row.id, tenantId);
-  }
+    if (!link || link.confidence !== 'neighbor') return;
+    const forward = link.sourceDeviceId === row.from_device_id && link.remoteDeviceId === row.to_device_id;
+    if (!forward && !(link.sourceDeviceId === row.to_device_id && link.remoteDeviceId === row.from_device_id)) return;
+    const fromPort = (forward ? link.localPort : link.remotePort).trim().slice(0, portLimit);
+    const toPort = (forward ? link.remotePort : link.localPort).trim().slice(0, portLimit);
+    if (!identifiesPort(fromPort) || !identifiesPort(toPort) ||
+      (normalizeCablePort(fromPort) === normalizeCablePort(row.from_port) && normalizeCablePort(toPort) === normalizeCablePort(row.to_port))) return;
+    const renamed = { ...existing[index], fromPort, toPort };
+    if (existing.some((other, otherIndex) => otherIndex !== index && sameCable(other, renamed))) return;
+    const label = row.label === `${row.from_port} → ${row.to_port}` ? `${fromPort} → ${toPort}`.slice(0, 120) : row.label;
+    setPorts.run(fromPort, toPort, label, row.id, tenantId);
+    existing[index] = renamed;
+  });
   const suppressed = (db.prepare(`SELECT device_a_id, port_a, device_b_id, port_b
     FROM cable_suppressions WHERE tenant_id = ? AND site_id = ?`).all(tenantId, siteId) as Array<{
     device_a_id: string; port_a: string; device_b_id: string; port_b: string;

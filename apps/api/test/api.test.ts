@@ -767,6 +767,84 @@ test('a cable reported by both switches is saved once even when they spell the p
   assert.deepEqual(await cablePorts(), ['25|25|agent', '27|26|agent', '2|49|manual']);
 });
 
+test('a switch that answers at its main and out-of-band addresses is one device', async () => {
+  const { app, db } = await fixture();
+  const registration = (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' },
+    payload: { name: 'closet-probe', platform: 'linux', hostname: 'closet-probe' } })).json();
+  const fswTables = { systemName: 'fsw', vendor: 'Aruba', model: 'JL075A', serial: 'SG20GYY0C7',
+    interfaces: [{ ifIndex: 7, name: '7' }, { ifIndex: 8, name: '8' }],
+    neighbors: [{ protocol: 'lldp', localIfIndex: 7, localPort: '7', remoteMgmtIp: '10.0.0.1', remoteSystemName: 'core', remotePortId: '25' }] };
+  const observation = (hosts: unknown[], withSwitches = true) => app.inject({ method: 'POST',
+    url: `/api/agents/${registration.agentId}/observations`, headers: { authorization: `Bearer ${registration.token}` },
+    payload: { observedAt: new Date().toISOString(), hosts, switches: withSwitches ? [
+      { ip: '10.0.0.210', ...fswTables },
+      { ip: '10.0.0.10', ...fswTables },
+      { ip: '10.0.0.1', systemName: 'core', interfaces: [{ ifIndex: 25, name: '25' }, { ifIndex: 31, name: '31' }],
+        neighbors: [
+          { protocol: 'lldp', localIfIndex: 25, localPort: '25', remoteMgmtIp: '10.0.0.10', remoteSystemName: 'fsw', remotePortId: '7' },
+          { protocol: 'lldp', localIfIndex: 31, localPort: '31', remoteMgmtIp: '10.0.0.210', remoteSystemName: 'fsw', remotePortId: 'OOBM' },
+        ] },
+      { ip: '10.0.0.2', systemName: 'idf', interfaces: [{ ifIndex: 1, name: '1' }],
+        neighbors: [{ protocol: 'lldp', localIfIndex: 1, localPort: '1', remoteMgmtIp: '10.0.0.10', remoteSystemName: 'fsw', remotePortId: '8' }] },
+    ] : [] } });
+  const devices = async () => (await app.inject({ method: 'GET', url: '/api/devices' })).json().items as
+    Array<{ id: string; name: string; ip: string; otherAddresses: string[] }>;
+  const fswRecords = async () => (await devices()).filter((device) => device.name === 'fsw' || device.name.startsWith('fsw '));
+  const cablePorts = async () => ((await app.inject({ method: 'GET', url: '/api/cables' })).json().items as
+    Array<{ fromPort: string; toPort: string }>).map((cable) => `${cable.fromPort}|${cable.toPort}`).sort();
+
+  assert.equal((await observation([])).statusCode, 200);
+  let fsw = await fswRecords();
+  assert.equal(fsw.length, 1);
+  assert.equal(fsw[0].ip, '10.0.0.10');
+  assert.deepEqual(fsw[0].otherAddresses, ['10.0.0.210']);
+  assert.deepEqual(await cablePorts(), ['1|8', '25|7', '31|OOBM']);
+  const topology = (await app.inject({ method: 'GET', url: '/api/topology/observed' })).json();
+  assert.equal(topology.switches.filter((sw: { deviceId: string }) => sw.deviceId === fsw[0].id).length, 1);
+
+  const before = (await devices()).length;
+  assert.equal((await observation([{ ip: '10.0.0.210', mac: '0c:97:5f:ef:d9:01' }, { ip: '10.0.0.10', mac: '0c:97:5f:ef:d9:00' }], false)).statusCode, 200);
+  assert.equal((await devices()).length, before);
+
+  // Records created before addresses were tracked: a duplicate with its own copies of the cables.
+  const { site_id: siteId, tenant_id: tenantId } = db.prepare('SELECT site_id, tenant_id FROM agents WHERE id = ?')
+    .get(registration.agentId) as { site_id: string; tenant_id: string };
+  const stamp = '2026-01-01T00:00:00.000Z', edited = '2026-01-02T00:00:00.000Z';
+  const core = (await devices()).find((device) => device.name === 'core')!;
+  const idf = (await devices()).find((device) => device.name === 'idf')!;
+  db.prepare(`INSERT INTO devices (id, tenant_id, site_id, name, name_override, hostname, ip, observed_ip, mac, vendor, model, serial,
+    type, status, source, agent_id, created_at, updated_at) VALUES ('dup', ?, ?, 'fsw', 'fsw (OOM)', 'fsw', '10.0.0.211', '10.0.0.211',
+    '0c:97:5f:ef:d9:02', 'Aruba', 'JL075A', 'SG20GYY0C7', 'switch', 'online', 'agent', ?, ?, ?)`)
+    .run(tenantId, siteId, registration.agentId, stamp, stamp);
+  const cable = db.prepare(`INSERT INTO cables (id, tenant_id, site_id, from_device_id, from_port, to_device_id, to_port, label, type,
+    color, notes, source, created_at, updated_at) VALUES (?, ?, ?, 'dup', ?, ?, ?, ?, 'ethernet', '', '', 'agent', ?, ?)`);
+  cable.run('copy-untouched', tenantId, siteId, '8', idf.id, '1', '', stamp, stamp);
+  const original = db.prepare(`SELECT label, type, color, notes FROM cables WHERE to_port = '25' OR from_port = '25'`).get() as
+    { label: string; type: string; color: string; notes: string };
+  db.prepare(`UPDATE cables SET updated_at = ? WHERE to_port = '25' OR from_port = '25'`).run(edited);
+  db.prepare(`INSERT INTO cables (id, tenant_id, site_id, from_device_id, from_port, to_device_id, to_port, label, type, color, notes,
+    source, created_at, updated_at) VALUES ('copy-edited', ?, ?, 'dup', '7', ?, '25', ?, ?, ?, ?, 'agent', ?, ?)`)
+    .run(tenantId, siteId, core.id, original.label, original.type, original.color, original.notes, stamp, edited);
+  cable.run('own-cable', tenantId, siteId, '9', idf.id, '2', 'Documented on the duplicate', stamp, edited);
+
+  assert.equal((await observation([])).statusCode, 200);
+  fsw = await fswRecords();
+  assert.equal(fsw.length, 1);
+  assert.equal(fsw[0].ip, '10.0.0.10');
+  assert.equal(fsw[0].name, 'fsw');
+  assert.deepEqual(fsw[0].otherAddresses, ['10.0.0.210', '10.0.0.211']);
+  const ids = (db.prepare('SELECT id FROM cables').all() as Array<{ id: string }>).map((row) => row.id);
+  assert.ok(!ids.includes('copy-untouched') && !ids.includes('copy-edited'));
+  assert.equal((db.prepare(`SELECT from_device_id FROM cables WHERE id = 'own-cable'`).get() as { from_device_id: string }).from_device_id, fsw[0].id);
+  assert.deepEqual(await cablePorts(), ['1|8', '25|7', '31|OOBM', '9|2'].sort());
+
+  db.prepare(`UPDATE cables SET to_port = '4000', label = '31 → 4000' WHERE to_port = 'OOBM'`).run();
+  assert.equal((await observation([])).statusCode, 200);
+  const oobm = db.prepare(`SELECT to_port, label FROM cables WHERE from_port = '31'`).get() as { to_port: string; label: string };
+  assert.deepEqual({ ...oobm }, { to_port: 'OOBM', label: '31 → OOBM' });
+});
+
 test('MAU media types mark observed cables as fiber or copper until a person edits them', async () => {
   const { app } = await fixture();
   const registration = (await app.inject({ method: 'POST', url: '/api/agents/register',

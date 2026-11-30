@@ -187,21 +187,35 @@ export function listObservedTopology(db: PatchnestDatabase, tenantId: string, si
   }));
   const bySite = new Map<string, Device[]>();
   const macBySite = new Map<string, Map<string, Device | null>>();
-  for (const device of devices) {
-    const siteDevices = bySite.get(device.siteId) || [];
-    siteDevices.push(device);
-    bySite.set(device.siteId, siteDevices);
-    const mac = normalizeMac(device.observedMac || device.mac);
-    if (mac.length !== 12) continue;
+  const indexMac = (device: Device, value: string): void => {
+    const mac = normalizeMac(value);
+    if (mac.length !== 12) return;
     const index = macBySite.get(device.siteId) || new Map<string, Device | null>();
     const previous = index.get(mac);
     index.set(mac, previous && previous.id !== device.id ? null : (previous === null ? null : device));
     macBySite.set(device.siteId, index);
+  };
+  for (const device of devices) {
+    const siteDevices = bySite.get(device.siteId) || [];
+    siteDevices.push(device);
+    bySite.set(device.siteId, siteDevices);
+    indexMac(device, device.observedMac || device.mac);
   }
-  const switches: Switch[] = rows.map((row) => {
+  const deviceById = new Map(devices.map((device) => [device.id, device]));
+  const extraAddresses = new Map<string, Device>();
+  for (const row of db.prepare(`SELECT a.device_id, a.ip, a.mac FROM device_addresses a JOIN devices d ON d.id = a.device_id
+    WHERE d.tenant_id = ?${siteId ? ' AND d.site_id = ?' : ''}`).all(...args) as Row[]) {
+    const device = deviceById.get(String(row.device_id));
+    if (!device) continue;
+    extraAddresses.set(`${device.siteId}|${row.ip}`, device);
+    indexMac(device, String(row.mac || ''));
+  }
+  const deviceAt = (site: string, ip: string): Device | undefined =>
+    uniqueMatch(bySite.get(site) || [], (device) => device.observedIp === ip || device.ip === ip) || extraAddresses.get(`${site}|${ip}`);
+  const reported: Switch[] = rows.map((row) => {
     const site = String(row.site_id);
     const ip = String(row.ip);
-    const source = uniqueMatch(bySite.get(site) || [], (device) => device.observedIp === ip || device.ip === ip);
+    const source = deviceAt(site, ip);
     return {
       agentId: String(row.agent_id), agentName: String(row.agent_name), siteId: site, ip,
       deviceId: source?.id || null, displayName: source ? nameOf(source) : String(row.system_name || ip),
@@ -212,6 +226,21 @@ export function listObservedTopology(db: PatchnestDatabase, tenantId: string, si
       fdb: jsonArray<FdbEntry>(row.fdb_json), observedAt: String(row.observed_at), receivedAt: String(row.received_at),
     };
   });
+  // A switch polled at its main and out-of-band addresses reports the same tables twice; keep one report per device.
+  const preferred = new Map<string, Switch>();
+  const primaryOf = (sw: Switch): boolean => {
+    const device = sw.deviceId ? deviceById.get(sw.deviceId) : undefined;
+    return Boolean(device) && (device!.observedIp || device!.ip) === sw.ip;
+  };
+  for (const sw of reported) {
+    if (!sw.deviceId) continue;
+    const previous = preferred.get(sw.deviceId);
+    if (!previous || (!sw.error && previous.error) || (Boolean(sw.error) === Boolean(previous.error) &&
+      (primaryOf(sw) !== primaryOf(previous) ? primaryOf(sw) : Date.parse(sw.observedAt) > Date.parse(previous.observedAt)))) {
+      preferred.set(sw.deviceId, sw);
+    }
+  }
+  const switches = reported.filter((sw) => !sw.deviceId || preferred.get(sw.deviceId) === sw);
   const links = new Map<string, ObservedLink>();
   const neighborPorts = new Set<string>();
   const maxLinks = 2_000;
@@ -231,7 +260,7 @@ export function listObservedTopology(db: PatchnestDatabase, tenantId: string, si
       const remoteMac = chassisMac(neighbor.remoteChassisId || '');
       const remoteLabel = neighbor.remoteSystemName || remoteIp || neighbor.remoteChassisId || '';
       if (!localPort || !remoteLabel) continue;
-      const remote = (remoteIp ? uniqueMatch(siteDevices, (device) => device.observedIp === remoteIp || device.ip === remoteIp) : undefined)
+      const remote = (remoteIp ? deviceAt(sw.siteId, remoteIp) : undefined)
         || (remoteMac ? macBySite.get(sw.siteId)?.get(remoteMac) || undefined : undefined)
         || (neighbor.remoteSystemName ? uniqueMatch(siteDevices, (device) =>
           key(device.observedHostname || device.hostname) === key(neighbor.remoteSystemName || '')) : undefined);

@@ -10,6 +10,7 @@ import { createReleaseCatalog, isStableVersion, type AgentRelease } from './rele
 import { listSwitches, parseSwitches, readAgentConfig, redactAgentConfig, sanitizeSwitchDiagnostics, saveSwitches, writeAgentConfig } from './discovery.js';
 import { listObservedTopology } from './observed-topology.js';
 import { cableAlreadyExists, clearCableSuppression, suppressCablePair, wireObservedCables } from './cable-wiring.js';
+import { consolidateDevice, deviceAtAddress, forgetAddress, rememberAddress, reliableSerial } from './device-identity.js';
 import { ALL_SITES_SCOPE, clearTopologyLayout, parseTopologyPositions, readTopologyLayout,
   saveTopologyPositions } from './topology-layout.js';
 import { registerAuthRoutes } from './auth/routes.js';
@@ -161,6 +162,7 @@ function mapDevice(row: Row): Row {
     ports: parseJsonList(row.ports_json), services: parseJsonList(row.services_json),
     notes: row.notes, source: row.source, agentId: row.agent_id, agentName: row.agent_name ?? null,
     observedByAgent: Boolean(row.first_seen_at), observedIp: row.observed_ip,
+    otherAddresses: parseJsonList(row.other_addresses_json),
     observedMac: row.observed_mac, observedHostname: row.observed_hostname, observedOs: row.observed_os,
     firstSeenAt: row.first_seen_at, lastSeenAt: row.last_seen_at,
     createdAt: row.created_at, updatedAt: row.updated_at,
@@ -224,7 +226,8 @@ function safeUpdateError(value: string): string {
 }
 
 const deviceSelect = `SELECT d.*, r.name AS rack_name, v.name AS vlan_name, a.name AS agent_name,
-  a.last_seen_at AS agent_last_seen_at, a.device_freshness_ms, a.device_freshness_capped, s.name AS site_name
+  a.last_seen_at AS agent_last_seen_at, a.device_freshness_ms, a.device_freshness_capped, s.name AS site_name,
+  (SELECT json_group_array(ip) FROM (SELECT ip FROM device_addresses WHERE device_id = d.id ORDER BY ip)) AS other_addresses_json
   FROM devices d LEFT JOIN racks r ON r.id = d.rack_id
   LEFT JOIN vlans v ON v.id = d.vlan_id LEFT JOIN agents a ON a.id = d.agent_id
   LEFT JOIN sites s ON s.id = d.site_id`;
@@ -1131,7 +1134,16 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
         return switchByIp.get(ip)?.systemName || observedNames.get(ip) || previous?.system_name ||
           known?.observed_hostname || hostName;
       };
+      const markSeen = db.prepare(`UPDATE devices SET status = 'online', agent_id = ?, first_seen_at = COALESCE(first_seen_at, ?),
+        last_seen_at = ? WHERE id = ? AND tenant_id = ? AND site_id = ?`);
       for (const host of hosts) {
+        const extra = deviceAtAddress(db, tenantId, siteId, host.ip);
+        if (extra && (!host.mac || !extra.mac || extra.mac === host.mac)) {
+          rememberAddress(db, extra.deviceId, host.ip, host.mac, receivedAt);
+          markSeen.run(id, receivedAt, receivedAt, extra.deviceId, tenantId, siteId);
+          continue;
+        }
+        if (extra) forgetAddress(db, extra.deviceId, host.ip);
         const discoveredHostname = hostnameFor(host.ip, host.hostname);
         let device = host.mac ? get(db, `SELECT * FROM devices WHERE tenant_id = ? AND site_id = ?
           AND source != 'demo' AND (mac = ? OR observed_mac = ?)
@@ -1176,6 +1188,14 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
         if (!item.systemName && !item.systemDescription && !item.interfaces.length &&
           !item.neighbors.length && !item.fdb.length && !item.vendor && !item.model &&
           !item.serial && !item.sysObjectId && !item.systemLocation) continue;
+        const extra = deviceAtAddress(db, tenantId, siteId, item.ip);
+        const itemSerial = reliableSerial(item.serial), extraSerial = reliableSerial(extra?.serial);
+        if (extra && (!itemSerial || !extraSerial || itemSerial.toLowerCase() === extraSerial.toLowerCase())) {
+          rememberAddress(db, extra.deviceId, item.ip, '', receivedAt);
+          markSeen.run(id, receivedAt, receivedAt, extra.deviceId, tenantId, siteId);
+          continue;
+        }
+        if (extra) forgetAddress(db, extra.deviceId, item.ip);
         const discoveredHostname = hostnameFor(item.ip);
         let device = get(db, `SELECT * FROM devices WHERE tenant_id = ? AND site_id = ? AND agent_id = ?
           AND (observed_ip = ? OR ip = ?) AND source != 'demo' LIMIT 1`,
@@ -1202,13 +1222,15 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
           discoveredHostname || String(device.observed_hostname ?? ''),
           id, receivedAt, receivedAt, receivedAt, String(device.id), tenantId, siteId);
         } else {
+          device = { id: randomUUID() };
           run(db, `INSERT INTO devices (id,tenant_id,site_id,name,hostname,ip,vendor,model,serial,type,status,source,agent_id,
             observed_ip,observed_hostname,first_seen_at,last_seen_at,created_at,updated_at)
             VALUES (?,?,?,?,?,?,?,?,?,?,'online','agent',?,?,?,?,?,?,?)`,
-          randomUUID(), tenantId, siteId, discoveredHostname || item.ip, discoveredHostname, item.ip,
+          String(device.id), tenantId, siteId, discoveredHostname || item.ip, discoveredHostname, item.ip,
           item.vendor, item.model, item.serial, recognizedSwitch ? 'switch' : 'other',
           id, item.ip, discoveredHostname, receivedAt, receivedAt, receivedAt, receivedAt);
         }
+        consolidateDevice(db, tenantId, siteId, String(device.id), receivedAt);
       }
       saveSwitches(db, id, observedAt, receivedAt, switches);
       cablesWired = wireObservedCables(db, tenantId, siteId, receivedAt);

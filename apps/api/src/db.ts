@@ -125,6 +125,14 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
       PRIMARY KEY (tenant_id, scope, device_id)
     );
     CREATE INDEX IF NOT EXISTS idx_topology_positions_device ON topology_positions(device_id);
+    CREATE TABLE IF NOT EXISTS device_addresses (
+      device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+      ip TEXT NOT NULL,
+      mac TEXT NOT NULL DEFAULT '',
+      last_seen_at TEXT NOT NULL,
+      PRIMARY KEY (device_id, ip)
+    );
+    CREATE INDEX IF NOT EXISTS idx_device_addresses_ip ON device_addresses(ip);
     CREATE TABLE IF NOT EXISTS vlans (
       id TEXT PRIMARY KEY,
       number INTEGER NOT NULL CHECK (number BETWEEN 1 AND 4094),

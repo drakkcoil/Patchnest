@@ -430,12 +430,12 @@ export function saveSwitches(db: PatchnestDatabase, agentId: string, observedAt:
 export function listSwitches(db: PatchnestDatabase, agentId: string): { switches: JsonObject[]; total: number } {
   const rows = db.prepare(`SELECT s.*, a.name AS agent_name FROM switch_snapshots s
     JOIN agents a ON a.id = s.agent_id WHERE s.agent_id = ? ORDER BY s.ip`).all(agentId) as Array<Record<string, unknown>>;
-  const deviceForIp = db.prepare(`SELECT id, COALESCE(name_override, name) AS display_name FROM devices
-    WHERE agent_id = ? AND (observed_ip = ? OR ip = ?) AND source != 'demo'
-    ORDER BY source = 'manual' DESC LIMIT 1`);
+  const deviceForIp = db.prepare(`SELECT id, COALESCE(name_override, name) AS display_name FROM devices d
+    WHERE agent_id = ? AND (observed_ip = ? OR ip = ? OR EXISTS (SELECT 1 FROM device_addresses a WHERE a.device_id = d.id AND a.ip = ?))
+    AND source != 'demo' ORDER BY (observed_ip = ? OR ip = ?) DESC, source = 'manual' DESC LIMIT 1`);
   return {
     switches: rows.map((row) => {
-      const device = deviceForIp.get(agentId, String(row.ip), String(row.ip)) as
+      const device = deviceForIp.get(agentId, String(row.ip), String(row.ip), String(row.ip), String(row.ip), String(row.ip)) as
         { id: string; display_name: string } | undefined;
       return {
         agentId: row.agent_id, agentName: row.agent_name, ip: row.ip,
