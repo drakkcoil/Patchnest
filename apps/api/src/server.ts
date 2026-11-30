@@ -1187,6 +1187,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
             receivedAt, receivedAt, receivedAt, receivedAt);
         }
       }
+      saveSwitches(db, id, observedAt, receivedAt, switches);
       for (const item of switches) {
         if (!item.systemName && !item.systemDescription && !item.interfaces.length &&
           !item.neighbors.length && !item.fdb.length && !item.vendor && !item.model &&
@@ -1235,7 +1236,6 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
         }
         consolidateDevice(db, tenantId, siteId, String(device.id), receivedAt);
       }
-      saveSwitches(db, id, observedAt, receivedAt, switches);
       cablesWired = wireObservedCables(db, tenantId, siteId, receivedAt);
       run(db, 'UPDATE agents SET last_seen_at = ? WHERE id = ? AND tenant_id = ? AND site_id = ?',
         receivedAt, id, tenantId, siteId);
