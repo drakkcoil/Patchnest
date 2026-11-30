@@ -1,4 +1,5 @@
 import { renderCableMap } from "./cable-map.js";
+import { hideHealthTip, renderHealthMap, showHealthTip } from "./health-map.js";
 import { renderObservedMap } from "./observed-map.js";
 import { applyTopologyZoom, beginTopologyDrag, beginTopologyPan, buildTopology, clampZoom, fitZoom, moveTopologyNode,
   renderTopologyMap, topologyCaption, topologyPositionsPayload } from "./topology-map.js";
@@ -8,6 +9,7 @@ const API_BASE = window.PATCHNEST_API_BASE || "";
 const app = document.getElementById("app");
 const icons = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
+  heatmap: '<rect x="3" y="3" width="4" height="4" rx="1"/><rect x="10" y="3" width="4" height="4" rx="1"/><rect x="17" y="3" width="4" height="4" rx="1"/><rect x="3" y="10" width="4" height="4" rx="1"/><rect x="10" y="10" width="4" height="4" rx="1"/><rect x="17" y="10" width="4" height="4" rx="1"/><rect x="3" y="17" width="4" height="4" rx="1"/><rect x="10" y="17" width="4" height="4" rx="1"/><path d="M17 19h4"/>',
   rack: '<rect x="4" y="2" width="16" height="20" rx="2"/><path d="M4 8h16M4 14h16"/><path d="M8 5h.01M8 11h.01M8 17h.01"/>',
   devices:
     '<rect x="3" y="3" width="18" height="13" rx="2"/><path d="M8 21h8M12 16v5"/>',
@@ -467,6 +469,10 @@ const state = {
   tlsTrustLoading: false,
   search: "",
   filter: "all",
+  healthGroup: "network",
+  healthStatus: "all",
+  healthRefreshedAt: null,
+  healthRefreshing: false,
   selectedRackId: null,
   selectedCableId: null,
   rackPlacingDeviceId: null,
@@ -503,6 +509,7 @@ const state = {
 };
 const navPrimary = [
   ["overview", "grid", "Overview"],
+  ["health", "heatmap", "Health"],
   ["racks", "rack", "Racks"],
   ["devices", "devices", "Devices"],
   ["cables", "cable", "Cables"],
@@ -748,6 +755,7 @@ async function loadAll(silent = false) {
     state.tenantVlans = state.selectedSiteId === "all"
       ? data.vlans : (await api("/api/vlans")).items || [];
     state.data = data;
+    state.healthRefreshedAt = Date.now();
     state.demo = false;
     state.apiError = false;
     state.needsAuth = false;
@@ -961,6 +969,8 @@ function renderLogin() {
 }
 function renderPage() {
   switch (state.page) {
+    case "health":
+      return renderHealth();
     case "racks":
       return renderRacks();
     case "devices":
@@ -980,6 +990,51 @@ function renderPage() {
     default:
       return renderOverview();
   }
+}
+function renderHealth() {
+  const site = activeSite();
+  return `<div class="health-page">${pageHeader("Environment health", site ? `${site.name} health` : "Device health map", site ? `Live status for every monitored device at ${site.name}.` : "Live status for every monitored device, grouped so problems stand out.", `<button class="btn quiet" data-page="devices">${svg("devices")}All devices</button><button class="btn" data-action="health-refresh" ${state.healthRefreshing ? "disabled" : ""}>${svg("activity")}${state.healthRefreshing ? "Refreshing…" : "Refresh"}</button>`)}${renderHealthMap({
+    devices: state.data.devices,
+    vlans: state.data.vlans,
+    agents: state.data.agents,
+    groupBy: state.healthGroup,
+    statusFilter: state.healthStatus,
+    refreshedAt: state.healthRefreshedAt,
+    refreshing: state.healthRefreshing,
+    autoRefresh: !state.demo,
+    esc,
+    svg,
+    dateAgo,
+    isRackEquipment,
+  })}</div>`;
+}
+async function refreshHealth(manual = false) {
+  if (state.healthRefreshing) return;
+  if (state.demo) {
+    await loadAll();
+    return;
+  }
+  state.healthRefreshing = true;
+  if (state.page === "health" && !state.modal) render();
+  try {
+    const [devices, agents] = await Promise.all(["devices", "agents"].map((key) => api(`/api/${key}${siteQuery()}`)));
+    state.data = { ...state.data, devices: devices.items || [], agents: agents.items || [] };
+    state.healthRefreshedAt = Date.now();
+  } catch (err) {
+    if (err.status === 401) {
+      state.healthRefreshing = false;
+      await loadAll();
+      return;
+    }
+    if (manual) {
+      state.healthRefreshing = false;
+      notify(`Could not refresh device health: ${err.message}`, true);
+      return;
+    }
+  } finally {
+    state.healthRefreshing = false;
+  }
+  if (state.page === "health" && !state.modal && !state.mobileOpen) render();
 }
 function renderOverview() {
   const { summary, devices, racks, cables, vlans, agents } = state.data;
@@ -1357,14 +1412,21 @@ function exportTopologyPdf() {
 }
 function renderNetwork() {
   const vlans = state.data.vlans;
-  return `${pageHeader("Logical infrastructure", "Networks & VLANs", "Keep your address plan close to the devices and cables it connects.", `<button class="btn primary" data-action="new-vlan">${svg("plus")}Add VLAN</button>`)}${vlans.length ? `<div class="network-grid">${vlans.map((v) => `<article class="panel vlan-card"><div class="vlan-card-top"><span class="vlan-number">VLAN ${esc(v.number)}</span><button class="icon-button" data-action="edit-vlan" data-id="${esc(v.id)}" aria-label="Edit VLAN">${svg("edit")}</button></div><h3>${esc(v.name)}</h3><p>${esc(v.notes || v.siteName || v.site || "Network segment")}</p><div class="line"></div><dl><div><dt>Subnet</dt><dd class="mono">${esc(v.subnet || "—")}</dd></div><div><dt>Gateway</dt><dd class="mono">${esc(v.gateway || "—")}</dd></div><div><dt>Site</dt><dd>${esc(v.siteName || v.site || "—")}</dd></div><div><dt>Addresses seen</dt><dd>${n(state.data.devices.filter((d) => d.ip && v.subnet && sameSubnet24(d.ip, v.subnet)).length)}</dd></div></dl></article>`).join("")}</div>` : `<div class="panel">${empty("No VLANs documented", "Add a VLAN with a subnet and gateway to start your network plan.", `<button class="btn primary" data-action="new-vlan">Add VLAN</button>`, "network")}</div>`}<div class="footer-note">Address counts are an approximate preview for IPv4 /24 networks; validate routing and subnet allocations separately.</div>`;
+  return `${pageHeader("Logical infrastructure", "Networks & VLANs", "Keep your address plan close to the devices and cables it connects.", `<button class="btn primary" data-action="new-vlan">${svg("plus")}Add VLAN</button>`)}${vlans.length ? `<div class="network-grid">${vlans.map((v) => `<article class="panel vlan-card"><div class="vlan-card-top"><span class="vlan-number">VLAN ${esc(v.number)}</span><button class="icon-button" data-action="edit-vlan" data-id="${esc(v.id)}" aria-label="Edit VLAN">${svg("edit")}</button></div><h3>${esc(v.name)}</h3><p>${esc(v.notes || v.siteName || v.site || "Network segment")}</p><div class="line"></div><dl><div><dt>Subnet</dt><dd class="mono">${esc(v.subnet || "—")}</dd></div><div><dt>Gateway</dt><dd class="mono">${esc(v.gateway || "—")}</dd></div><div><dt>Site</dt><dd>${esc(v.siteName || v.site || "—")}</dd></div><div><dt>Addresses seen</dt><dd>${n(state.data.devices.filter((d) => (!v.siteId || d.siteId === v.siteId) && ipInSubnet(d.ip, v.subnet)).length)}</dd></div></dl></article>`).join("")}</div>` : `<div class="panel">${empty("No VLANs documented", "Add a VLAN with a subnet and gateway to start your network plan.", `<button class="btn primary" data-action="new-vlan">Add VLAN</button>`, "network")}</div>`}<div class="footer-note">Address counts are an approximate preview for IPv4 /24 networks; validate routing and subnet allocations separately.</div>`;
 }
-function sameSubnet24(ip, cidr) {
-  if (!cidr.endsWith("/24")) return false;
-  return (
-    ip.split(".").slice(0, 3).join(".") ===
-    cidr.split("/")[0].split(".").slice(0, 3).join(".")
-  );
+function ipv4Number(value) {
+  const octets = String(value || "").trim().split(".");
+  if (octets.length !== 4 || octets.some((octet) => !/^\d{1,3}$/.test(octet) || Number(octet) > 255)) return null;
+  return octets.reduce((total, octet) => total * 256 + Number(octet), 0);
+}
+function ipInSubnet(ip, cidr) {
+  const [network, prefixText] = String(cidr || "").trim().split("/");
+  const prefix = prefixText === undefined ? 32 : /^\d{1,2}$/.test(prefixText) ? Number(prefixText) : NaN;
+  const address = ipv4Number(ip);
+  const base = ipv4Number(network);
+  if (address === null || base === null || !(prefix >= 0 && prefix <= 32)) return false;
+  const size = 2 ** (32 - prefix);
+  return Math.floor(address / size) === Math.floor(base / size);
 }
 function canManageSites() {
   const context = state.tenancy;
@@ -2649,6 +2711,7 @@ document.addEventListener("click", async (event) => {
     } else {
       clearTimeout(state.tlsPollTimer);
     }
+    if (state.page === "health" && !state.demo && Date.now() - (state.healthRefreshedAt || 0) > 30000) void refreshHealth();
     if (state.page === "agents") {
       void loadAgentReleases();
       void loadTlsTrust();
@@ -3190,6 +3253,16 @@ document.addEventListener("click", async (event) => {
   }
   if (action === "refresh") {
     await loadAll();
+    return;
+  }
+  if (action === "health-refresh") {
+    await refreshHealth(true);
+    return;
+  }
+  if (action === "health-group" || action === "health-filter") {
+    if (action === "health-group") state.healthGroup = actionEl.dataset.value || "network";
+    else state.healthStatus = actionEl.dataset.value || "all";
+    render();
     return;
   }
   if (action === "export") {
@@ -3831,6 +3904,28 @@ document.addEventListener("keydown", (event) => {
     queueTopologySave(500);
   }
 });
+const healthTipTarget = (event) => event.target.closest?.("[data-heat-tile]");
+document.addEventListener("pointerover", (event) => {
+  const tile = healthTipTarget(event);
+  if (tile) showHealthTip(tile);
+});
+document.addEventListener("pointerout", (event) => {
+  if (healthTipTarget(event) && !event.relatedTarget?.closest?.("[data-heat-tile]")) hideHealthTip();
+});
+document.addEventListener("focusin", (event) => {
+  const tile = healthTipTarget(event);
+  if (tile) showHealthTip(tile);
+  else hideHealthTip();
+});
+document.addEventListener("focusout", (event) => {
+  if (healthTipTarget(event)) hideHealthTip();
+});
+window.addEventListener("scroll", hideHealthTip, { passive: true, capture: true });
+setInterval(() => {
+  if (state.page !== "health" || state.demo || state.loading || state.needsAuth || state.modal || state.mobileOpen) return;
+  if (document.visibilityState !== "visible") return;
+  void refreshHealth();
+}, 60000);
 const initialPage = location.hash.replace("#", "");
 if ([...navPrimary.map((x) => x[0]), "settings"].includes(initialPage))
   state.page = initialPage;

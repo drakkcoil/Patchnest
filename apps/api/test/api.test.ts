@@ -1026,6 +1026,12 @@ test('the API serves the buildless web app without masking unknown API routes', 
   const observedMapScript = await app.inject({ method: 'GET', url: '/observed-map.js' });
   assert.equal(observedMapScript.statusCode, 200);
   assert.match(observedMapScript.headers['content-type'] ?? '', /javascript/);
+  const healthMapScript = await app.inject({ method: 'GET', url: '/health-map.js' });
+  assert.equal(healthMapScript.statusCode, 200);
+  assert.match(healthMapScript.headers['content-type'] ?? '', /javascript/);
+  const healthMapStylesheet = await app.inject({ method: 'GET', url: '/health-map.css' });
+  assert.equal(healthMapStylesheet.statusCode, 200);
+  assert.match(healthMapStylesheet.headers['content-type'] ?? '', /text\/css/);
   const passkeyBrowser = await app.inject({ method: 'GET', url: '/vendor/simplewebauthn-browser.js' });
   assert.equal(passkeyBrowser.statusCode, 200);
   assert.match(passkeyBrowser.headers['content-type'] ?? '', /javascript/);
