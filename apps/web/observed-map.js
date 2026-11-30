@@ -54,7 +54,8 @@ export function renderObservedMap({ topology, selectedSwitchIp, page = 0, refres
   }).join('');
   const cards = visible.map((link, index) => {
     const possibleLink = link.confidence === 'possible';
-    const protocol = possibleLink ? 'MAC TABLE' : String(link.protocol || 'neighbor').toUpperCase();
+    const medium = { fiber: 'FIBER', copper: 'COPPER', twinax: 'DAC' }[link.medium] || '';
+    const protocol = [possibleLink ? 'MAC TABLE' : String(link.protocol || 'neighbor').toUpperCase(), medium].filter(Boolean).join(' · ');
     const from = String(link.localPort || 'Unknown port');
     const to = String(link.remotePort || 'Port unknown');
     const sameCable = (cable, fromDevice, fromPort, toDevice, toPort) =>

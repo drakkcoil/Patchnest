@@ -4,7 +4,7 @@ The agent discovers responding devices on explicitly configured IPv4 networks an
 
 It attempts TCP connections to a small configured port list. A successful connection or refusal marks an address as responsive. It also reads the local ARP/neighbor table for MAC addresses; this can identify devices whose TCP ports are filtered. Reverse DNS supplies a hostname when available. Service labels are guesses based on open port numbers, not banner or credential checks. Devices that block all probes and do not appear in the neighbor table may be absent from a scan.
 
-When enabled in the web app, the agent polls explicitly listed switches and can automatically try reusable SNMP credential profiles on discovered devices. It reads the system, ENTITY and interface MIBs, LLDP and Cisco CDP neighbor tables, and standard bridge forwarding tables. SNMP polling uses read requests only.
+When enabled in the web app, the agent polls explicitly listed switches and can automatically try reusable SNMP credential profiles on discovered devices. It reads the system, ENTITY and interface MIBs, LLDP and Cisco CDP neighbor tables, and standard bridge forwarding tables. To tell copper from fiber, it also reads each port's operational MAU type from MAU-MIB and the LLDP IEEE 802.3 extension, when the switch exposes them. SNMP polling uses read requests only.
 
 ## Build
 
@@ -55,7 +55,7 @@ The API contract is:
 ```text
 POST /api/agents/register
 X-Bootstrap-Key: <site enrollment key>
-{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.5.6"}
+{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.5.10"}
 {"agentId":"...","token":"...","siteId":"...","siteName":"Toronto","tenantId":"..."}
 
 GET /api/agents/<agentId>/config
@@ -72,11 +72,11 @@ Authorization: Bearer <agent token>
 
 POST /api/agents/<agentId>/status
 Authorization: Bearer <agent token>
-{"version":"0.5.6","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","totalAuthorizedHosts":254,"maxHosts":1024,"updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
+{"version":"0.5.10","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","totalAuthorizedHosts":254,"maxHosts":1024,"updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
 
 GET /api/agents/<agentId>/update
 Authorization: Bearer <agent token>
-{"desiredVersion":"0.5.6"}
+{"desiredVersion":"0.5.10"}
 ```
 
 ## Install on Linux (systemd)
@@ -91,7 +91,7 @@ awk '$2 == "install-linux.sh" { print }' SHA256SUMS | sha256sum -c - && sudo bas
 
 The last command runs the installer only after its checksum matches. The installer then downloads the matching binary and project license, verifies both against `SHA256SUMS`, and installs a license copy under `/usr/share/doc/patchnest-agent/`; this guided path needs `curl` and `sha256sum` on the host. On ARM64, it selects the ARM64 binary automatically.
 
-For a host with `wget` but no `curl`, download the installer, binary, license, and checksums from one pinned release. Change `v0.5.6` to the version shown on **Agents** when a newer release is available:
+For a host with `wget` but no `curl`, download the installer, binary, license, and checksums from one pinned release. Change `v0.5.10` to the version shown on **Agents** when a newer release is available:
 
 ```sh
 patchnest_arch="$(uname -m)"
@@ -100,7 +100,7 @@ case "$patchnest_arch" in
   aarch64|arm64) patchnest_arch=arm64 ;;
   *) echo 'Unsupported Linux architecture' >&2; false ;;
 esac &&
-patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.5.6' &&
+patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.5.10' &&
 wget -O install-linux.sh "$patchnest_base/install-linux.sh" &&
 wget -O "patchnest-agent-linux-$patchnest_arch" "$patchnest_base/patchnest-agent-linux-$patchnest_arch" &&
 wget -O LICENSE "$patchnest_base/LICENSE" &&

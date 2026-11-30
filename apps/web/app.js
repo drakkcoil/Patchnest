@@ -655,8 +655,8 @@ async function loadAgentActivity(id) {
 async function loadAgentReleases(force = false) {
   if (state.releasesLoaded && !force) return;
   if (state.demo) {
-    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.5.6/";
-    state.agentReleases = [{ version: "0.5.6", tag: "v0.5.6", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.5.6", assets: {
+    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.5.10/";
+    state.agentReleases = [{ version: "0.5.10", tag: "v0.5.10", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.5.10", assets: {
       "Patchnest-Agent-Setup-amd64.exe": `${base}Patchnest-Agent-Setup-amd64.exe`,
       "Patchnest-Agent-Setup-arm64.exe": `${base}Patchnest-Agent-Setup-arm64.exe`,
       "install-linux.sh": `${base}install-linux.sh`,
@@ -2741,6 +2741,7 @@ document.addEventListener("click", async (event) => {
     state.modal = { kind: "cable", prefill: {
       fromDeviceId: link.sourceDeviceId, fromPort: link.localPort,
       toDeviceId: link.remoteDeviceId, toPort: link.remotePort,
+      ...(link.medium === "fiber" ? { type: "Fiber" } : link.medium === "twinax" ? { type: "DAC" } : {}),
       notes: `Observed via ${String(link.protocol || "neighbor").toUpperCase()} on ${link.sourceName || link.sourceIp}. Verify the physical route before saving.`,
     } };
     render();

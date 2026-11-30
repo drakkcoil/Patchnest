@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { PatchnestDatabase } from './db.js';
 import { type CableEnds, identifiesPort, normalizeCablePort, sameCable } from './cable-ports.js';
 import { listObservedTopology } from './observed-topology.js';
+import { cableTypeForMedium } from './port-media.js';
 
 const portLimit = 100;
 
@@ -109,8 +110,17 @@ export function mergeDuplicateCables(db: PatchnestDatabase, tenantId: string, si
 export function wireObservedCables(db: PatchnestDatabase, tenantId: string, siteId: string, timestamp: string): number {
   mergeDuplicateCables(db, tenantId, siteId);
   const { links } = listObservedTopology(db, tenantId, siteId);
-  const existing = (db.prepare(`SELECT from_device_id, from_port, to_device_id, to_port
-    FROM cables WHERE tenant_id = ? AND site_id = ?`).all(tenantId, siteId) as CableEndRow[]).map(endsOf);
+  const rows = db.prepare(`SELECT id, from_device_id, from_port, to_device_id, to_port, type, source, created_at, updated_at
+    FROM cables WHERE tenant_id = ? AND site_id = ?`).all(tenantId, siteId) as Array<CableRow & { type: string }>;
+  const existing = rows.map(endsOf);
+  // The agent keeps the media type current on cables it saved until a person edits them.
+  const setType = db.prepare('UPDATE cables SET type = ? WHERE id = ? AND tenant_id = ?');
+  const linkByCable = new Map(links.filter((link) => link.cableId).map((link) => [link.cableId, link]));
+  for (const row of rows) {
+    if (!untouchedAgentCable(row)) continue;
+    const type = cableTypeForMedium(linkByCable.get(row.id)?.medium ?? null);
+    if (type && type !== row.type) setType.run(type, row.id, tenantId);
+  }
   const suppressed = (db.prepare(`SELECT device_a_id, port_a, device_b_id, port_b
     FROM cable_suppressions WHERE tenant_id = ? AND site_id = ?`).all(tenantId, siteId) as Array<{
     device_a_id: string; port_a: string; device_b_id: string; port_b: string;
@@ -134,7 +144,7 @@ export function wireObservedCables(db: PatchnestDatabase, tenantId: string, site
     const label = `${fromPort} → ${toPort}`.slice(0, 120);
     const notes = `Observed via ${link.protocol.toUpperCase()} on ${link.sourceName || link.sourceIp}. Confirm the physical route before relying on this cable.`.slice(0, 2_000);
     insert.run(randomUUID(), tenantId, siteId, link.sourceDeviceId, fromPort, link.remoteDeviceId, toPort,
-      label, 'ethernet', '', notes, 'agent', timestamp, timestamp);
+      label, cableTypeForMedium(link.medium) || 'ethernet', '', notes, 'agent', timestamp, timestamp);
     existing.push(ends);
     created += 1;
   }

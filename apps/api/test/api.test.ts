@@ -767,6 +767,47 @@ test('a cable reported by both switches is saved once even when they spell the p
   assert.deepEqual(await cablePorts(), ['25|25|agent', '27|26|agent', '2|49|manual']);
 });
 
+test('MAU media types mark observed cables as fiber or copper until a person edits them', async () => {
+  const { app } = await fixture();
+  const registration = (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' },
+    payload: { name: 'closet-probe', platform: 'linux', hostname: 'closet-probe' } })).json();
+  const withMedia = (media: boolean) => ({ observedAt: new Date().toISOString(), hosts: [],
+    switches: [
+      { ip: '10.0.0.2', systemName: 'srv', interfaces: [{ ifIndex: 2, name: 'GigabitEthernet1/0/2', ...(media ? { mauType: 26 } : {}) }],
+        neighbors: [{ protocol: 'lldp', localIfIndex: 2, localPort: 'GigabitEthernet1/0/2', remoteMgmtIp: '10.0.0.3',
+          remoteSystemName: 'idf', remotePortId: '49' }] },
+      { ip: '10.0.0.3', systemName: 'idf', interfaces: [{ ifIndex: 49, name: '49' }, { ifIndex: 1, name: '1' }],
+        neighbors: [
+          { protocol: 'cdp', localIfIndex: 49, localPort: '49', remoteMgmtIp: '10.0.0.2',
+            remoteSystemName: 'srv', remotePortId: 'GigabitEthernet1/0/2 Interface' },
+          { protocol: 'lldp', localIfIndex: 1, localPort: '1', remoteMgmtIp: '10.0.0.4', remoteSystemName: 'edge',
+            remotePortId: '5', ...(media ? { localMauType: 30, remoteMauType: 30 } : {}) },
+        ] },
+      { ip: '10.0.0.4', systemName: 'edge' },
+    ] });
+  const observe = (media: boolean) => app.inject({ method: 'POST', url: `/api/agents/${registration.agentId}/observations`,
+    headers: { authorization: `Bearer ${registration.token}` }, payload: withMedia(media) });
+  const cableTypes = async () => Object.fromEntries(((await app.inject({ method: 'GET', url: '/api/cables' })).json().items as
+    Array<{ id: string; fromPort: string; type: string }>).map((cable) => [cable.fromPort, cable]));
+
+  assert.equal((await observe(false)).json().cablesWired, 2);
+  let cables = await cableTypes();
+  assert.equal(cables['GigabitEthernet1/0/2'].type, 'ethernet');
+  assert.equal((await observe(true)).json().cablesWired, 0);
+  cables = await cableTypes();
+  assert.equal(cables['GigabitEthernet1/0/2'].type, 'Fiber');
+  assert.equal(cables['1'].type, 'ethernet');
+  const topology = (await app.inject({ method: 'GET', url: '/api/topology/observed' })).json();
+  const fiberLink = topology.links.find((link: { localPort: string }) => link.localPort === 'GigabitEthernet1/0/2');
+  assert.deepEqual([fiberLink.localMedium, fiberLink.remoteMedium, fiberLink.medium], ['fiber', null, 'fiber']);
+
+  const edited = await app.inject({ method: 'PATCH', url: `/api/cables/${cables['GigabitEthernet1/0/2'].id}`, payload: { type: 'DAC' } });
+  assert.equal(edited.statusCode, 200, edited.body);
+  await observe(true);
+  assert.equal((await cableTypes())['GigabitEthernet1/0/2'].type, 'DAC');
+});
+
 test('FDB-only switch polling keeps tentative ifIndex links and one current snapshot per site IP', async () => {
   const { app } = await fixture();
   const enroll = async (name: string) => (await app.inject({ method: 'POST', url: '/api/agents/register',

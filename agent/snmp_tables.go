@@ -14,7 +14,8 @@ import (
 
 // Numeric OIDs keep MIB installation optional on Windows and Linux. Sources:
 // IF-MIB (RFC 2863), BRIDGE-MIB (RFC 4188), Q-BRIDGE-MIB (RFC 4363),
-// IEEE LLDP-MIB, and Cisco's CISCO-CDP-MIB.
+// MAU-MIB (RFC 4836), IEEE LLDP-MIB with its 802.3 extension, and Cisco's
+// CISCO-CDP-MIB.
 const (
 	oidSysDescription = "1.3.6.1.2.1.1.1.0"
 	oidSysName = "1.3.6.1.2.1.1.5.0"
@@ -40,6 +41,10 @@ const (
 	oidLLDPRemSystemName = "1.0.8802.1.1.2.1.4.1.1.9"
 	oidLLDPRemSystemDescription = "1.0.8802.1.1.2.1.4.1.1.10"
 	oidLLDPRemManagement = "1.0.8802.1.1.2.1.4.2.1.3"
+	oidLLDPXdot3LocOperMauType = "1.0.8802.1.1.2.1.5.4623.1.2.1.1.4"
+	oidLLDPXdot3RemOperMauType = "1.0.8802.1.1.2.1.5.4623.1.3.1.1.4"
+	oidIfMauType = "1.3.6.1.2.1.26.2.1.1.3"
+	oidDot3MauTypeBase = "1.3.6.1.2.1.26.4"
 	oidCDPAddressType = "1.3.6.1.4.1.9.9.23.1.2.1.1.3"
 	oidCDPAddress = "1.3.6.1.4.1.9.9.23.1.2.1.1.4"
 	oidCDPDeviceID = "1.3.6.1.4.1.9.9.23.1.2.1.1.6"
@@ -101,6 +106,16 @@ func collectInterfaces(reader snmpReader, version string, result *switchObservat
 			}
 		}
 	}
+	// A port can list several MAUs; the lowest MAU index is its primary one.
+	mauIndex := make(map[int]int)
+	for _, pdu := range readSNMPColumn(reader, version, oidIfMauType, "Interface media types", maxInterfaceRows, result) {
+		parts, ok := parseOIDParts(oidIndex(pdu.Name, oidIfMauType))
+		if !ok || len(parts) != 2 { continue }
+		item, mau := byIndex[parts[0]], mauTypeFromOID(pdu.Value)
+		if item == nil || mau == 0 { continue }
+		if previous, seen := mauIndex[parts[0]]; seen && previous < parts[1] { continue }
+		item.MauType, mauIndex[parts[0]] = mau, parts[1]
+	}
 	indices := make([]int, 0, len(byIndex))
 	for index := range byIndex { indices = append(indices, index) }
 	sort.Ints(indices)
@@ -140,12 +155,13 @@ func collectInterfaceNames(reader snmpReader, version string, result *switchObse
 }
 
 func collectLLDP(reader snmpReader, version string, interfaces []snmpInterface, result *switchObservation) []snmpNeighbor {
-	type localPort struct { id, description string; subtype int64 }
+	type localPort struct { id, description string; subtype int64; mau int }
 	localPorts := make(map[int]*localPort)
 	for _, column := range []struct{ oid, label string }{
 		{oidLLDPLocPortIDSubtype, "LLDP local port ID types"},
 		{oidLLDPLocPortID, "LLDP local port IDs"},
 		{oidLLDPLocPortDescription, "LLDP local port descriptions"},
+		{oidLLDPXdot3LocOperMauType, "LLDP local port media"},
 	} {
 		for _, pdu := range readSNMPColumn(reader, version, column.oid, column.label, maxNeighborRows, result) {
 			index, ok := singleIndex(pdu.Name, column.oid)
@@ -156,6 +172,7 @@ func collectLLDP(reader snmpReader, version string, interfaces []snmpInterface, 
 			case oidLLDPLocPortIDSubtype: item.subtype = snmpInteger(pdu.Value)
 			case oidLLDPLocPortID: item.id = snmpPortIDWithSubtype(pdu.Value, item.subtype, false)
 			case oidLLDPLocPortDescription: item.description = snmpText(pdu.Value)
+			case oidLLDPXdot3LocOperMauType: item.mau = mauTypeNumber(snmpInteger(pdu.Value))
 			}
 		}
 	}
@@ -178,6 +195,7 @@ func collectLLDP(reader snmpReader, version string, interfaces []snmpInterface, 
 		{oidLLDPRemPortDescription, "LLDP remote port descriptions"},
 		{oidLLDPRemSystemName, "LLDP system names"},
 		{oidLLDPRemSystemDescription, "LLDP system descriptions"},
+		{oidLLDPXdot3RemOperMauType, "LLDP remote port media"},
 	} {
 		for _, pdu := range readSNMPColumn(reader, version, column.oid, column.label, maxNeighborRows, result) {
 			index := oidIndex(pdu.Name, column.oid)
@@ -187,6 +205,7 @@ func collectLLDP(reader snmpReader, version string, interfaces []snmpInterface, 
 			if item == nil {
 				item = &snmpNeighbor{Protocol: "lldp"}
 				if local := localPorts[parts[1]]; local != nil {
+					item.LocalMauType = local.mau
 					item.LocalPort = local.id
 					if item.LocalPort == "" { item.LocalPort = local.description }
 					item.LocalIfIndex = matchLocalPort(local.id, interfaces)
@@ -203,6 +222,7 @@ func collectLLDP(reader snmpReader, version string, interfaces []snmpInterface, 
 			case oidLLDPRemPortDescription: item.RemotePortDescription = snmpText(pdu.Value)
 			case oidLLDPRemSystemName: item.RemoteSystemName = snmpText(pdu.Value)
 			case oidLLDPRemSystemDescription: item.RemoteSystemDescription = snmpText(pdu.Value)
+			case oidLLDPXdot3RemOperMauType: item.RemoteMauType = mauTypeNumber(snmpInteger(pdu.Value))
 			}
 		}
 	}
@@ -487,6 +507,21 @@ func macFromOID(parts []int) string {
 		bytes[i] = byte(value)
 	}
 	return net.HardwareAddr(bytes).String()
+}
+
+// mauTypeNumber keeps a plausible IANA dot3MauType number; 0 means unknown.
+func mauTypeNumber(value int64) int {
+	if value <= 0 || value > 10_000 { return 0 }
+	return int(value)
+}
+
+// mauTypeFromOID reads MAU-MIB's ifMauType, an OID under dot3MauType.
+func mauTypeFromOID(value any) int {
+	text, ok := value.(string)
+	if !ok { return 0 }
+	parts, ok := parseOIDParts(oidIndex(text, oidDot3MauTypeBase))
+	if !ok || len(parts) != 1 { return 0 }
+	return mauTypeNumber(int64(parts[0]))
 }
 
 func snmpInterfaceStatus(value int64) string {

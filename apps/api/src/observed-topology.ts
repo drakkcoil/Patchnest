@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import { identifiesPort, normalizeCablePort, sameCable } from './cable-ports.js';
 import type { PatchnestDatabase } from './db.js';
+import { cableMedium, mediumForMauType, type PortMedium } from './port-media.js';
 
 type Row = Record<string, unknown>;
 type Device = {
@@ -24,8 +25,10 @@ type Neighbor = {
   remotePortId?: string;
   remotePortDescription?: string;
   remoteMgmtIp?: string;
+  localMauType?: number;
+  remoteMauType?: number;
 };
-type Interface = { ifIndex?: number; name?: string; alias?: string; description?: string };
+type Interface = { ifIndex?: number; name?: string; alias?: string; description?: string; mauType?: number };
 type FdbEntry = { mac?: string; ifIndex?: number; bridgePort?: number };
 type Switch = {
   agentId: string;
@@ -57,6 +60,10 @@ export type ObservedLink = {
   observedAt: string;
   stale: boolean;
   cableId: string | null;
+  /** Cable medium at each end, from the switch's MAU or LLDP 802.3 media type. */
+  localMedium: PortMedium | null;
+  remoteMedium: PortMedium | null;
+  medium: PortMedium | null;
 };
 
 function jsonObject(value: unknown): Row {
@@ -137,7 +144,12 @@ function mergeCableReports(links: ObservedLink[]): ObservedLink[] {
         (identifiesPort(report.port) ? 0 : 2) + (report.local ? 0 : 1);
       return reports.sort((a, b) => rank(a) - rank(b))[0]?.port || '';
     };
-    return { ...primary, localPort: portOf(primary.sourceDeviceId), remotePort: portOf(primary.remoteDeviceId) };
+    const mediumOf = (deviceId: string | null): PortMedium | null => ordered.map((link) =>
+      (link.sourceDeviceId === deviceId ? link.localMedium : null) || (link.remoteDeviceId === deviceId ? link.remoteMedium : null))
+      .find(Boolean) || null;
+    const localMedium = mediumOf(primary.sourceDeviceId), remoteMedium = mediumOf(primary.remoteDeviceId);
+    return { ...primary, localPort: portOf(primary.sourceDeviceId), remotePort: portOf(primary.remoteDeviceId),
+      localMedium, remoteMedium, medium: cableMedium(localMedium, remoteMedium) };
   });
 }
 
@@ -232,22 +244,32 @@ export function listObservedTopology(db: PatchnestDatabase, tenantId: string, si
         : `${sw.ip}|${key(localPort)}|${remote?.id || key(remoteIp || remoteLabel)}|${key(remotePortId || remotePort)}`;
       const dedupeKey = `${sw.siteId}|neighbor|${endpoints}`;
       neighborPorts.add(`${sw.siteId}|${sw.ip}|${key(localPort)}`);
+      const localMedium = mediumForMauType(neighbor.localMauType) || mediumForMauType(interfaces.get(neighbor.localIfIndex)?.mauType);
+      const remoteMedium = mediumForMauType(neighbor.remoteMauType);
       const candidate: ObservedLink = {
         id: linkId(dedupeKey), siteId: sw.siteId, sourceIp: sw.ip, sourceName: sw.displayName,
         sourceDeviceId: sw.deviceId, localPort, remoteName: remote ? nameOf(remote) : remoteLabel,
         remoteMgmtIp: remoteIp, remotePort, remoteDeviceId: remote?.id || null,
         protocol: neighbor.protocol, confidence: 'neighbor', observedAt: sw.observedAt, stale: staleAt(sw.observedAt),
-        cableId: null,
+        cableId: null, localMedium, remoteMedium, medium: cableMedium(localMedium, remoteMedium),
       };
       const prior = links.get(dedupeKey);
-      if (!prior || (candidate.protocol === 'lldp' && prior.protocol === 'cdp') ||
-          Date.parse(candidate.observedAt) > Date.parse(prior.observedAt)) links.set(dedupeKey, candidate);
+      const keep = !prior || (candidate.protocol === 'lldp' && prior.protocol === 'cdp') ||
+        Date.parse(candidate.observedAt) > Date.parse(prior.observedAt) ? candidate : prior;
+      const other = keep === candidate ? prior : candidate;
+      if (other) {
+        // CDP carries no media type, so keep what LLDP reported for the same port.
+        keep.localMedium ||= other.localMedium;
+        keep.remoteMedium ||= other.remoteMedium;
+        keep.medium = cableMedium(keep.localMedium, keep.remoteMedium);
+      }
+      links.set(dedupeKey, keep);
     }
   }
   for (const sw of switches) {
     if (links.size >= maxLinks) { truncated = true; break; }
     const interfaces = new Map(sw.interfaces.map((item) => [item.ifIndex, item]));
-    const candidates = new Map<string, { localPort: string; macs: Set<string>; matches: Map<string, Device> }>();
+    const candidates = new Map<string, { localPort: string; mauType?: number; macs: Set<string>; matches: Map<string, Device> }>();
     for (const entry of sw.fdb) {
       const normalized = normalizeMac(entry.mac || '');
       if (normalized.length !== 12) continue;
@@ -256,7 +278,8 @@ export function listObservedTopology(db: PatchnestDatabase, tenantId: string, si
         (entry.ifIndex ? `ifIndex ${entry.ifIndex}` : '');
       if (!localPort || neighborPorts.has(`${sw.siteId}|${sw.ip}|${key(localPort)}`)) continue;
       const portKey = `${sw.siteId}|${sw.ip}|${key(localPort)}`;
-      const atPort = candidates.get(portKey) || { localPort, macs: new Set<string>(), matches: new Map<string, Device>() };
+      const atPort = candidates.get(portKey) ||
+        { localPort, mauType: iface?.mauType, macs: new Set<string>(), matches: new Map<string, Device>() };
       atPort.macs.add(normalized);
       const remote = macBySite.get(sw.siteId)?.get(normalized);
       if (remote && remote.id !== sw.deviceId) atPort.matches.set(remote.id, remote);
@@ -268,12 +291,13 @@ export function listObservedTopology(db: PatchnestDatabase, tenantId: string, si
       if (atPort.macs.size !== 1 || atPort.matches.size !== 1) continue;
       const remote = [...atPort.matches.values()][0];
       const dedupeKey = `${portKey}|${remote.id}|fdb`;
+      const localMedium = mediumForMauType(atPort.mauType);
       links.set(dedupeKey, {
         id: linkId(dedupeKey), siteId: sw.siteId, sourceIp: sw.ip, sourceName: sw.displayName,
         sourceDeviceId: sw.deviceId, localPort: atPort.localPort, remoteName: nameOf(remote),
         remoteMgmtIp: remote.observedIp || remote.ip, remotePort: '', remoteDeviceId: remote.id,
         protocol: 'fdb', confidence: 'possible', observedAt: sw.observedAt, stale: staleAt(sw.observedAt),
-        cableId: null,
+        cableId: null, localMedium, remoteMedium: null, medium: localMedium,
       });
       if (links.size >= maxLinks) { truncated = true; break; }
     }

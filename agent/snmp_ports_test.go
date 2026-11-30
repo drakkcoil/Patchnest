@@ -32,6 +32,40 @@ func TestLLDPMapsLocalPortAndPreservesRemotePortDetails(t *testing.T) {
 	}
 }
 
+func TestInterfacesReportPrimaryMAUMediaType(t *testing.T) {
+	f := &fakeSNMPReader{columns: map[string][]gosnmp.SnmpPDU{
+		oidIfName: {pdu(oidIfName, "1", []byte("1")), pdu(oidIfName, "49", []byte("49")), pdu(oidIfName, "50", []byte("50"))},
+		oidIfMauType: {
+			pdu(oidIfMauType, "1.1", ".1.3.6.1.2.1.26.4.30"),
+			pdu(oidIfMauType, "49.2", ".1.3.6.1.2.1.26.4.30"),
+			pdu(oidIfMauType, "49.1", ".1.3.6.1.2.1.26.4.26"),
+			pdu(oidIfMauType, "50.1", ".0.0"),
+			pdu(oidIfMauType, "77.1", ".1.3.6.1.2.1.26.4.36"),
+		},
+	}}
+	result := switchObservation{}
+	interfaces := collectInterfaces(f, "2c", &result)
+	got := map[string]int{}
+	for _, item := range interfaces { got[item.Name] = item.MauType }
+	if len(interfaces) != 3 || got["1"] != 30 || got["49"] != 26 || got["50"] != 0 {
+		t.Fatalf("MAU media types were not mapped to interfaces: %+v", interfaces)
+	}
+}
+
+func TestLLDPReportsLocalAndRemoteMAUMediaTypes(t *testing.T) {
+	f := &fakeSNMPReader{columns: map[string][]gosnmp.SnmpPDU{
+		oidLLDPLocPortID: {pdu(oidLLDPLocPortID, "49", []byte("49"))},
+		oidLLDPXdot3LocOperMauType: {pdu(oidLLDPXdot3LocOperMauType, "49", 26)},
+		oidLLDPRemSystemName: {pdu(oidLLDPRemSystemName, "0.49.1", []byte("core"))},
+		oidLLDPXdot3RemOperMauType: {pdu(oidLLDPXdot3RemOperMauType, "0.49.1", 24)},
+	}}
+	result := switchObservation{}
+	neighbors := collectLLDP(f, "2c", []snmpInterface{{IfIndex: 49, Name: "49"}}, &result)
+	if len(neighbors) != 1 || neighbors[0].LocalMauType != 26 || neighbors[0].RemoteMauType != 24 || neighbors[0].LocalIfIndex != 49 {
+		t.Fatalf("LLDP 802.3 media types were not reported: %+v", neighbors)
+	}
+}
+
 func TestLLDPLocalPortMatchingUsesDescriptionAliasAndMAC(t *testing.T) {
 	interfaces := []snmpInterface{
 		{IfIndex: 10, Name: "Gi1/0/10", Description: "GigabitEthernet1/0/10", Alias: "distribution uplink", MAC: "aa:bb:cc:dd:ee:ff"},

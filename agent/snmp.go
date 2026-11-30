@@ -115,6 +115,9 @@ type snmpInterface struct {
 	AdminStatus string `json:"adminStatus,omitempty"`
 	OperStatus  string `json:"operStatus,omitempty"`
 	SpeedBps    int64  `json:"speedBps,omitempty"`
+	// MauType is the IANA dot3MauType number (for example 30 for 1000BASE-T
+	// full duplex or 26 for 1000BASE-SX). It reveals copper or fiber media.
+	MauType     int    `json:"mauType,omitempty"`
 }
 
 type snmpNeighbor struct {
@@ -127,6 +130,8 @@ type snmpNeighbor struct {
 	RemotePortDescription string `json:"remotePortDescription,omitempty"`
 	RemoteSystemDescription string `json:"remoteSystemDescription,omitempty"`
 	RemoteMgmtIP     string `json:"remoteMgmtIp,omitempty"`
+	LocalMauType     int    `json:"localMauType,omitempty"`
+	RemoteMauType    int    `json:"remoteMauType,omitempty"`
 }
 
 type snmpFDBEntry struct {

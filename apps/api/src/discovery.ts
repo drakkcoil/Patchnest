@@ -316,6 +316,7 @@ export function parseSwitches(value: unknown): SwitchSnapshot[] {
         speedBps: item.speedBps === undefined || item.speedBps === null ? undefined : int(item.speedBps, `${at}.speedBps`, 0, Number.MAX_SAFE_INTEGER),
         type: optionalIndex(item.type, `${at}.type`),
         mtu: optionalIndex(item.mtu, `${at}.mtu`),
+        mauType: optionalIndex(item.mauType, `${at}.mauType`),
       };
     });
     const neighbors = validateList(row.neighbors, `${prefix}.neighbors`, 4096).map((entry, index) => {
@@ -331,6 +332,8 @@ export function parseSwitches(value: unknown): SwitchSnapshot[] {
         remotePortDescription: optionalText(item.remotePortDescription, `${at}.remotePortDescription`, 255),
         remoteSystemDescription: optionalText(item.remoteSystemDescription, `${at}.remoteSystemDescription`, 1024),
         remoteMgmtIp: optionalText(item.remoteMgmtIp, `${at}.remoteMgmtIp`, 45),
+        localMauType: optionalIndex(item.localMauType, `${at}.localMauType`),
+        remoteMauType: optionalIndex(item.remoteMauType, `${at}.remoteMauType`),
       };
     });
     const fdb = validateList(row.fdb, `${prefix}.fdb`, 10_000).map((entry, index) => {
