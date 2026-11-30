@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
 import { afterEach, test } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { openDatabase, type PatchnestDatabase } from '../dist/db.js';
@@ -137,9 +138,11 @@ test('TOTP enrollment gates password login and recovery codes are one use', asyn
   const session = cookie(setup, 'patchnest_session');
   const begin = await app.inject({ method: 'POST', url: '/api/auth/local/totp/begin', headers: { cookie: session, origin: 'https://localhost:4100' } });
   assert.equal(begin.statusCode, 200, begin.body);
-  const { secret, otpauthUri } = begin.json();
+  const { secret, otpauthUri, qrCode } = begin.json();
   assert.equal(typeof secret, 'string');
   assert.match(otpauthUri, /^otpauth:\/\/totp\//);
+  assert.match(qrCode, /^data:image\/svg\+xml;base64,/);
+  assert.match(Buffer.from(qrCode.split(',')[1], 'base64').toString(), /^<svg [^>]*viewBox="0 0 \d+ \d+"[\s\S]*<path /);
   const confirm = await app.inject({ method: 'POST', url: '/api/auth/local/totp/confirm',
     headers: { cookie: `${session}; ${cookie(begin, 'patchnest_totp')}`, origin: 'https://localhost:4100' },
     payload: { code: totpCode(secret) } });
@@ -164,6 +167,81 @@ test('TOTP enrollment gates password login and recovery codes are one use', asyn
   const reused = await app.inject({ method: 'POST', url: '/api/auth/local/mfa',
     headers: { cookie: cookie(secondLogin, 'patchnest_mfa'), origin: 'https://localhost:4100' }, payload: { code: recoveryCode } });
   assert.equal(reused.statusCode, 401);
+});
+
+/** A software authenticator holding one P-256 passkey for https://localhost:4100. */
+function softwarePasskey() {
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const jwk = publicKey.export({ format: 'jwk' });
+  const coordinate = (value: string | undefined) => Buffer.from(String(value), 'base64url');
+  // COSE_Key {1: EC2, 3: ES256, -1: P-256, -2: x, -3: y}
+  const cosePublicKey = Buffer.concat([Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]),
+    coordinate(jwk.x), Buffer.from([0x22, 0x58, 0x20]), coordinate(jwk.y)]);
+  const id = randomBytes(16).toString('base64url');
+  let counter = 0;
+  return {
+    id, cosePublicKey,
+    sign(challenge: string, origin = 'https://localhost:4100') {
+      counter += 1;
+      const authenticatorData = Buffer.concat([createHash('sha256').update('localhost').digest(),
+        Buffer.from([0x05]), Buffer.from([counter >>> 24, (counter >>> 16) & 255, (counter >>> 8) & 255, counter & 255])]);
+      const clientDataJSON = Buffer.from(JSON.stringify({ type: 'webauthn.get', challenge, origin, crossOrigin: false }));
+      const signature = sign('sha256', Buffer.concat([authenticatorData, createHash('sha256').update(clientDataJSON).digest()]), privateKey);
+      return { id, rawId: id, type: 'public-key', clientExtensionResults: {}, response: {
+        authenticatorData: authenticatorData.toString('base64url'), clientDataJSON: clientDataJSON.toString('base64url'),
+        signature: signature.toString('base64url'),
+      } };
+    },
+  };
+}
+
+test('password sign-in still asks for the passkey when one is registered', async () => {
+  const { app, db } = await fixture();
+  const origin = 'https://localhost:4100';
+  const setup = await app.inject({ method: 'POST', url: '/api/auth/local/setup', headers: { authorization: 'Bearer test-admin' },
+    payload: { username: 'admin', password: 'a-long-private-password' } });
+  assert.equal(setup.statusCode, 201, setup.body);
+  const passkey = softwarePasskey();
+  const userId = String((db.prepare('SELECT id FROM auth_users').get() as { id: string }).id);
+  db.prepare(`INSERT INTO auth_passkeys (id,user_id,public_key,counter,transports_json,name,created_at)
+    VALUES (?,?,?,0,'["internal"]','Test key',?)`).run(passkey.id, userId, passkey.cosePublicKey, new Date().toISOString());
+  const login = () => app.inject({ method: 'POST', url: '/api/auth/local/login', headers: { origin },
+    payload: { username: 'admin', password: 'a-long-private-password' } });
+  const verify = (flowCookie: string, response: unknown) => app.inject({ method: 'POST',
+    url: '/api/auth/local/passkeys/authentication/verify', headers: { cookie: flowCookie, origin }, payload: { response } });
+
+  assert.equal((await app.inject({ method: 'POST', url: '/api/auth/local/login', headers: { origin },
+    payload: { username: 'admin', password: 'the-wrong-password' } })).statusCode, 401);
+  const first = await login();
+  assert.equal(first.statusCode, 200, first.body);
+  assert.equal(first.json().passkeyRequired, true);
+  assert.equal(first.json().mfaAvailable, false);
+  assert.equal(first.json().user, undefined);
+  assert.doesNotMatch(String(first.headers['set-cookie']), /patchnest_session=/);
+  assert.equal(first.json().optionsJSON.allowCredentials[0].id, passkey.id);
+  const pending = cookie(first, 'patchnest_passkey_authentication');
+  assert.equal((await app.inject({ method: 'GET', url: '/api/summary', headers: { cookie: pending } })).statusCode, 401);
+  assert.equal((await verify(pending, passkey.sign('not-the-issued-challenge'))).statusCode, 401);
+  const finished = await verify(pending, passkey.sign(first.json().optionsJSON.challenge));
+  assert.equal(finished.statusCode, 200, finished.body);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/summary',
+    headers: { cookie: cookie(finished, 'patchnest_session') } })).statusCode, 200);
+  assert.equal((db.prepare('SELECT auth_method FROM auth_sessions ORDER BY created_at DESC, rowid DESC LIMIT 1')
+    .get() as { auth_method: string }).auth_method, 'password+passkey');
+
+  const session = cookie(finished, 'patchnest_session');
+  const begin = await app.inject({ method: 'POST', url: '/api/auth/local/totp/begin', headers: { cookie: session, origin } });
+  const confirm = await app.inject({ method: 'POST', url: '/api/auth/local/totp/confirm',
+    headers: { cookie: `${session}; ${cookie(begin, 'patchnest_totp')}`, origin }, payload: { code: totpCode(begin.json().secret) } });
+  assert.equal(confirm.statusCode, 200, confirm.body);
+  const withFallback = await login();
+  assert.equal(withFallback.json().passkeyRequired, true);
+  assert.equal(withFallback.json().mfaAvailable, true);
+  const fallback = await app.inject({ method: 'POST', url: '/api/auth/local/mfa',
+    headers: { cookie: cookie(withFallback, 'patchnest_mfa'), origin }, payload: { code: confirm.json().recoveryCodes[0] } });
+  assert.equal(fallback.statusCode, 200, fallback.body);
+  assert.equal((await verify(cookie(withFallback, 'patchnest_passkey_authentication'),
+    passkey.sign(withFallback.json().optionsJSON.challenge))).statusCode, 401);
 });
 
 test('Entra-only installations offer provider sign-in without retaining bearer access', async () => {

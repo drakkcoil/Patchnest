@@ -3,7 +3,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { DEFAULT_TENANT_ID, type PatchnestDatabase } from '../db.js';
 import {
   generateRecoveryCodes, generateTotpSecret, hashPassword, hashRecoveryCode,
-  openTotpSecret, sealTotpSecret, totpUri, verifyPassword, verifyTotpCode,
+  openTotpSecret, sealTotpSecret, totpQrCode, totpUri, verifyPassword, verifyTotpCode,
 } from './local.js';
 import { createEntraProvider, type EntraProvider, type EntraTransaction } from './entra.js';
 import { authenticateLdap, readLdapConfig, type LdapConfig, type LdapIdentity } from './ldap.js';
@@ -279,6 +279,13 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
     if (run(db, 'DELETE FROM auth_flows WHERE id_hash = ?', hash) !== 1) fail('Authentication flow expired', 401);
     clearCookie(reply, flowCookies[kind], secureCookie(request), '/api/auth');
   }
+  /** After a password sign-in finishes with one second factor, drop the other one it offered. */
+  function dropOtherSecondFactor(reply: FastifyReply, request: FastifyRequest, userId: string,
+    used: 'mfa' | 'passkey-authentication'): void {
+    const other = used === 'mfa' ? 'passkey-authentication' : 'mfa';
+    run(db, 'DELETE FROM auth_flows WHERE user_id = ? AND kind = ?', userId, other);
+    if (readCookie(request, flowCookies[other]) !== null) clearCookie(reply, flowCookies[other], secureCookie(request), '/api/auth');
+  }
   function rateKey(request: FastifyRequest, account: string, method: string): string {
     return `${method}:${request.ip}:${account.toLowerCase()}`;
   }
@@ -493,7 +500,25 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
     if (!valid) { recordFailure(key); return fail('Invalid username or password', 401); }
     clearFailures(key);
     const userId = String(row!.id);
-    if (row!.totp_secret_ciphertext) {
+    const mfaAvailable = Boolean(row!.totp_secret_ciphertext);
+    const passkeys = passkeysFor(userId);
+    if (passkeys.length) {
+      let rp: PasskeyRelyingParty | null = null;
+      try { rp = passkeyRp(request); } catch (error) { if (!mfaAvailable) throw error; }
+      if (rp) {
+        const optionsJSON = await beginPasskeyAuthentication({
+          rp, passkeys: passkeys.map(({ id, transports }) => ({ id, transports })),
+        });
+        createFlow(reply, request, 'passkey-authentication', userId, null, {
+          challenge: optionsJSON.challenge, origin: rp.origin,
+          credentialIds: passkeys.map((item) => item.id), afterPassword: true,
+        }, passkeyFlowLifetimeMs);
+        // An authenticator app code or recovery code still works when the passkey is not at hand.
+        if (mfaAvailable) createFlow(reply, request, 'mfa', userId, null, {});
+        return { passkeyRequired: true, optionsJSON, mfaAvailable };
+      }
+    }
+    if (mfaAvailable) {
       createFlow(reply, request, 'mfa', userId, null, {});
       return { mfaRequired: true };
     }
@@ -533,6 +558,7 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
     clearFailures(key);
+    dropOtherSecondFactor(reply, request, String(flow.row.user_id), 'mfa');
     return { user: issueSession(reply, request, String(flow.row.user_id), step === null ? 'password+recovery' : 'password+totp') };
   });
 
@@ -544,7 +570,8 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
     const secret = generateTotpSecret();
     createFlow(reply, request, 'totp', session.user.id, session.hash,
       { sealedSecret: sealTotpSecret(secret, credentialKey) });
-    return { secret, otpauthUri: totpUri(secret, session.user.username) };
+    const otpauthUri = totpUri(secret, session.user.username);
+    return { secret, otpauthUri, qrCode: totpQrCode(otpauthUri) };
   });
 
   app.post('/api/auth/local/totp/confirm', async (request, reply) => {
@@ -721,7 +748,9 @@ export function registerAuthRoutes(app: FastifyInstance, options: AuthRouteOptio
       consumeFlow(reply, request, 'passkey-authentication', flow.hash);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
-    return { user: issueSession(reply, request, key.userId, 'passkey') };
+    const afterPassword = flow.payload.afterPassword === true;
+    if (afterPassword) dropOtherSecondFactor(reply, request, key.userId, 'passkey-authentication');
+    return { user: issueSession(reply, request, key.userId, afterPassword ? 'password+passkey' : 'passkey') };
   });
 
   app.delete('/api/auth/local/passkeys/:id', async (request, reply) => {

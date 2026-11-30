@@ -450,6 +450,7 @@ body {
 .security-modal .modal-body { padding: 25px 28px 27px; }
 .security-steps { display: grid; gap: 8px; margin: 0 0 22px; padding-left: 22px; color: #afc5ba; font-size: 13px; line-height: 1.5; }
 .security-steps li::marker { color: #b9e995; font-weight: 800; }
+.security-qr { display: block; width: 200px; height: 200px; margin: 0 auto 14px; border-radius: 10px; background: #fff; }
 .security-secret { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 13px; border: 1px solid #506d55; border-radius: 10px; background: #1e3830; }
 .security-secret span { width: 100%; color: #9bc88e; font-size: 10px; font-weight: 800; letter-spacing: .14em; }
 .security-secret code { flex: 1; overflow-wrap: anywhere; color: #e5f5d8; font-size: 15px; letter-spacing: .075em; }

@@ -931,13 +931,16 @@ function renderLogin() {
   const methods = state.authOptions?.methods || { local: true };
   const setup = state.authView === "setup";
   const mfa = state.authView === "mfa";
+  const passkeyStep = state.authView === "passkey" && state.passkeyStep;
   const join = state.authView === "join";
-  const ldap = state.authMethod === "ldap" && methods.ldap && !setup && !mfa && !join;
-  const title = setup ? "Make it yours." : mfa ? "One more step." : join ? "Join your workspace." : "Welcome back.";
+  const ldap = state.authMethod === "ldap" && methods.ldap && !setup && !mfa && !passkeyStep && !join;
+  const title = setup ? "Make it yours." : mfa || passkeyStep ? "One more step." : join ? "Join your workspace." : "Welcome back.";
   const subtitle = setup
     ? "Create the first local administrator account to secure this workspace."
     : mfa
       ? "Enter the code from your authenticator app or a recovery code."
+      : passkeyStep
+        ? "Your password is correct. Confirm it's you with your passkey to finish signing in."
       : join
         ? "Create your local account using the invite code a tenant owner shared with you."
       : "Sign in to see the full picture of your infrastructure.";
@@ -948,11 +951,13 @@ function renderLogin() {
     ? `<form id="auth-setup-form" class="auth-form">${state.authOptions?.setupTokenRequired ? `<label class="auth-field"><span>Administrator token</span><input name="token" type="password" autocomplete="off" required autofocus placeholder="From your server configuration"></label>` : ""}<label class="auth-field"><span>Username</span><input name="username" autocomplete="username" minlength="3" maxlength="64" required placeholder="Choose a username"></label><label class="auth-field"><span>Password</span><input name="password" type="password" autocomplete="new-password" minlength="12" required placeholder="At least 12 characters"></label><label class="auth-field"><span>Confirm password</span><input name="confirm" type="password" autocomplete="new-password" required placeholder="Repeat your password"></label><button class="auth-submit" type="submit">Create administrator ${svg("chevron", 18)}</button></form>${state.authOptions?.setupTokenRequired ? `<p class="auth-help">The token is used once for setup and is not saved in your browser.</p>` : ""}`
     : mfa
       ? `<form id="auth-mfa-form" class="auth-form"><label class="auth-field"><span>Verification or recovery code</span><input name="code" inputmode="text" autocomplete="one-time-code" required autofocus placeholder="6-digit code or recovery code"></label><button class="auth-submit" type="submit">Verify and sign in ${svg("chevron", 18)}</button></form><button type="button" class="auth-text-action" data-action="auth-back">Back to sign in</button>`
+      : passkeyStep
+        ? `<div class="auth-form"><button type="button" class="auth-submit" data-action="auth-passkey-confirm" autofocus>Use your passkey ${svg("chevron", 18)}</button></div>${state.passkeyStep.mfaAvailable ? `<button type="button" class="auth-text-action" data-action="auth-view-mfa">Use an authenticator or recovery code instead</button>` : ""}<button type="button" class="auth-text-action" data-action="auth-back">Back to sign in</button>`
       : join
         ? `<form id="auth-join-form" class="auth-form"><label class="auth-field"><span>Invitation code</span><input name="code" autocomplete="off" required autofocus placeholder="pninv_..."></label><label class="auth-field"><span>Username</span><input name="username" autocomplete="username" minlength="3" maxlength="64" required placeholder="Choose a username"></label><label class="auth-field"><span>Password</span><input name="password" type="password" autocomplete="new-password" minlength="12" required placeholder="At least 12 characters"></label><label class="auth-field"><span>Confirm password</span><input name="confirm" type="password" autocomplete="new-password" required placeholder="Repeat your password"></label><button class="auth-submit" type="submit">Join tenant ${svg("chevron", 18)}</button></form><button type="button" class="auth-text-action" data-action="auth-back">Back to sign in</button>`
       : loginForm;
   const setupAlternatives = setup && (methods.entra || methods.ldap || state.authOptions?.inviteJoinAvailable) ? `<div class="auth-separator"><span>or sign in with</span></div>${methods.entra ? `<a class="auth-provider" href="${esc(API_BASE)}/api/auth/entra/start"><span class="microsoft-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span> Microsoft Entra ID ${svg("chevron", 16)}</a>` : ""}${methods.ldap ? `<button type="button" class="auth-provider" data-action="auth-view-ldap">${svg("network", 17)} LDAP directory ${svg("chevron", 16)}</button>` : ""}${state.authOptions?.inviteJoinAvailable ? `<button type="button" class="auth-text-action" data-action="auth-view-join">Join with an invite code</button>` : ""}<button type="button" class="auth-text-action" data-action="auth-view-login">Back to sign in</button>` : "";
-  return `<div class="auth-screen"><section class="auth-story"><div class="auth-story-head"><span class="brand-mark">${svg("rack", 22)}</span><span><strong>PATCHNEST</strong><small>Infrastructure mapped</small></span></div><div class="auth-story-body"><span class="auth-overline"><i></i> OPEN SOURCE & FREE</span><h1>See the whole<br><em>connection.</em></h1><p>Racks, devices, cables, and live network discovery—thoughtfully mapped in one place.</p><div class="auth-network" aria-hidden="true"><span class="auth-node main">${svg("rack", 25)}</span><span class="auth-node node-one">${svg("switch", 21)}</span><span class="auth-node node-two">${svg("server", 21)}</span><span class="auth-node node-three">${svg("network", 19)}</span><span class="auth-node node-four">${svg("devices", 19)}</span><i class="auth-wire wire-one"></i><i class="auth-wire wire-two"></i><i class="auth-wire wire-three"></i><i class="auth-wire wire-four"></i></div></div><div class="auth-story-foot"><span class="auth-story-pulse"></span> Your infrastructure, your source of truth.</div></section><main class="auth-main"><div class="auth-mobile-brand"><span class="brand-mark">${svg("rack", 19)}</span><strong>PATCHNEST</strong></div><section class="auth-card" aria-labelledby="auth-title"><div class="auth-card-top"><span class="auth-eyebrow">${setup ? "FIRST-TIME SETUP" : mfa ? "VERIFY IDENTITY" : "SECURE WORKSPACE"}</span><span class="auth-lock">${svg("check", 17)}</span></div><h2 id="auth-title">${title}</h2><p class="auth-subtitle">${subtitle}</p><div id="auth-error" class="auth-error" role="alert" hidden></div>${form}${setupAlternatives}</section><p class="auth-main-foot">Patchnest · Made for the networks you care about</p></main></div>${state.toast ? `<div class="toast ${state.toast.error ? "error" : ""}" role="status">${esc(state.toast.message)}</div>` : ""}`;
+  return `<div class="auth-screen"><section class="auth-story"><div class="auth-story-head"><span class="brand-mark">${svg("rack", 22)}</span><span><strong>PATCHNEST</strong><small>Infrastructure mapped</small></span></div><div class="auth-story-body"><span class="auth-overline"><i></i> OPEN SOURCE & FREE</span><h1>See the whole<br><em>connection.</em></h1><p>Racks, devices, cables, and live network discovery—thoughtfully mapped in one place.</p><div class="auth-network" aria-hidden="true"><span class="auth-node main">${svg("rack", 25)}</span><span class="auth-node node-one">${svg("switch", 21)}</span><span class="auth-node node-two">${svg("server", 21)}</span><span class="auth-node node-three">${svg("network", 19)}</span><span class="auth-node node-four">${svg("devices", 19)}</span><i class="auth-wire wire-one"></i><i class="auth-wire wire-two"></i><i class="auth-wire wire-three"></i><i class="auth-wire wire-four"></i></div></div><div class="auth-story-foot"><span class="auth-story-pulse"></span> Your infrastructure, your source of truth.</div></section><main class="auth-main"><div class="auth-mobile-brand"><span class="brand-mark">${svg("rack", 19)}</span><strong>PATCHNEST</strong></div><section class="auth-card" aria-labelledby="auth-title"><div class="auth-card-top"><span class="auth-eyebrow">${setup ? "FIRST-TIME SETUP" : mfa || passkeyStep ? "VERIFY IDENTITY" : "SECURE WORKSPACE"}</span><span class="auth-lock">${svg("check", 17)}</span></div><h2 id="auth-title">${title}</h2><p class="auth-subtitle">${subtitle}</p><div id="auth-error" class="auth-error" role="alert" hidden></div>${form}${setupAlternatives}</section><p class="auth-main-foot">Patchnest · Made for the networks you care about</p></main></div>${state.toast ? `<div class="toast ${state.toast.error ? "error" : ""}" role="status">${esc(state.toast.message)}</div>` : ""}`;
 }
 function renderPage() {
   switch (state.page) {
@@ -1753,7 +1758,7 @@ function renderModal() {
     return renderDiscoveryConfigModal(byId(id, state.data.agents), state.modal.config);
   if (kind === "install") return renderInstallModal();
   if (kind === "totp-setup")
-    return `<div class="modal-backdrop" data-action="close-modal"><section class="modal security-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">ACCOUNT SECURITY</p><h2 id="modal-title">Set up an authenticator</h2><p>Add a second step to your local account.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><ol class="security-steps"><li>Open your authenticator app and choose <strong>Add account</strong>.</li><li>Enter this setup key manually, or open the setup link on this device.</li><li>Enter the six-digit code to finish.</li></ol><div class="security-secret"><span>SETUP KEY</span><code>${esc(state.modal.secret)}</code><button class="btn small quiet" data-action="auth-copy-secret">${svg("copy", 15)}Copy</button></div><a class="security-setup-link" href="${esc(state.modal.otpauthUri)}">Open in authenticator app ${svg("chevron", 15)}</a><form id="auth-totp-form"><label class="auth-field"><span>Six-digit code</span><input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required placeholder="000000"></label><div id="security-error" class="auth-error" role="alert" hidden></div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">Enable MFA</button></div></form></div></section></div>`;
+    return `<div class="modal-backdrop" data-action="close-modal"><section class="modal security-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">ACCOUNT SECURITY</p><h2 id="modal-title">Set up an authenticator</h2><p>Add a second step to your local account.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><ol class="security-steps"><li>Open your authenticator app and choose <strong>Add account</strong>.</li><li>Scan this QR code, enter the setup key manually, or open the setup link on this device.</li><li>Enter the six-digit code to finish.</li></ol>${state.modal.qrCode?.startsWith("data:image/svg+xml;base64,") ? `<img class="security-qr" src="${esc(state.modal.qrCode)}" alt="QR code for your authenticator app" width="200" height="200">` : ""}<div class="security-secret"><span>SETUP KEY</span><code>${esc(state.modal.secret)}</code><button class="btn small quiet" data-action="auth-copy-secret">${svg("copy", 15)}Copy</button></div><a class="security-setup-link" href="${esc(state.modal.otpauthUri)}">Open in authenticator app ${svg("chevron", 15)}</a><form id="auth-totp-form"><label class="auth-field"><span>Six-digit code</span><input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required placeholder="000000"></label><div id="security-error" class="auth-error" role="alert" hidden></div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">Enable MFA</button></div></form></div></section></div>`;
   if (kind === "recovery-codes")
     return `<div class="modal-backdrop"><section class="modal security-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">SAVE THESE NOW</p><h2 id="modal-title">Your recovery codes</h2><p>Each code works once if your authenticator is unavailable.</p></div></div><div class="modal-body"><div class="recovery-codes">${(state.modal.codes || []).map((code) => `<code>${esc(code)}</code>`).join("")}</div><p class="security-warning">Store these codes in a safe place. They will not be shown again.</p><div class="form-actions"><button type="button" class="btn quiet" data-action="auth-copy-codes">${svg("copy", 16)}Copy codes</button><button type="button" class="btn primary" data-action="close-modal">I saved my codes</button></div></div></section></div>`;
   if (kind === "add-passkey")
@@ -2581,6 +2586,28 @@ async function signInWithPasskey(username) {
     if (button) button.disabled = false;
   }
 }
+async function confirmPasskeyStep() {
+  const step = state.passkeyStep;
+  if (!step) return;
+  if (!window.SimpleWebAuthnBrowser?.startAuthentication) {
+    showAuthError(`Passkeys are not available in this browser.${step.mfaAvailable ? " Use an authenticator or recovery code instead." : ""}`);
+    return;
+  }
+  const button = document.querySelector('[data-action="auth-passkey-confirm"]');
+  if (button) button.disabled = true;
+  try {
+    const response = await window.SimpleWebAuthnBrowser.startAuthentication({ optionsJSON: step.optionsJSON });
+    await api("/api/auth/local/passkeys/authentication/verify", {
+      method: "POST", body: JSON.stringify({ response }),
+    });
+    state.passkeyStep = null;
+    await signedIn();
+  } catch (err) {
+    showAuthError(err.name === "NotAllowedError" ? "The passkey check was cancelled or timed out. Choose Use your passkey to try again." : err.message);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
 async function registerPasskey(form) {
   if (!window.SimpleWebAuthnBrowser?.startRegistration) {
     showAuthError("Passkeys are not available in this browser.", "security-error");
@@ -2980,7 +3007,18 @@ document.addEventListener("click", async (event) => {
   }
   if (action === "auth-back") {
     state.authView = "login";
+    state.passkeyStep = null;
     render();
+    return;
+  }
+  if (action === "auth-view-mfa") {
+    state.authView = "mfa";
+    state.passkeyStep = null;
+    render();
+    return;
+  }
+  if (action === "auth-passkey-confirm") {
+    await confirmPasskeyStep();
     return;
   }
   if (action === "auth-passkey-login") {
@@ -3019,7 +3057,7 @@ document.addEventListener("click", async (event) => {
     actionEl.disabled = true;
     try {
       const result = await api("/api/auth/local/totp/begin", { method: "POST" });
-      state.modal = { kind: "totp-setup", secret: result.secret, otpauthUri: result.otpauthUri };
+      state.modal = { kind: "totp-setup", secret: result.secret, otpauthUri: result.otpauthUri, qrCode: result.qrCode };
       render();
     } catch (err) {
       notify(err.message, true);
@@ -3600,7 +3638,13 @@ document.addEventListener("submit", async (event) => {
         method: "POST",
         body: JSON.stringify({ username: String(data.get("username") || "").trim(), password: String(data.get("password") || "") }),
       });
-      if (result?.mfaRequired) {
+      if (result?.passkeyRequired) {
+        state.passkeyStep = { optionsJSON: result.optionsJSON, mfaAvailable: Boolean(result.mfaAvailable) };
+        state.authView = "passkey";
+        render();
+        // The Sign in click usually still counts as a user gesture here. If the browser refuses, the button retries.
+        await confirmPasskeyStep();
+      } else if (result?.mfaRequired) {
         state.authView = "mfa";
         render();
       } else {

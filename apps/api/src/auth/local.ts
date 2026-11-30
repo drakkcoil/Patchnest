@@ -7,6 +7,7 @@ import {
   scrypt as scryptCallback,
   timingSafeEqual,
 } from 'node:crypto';
+import qrcode from 'qrcode-generator';
 
 const passwordParameters = { N: 32_768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 } as const;
 const passwordKeyBytes = 64;
@@ -99,6 +100,14 @@ export function totpUri(secret: string, accountName: string): string {
   url.searchParams.set('digits', String(totpDigits));
   url.searchParams.set('period', '30');
   return url.toString();
+}
+
+export function totpQrCode(uri: string): string {
+  const code = qrcode(0, 'M');
+  code.addData(uri);
+  code.make();
+  const svg = code.createSvgTag({ cellSize: 4, margin: 16, scalable: true });
+  return `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
 }
 
 export function totpCode(secret: string, atMs = Date.now(), digits = totpDigits): string {
