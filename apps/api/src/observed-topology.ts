@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
+import { identifiesPort, normalizeCablePort, sameCable } from './cable-ports.js';
 import type { PatchnestDatabase } from './db.js';
 
 type Row = Record<string, unknown>;
@@ -55,6 +56,7 @@ export type ObservedLink = {
   confidence: 'neighbor' | 'possible';
   observedAt: string;
   stale: boolean;
+  cableId: string | null;
 };
 
 function jsonObject(value: unknown): Row {
@@ -87,6 +89,56 @@ function linkId(value: string): string {
 function staleAt(value: string): boolean {
   const at = Date.parse(value);
   return !Number.isFinite(at) || Date.now() - at > 24 * 60 * 60 * 1000;
+}
+function preferLink(a: ObservedLink, b: ObservedLink): number {
+  return Number(a.stale) - Number(b.stale) || Number(a.protocol !== 'lldp') - Number(b.protocol !== 'lldp') ||
+    Date.parse(b.observedAt) - Date.parse(a.observedAt);
+}
+
+/**
+ * Both switches on a cable usually report it, sometimes over LLDP and CDP, and
+ * each spells the other's port its own way. Fold those reports into one link
+ * and name each end the way its own switch does.
+ */
+function mergeCableReports(links: ObservedLink[]): ObservedLink[] {
+  const parent = links.map((_, index) => index);
+  const root = (index: number): number => {
+    while (parent[index] !== index) index = parent[index] = parent[parent[index]];
+    return index;
+  };
+  const byEndpoint = new Map<string, number>();
+  links.forEach((link, index) => {
+    if (!link.sourceDeviceId || !link.remoteDeviceId || link.sourceDeviceId === link.remoteDeviceId) return;
+    for (const [device, port, other] of [[link.sourceDeviceId, link.localPort, link.remoteDeviceId],
+      [link.remoteDeviceId, link.remotePort, link.sourceDeviceId]]) {
+      if (!identifiesPort(port)) continue;
+      const endpoint = `${device}\u0000${normalizeCablePort(port)}\u0000${other}`;
+      const seen = byEndpoint.get(endpoint);
+      if (seen === undefined) byEndpoint.set(endpoint, index);
+      else parent[root(index)] = root(seen);
+    }
+  });
+  const groups = new Map<number, ObservedLink[]>();
+  links.forEach((link, index) => {
+    const group = groups.get(root(index)) || [];
+    group.push(link);
+    groups.set(root(index), group);
+  });
+  return [...groups.values()].map((group) => {
+    if (group.length === 1) return group[0];
+    const ordered = [...group].sort(preferLink);
+    const primary = ordered[0];
+    const portOf = (deviceId: string | null): string => {
+      const reports = ordered.flatMap((link) => [
+        ...(link.sourceDeviceId === deviceId ? [{ port: link.localPort, local: true }] : []),
+        ...(link.remoteDeviceId === deviceId ? [{ port: link.remotePort, local: false }] : []),
+      ]).filter((report) => report.port);
+      const rank = (report: { port: string; local: boolean }) =>
+        (identifiesPort(report.port) ? 0 : 2) + (report.local ? 0 : 1);
+      return reports.sort((a, b) => rank(a) - rank(b))[0]?.port || '';
+    };
+    return { ...primary, localPort: portOf(primary.sourceDeviceId), remotePort: portOf(primary.remoteDeviceId) };
+  });
 }
 
 /** Current switch snapshots and inferred links. This never writes to documented cables. */
@@ -185,6 +237,7 @@ export function listObservedTopology(db: PatchnestDatabase, tenantId: string, si
         sourceDeviceId: sw.deviceId, localPort, remoteName: remote ? nameOf(remote) : remoteLabel,
         remoteMgmtIp: remoteIp, remotePort, remoteDeviceId: remote?.id || null,
         protocol: neighbor.protocol, confidence: 'neighbor', observedAt: sw.observedAt, stale: staleAt(sw.observedAt),
+        cableId: null,
       };
       const prior = links.get(dedupeKey);
       if (!prior || (candidate.protocol === 'lldp' && prior.protocol === 'cdp') ||
@@ -220,11 +273,31 @@ export function listObservedTopology(db: PatchnestDatabase, tenantId: string, si
         sourceDeviceId: sw.deviceId, localPort: atPort.localPort, remoteName: nameOf(remote),
         remoteMgmtIp: remote.observedIp || remote.ip, remotePort: '', remoteDeviceId: remote.id,
         protocol: 'fdb', confidence: 'possible', observedAt: sw.observedAt, stale: staleAt(sw.observedAt),
+        cableId: null,
       });
       if (links.size >= maxLinks) { truncated = true; break; }
     }
   }
-  const items = [...links.values()];
+  const observed = [...links.values()];
+  const items = [...mergeCableReports(observed.filter((link) => link.confidence === 'neighbor')),
+    ...observed.filter((link) => link.confidence !== 'neighbor')];
+  const devicePair = (site: string, a: string, b: string) => `${site}\u0000${[a, b].sort().join('\u0000')}`;
+  const cablesByPair = new Map<string, Array<{ id: string; fromDeviceId: string; fromPort: string; toDeviceId: string; toPort: string }>>();
+  for (const row of db.prepare(`SELECT id, site_id, from_device_id, from_port, to_device_id, to_port FROM cables
+    WHERE tenant_id = ?${siteId ? ' AND site_id = ?' : ''}`).all(...args) as Row[]) {
+    const pair = devicePair(String(row.site_id), String(row.from_device_id), String(row.to_device_id));
+    const list = cablesByPair.get(pair) || [];
+    list.push({ id: String(row.id), fromDeviceId: String(row.from_device_id), fromPort: String(row.from_port),
+      toDeviceId: String(row.to_device_id), toPort: String(row.to_port) });
+    cablesByPair.set(pair, list);
+  }
+  for (const link of items) {
+    if (!link.sourceDeviceId || !link.remoteDeviceId) continue;
+    const ends = { fromDeviceId: link.sourceDeviceId, fromPort: link.localPort,
+      toDeviceId: link.remoteDeviceId, toPort: link.remotePort };
+    link.cableId = cablesByPair.get(devicePair(link.siteId, link.sourceDeviceId, link.remoteDeviceId))
+      ?.find((cable) => sameCable(cable, ends))?.id || null;
+  }
   const summaries = switches.map(({ interfaces, neighbors, fdb, ...item }) => ({
     ...item, interfaceCount: interfaces.length, neighborCount: neighbors.length, fdbCount: fdb.length,
   }));

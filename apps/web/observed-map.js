@@ -60,7 +60,7 @@ export function renderObservedMap({ topology, selectedSwitchIp, page = 0, refres
     const sameCable = (cable, fromDevice, fromPort, toDevice, toPort) =>
       cable.fromDeviceId === fromDevice && cable.toDeviceId === toDevice &&
       portKey(cable.fromPort) === portKey(fromPort) && portKey(cable.toPort) === portKey(toPort);
-    const saved = Boolean(link.sourceDeviceId && link.remoteDeviceId && documentedCables.some((cable) =>
+    const saved = Boolean(link.cableId) || Boolean(link.sourceDeviceId && link.remoteDeviceId && documentedCables.some((cable) =>
       sameCable(cable, link.sourceDeviceId, link.localPort, link.remoteDeviceId, link.remotePort) ||
       sameCable(cable, link.remoteDeviceId, link.remotePort, link.sourceDeviceId, link.localPort)));
     const canDocument = !possibleLink && !saved && link.sourceDeviceId && link.remoteDeviceId && from !== 'Unknown port' && to !== 'Port unknown';

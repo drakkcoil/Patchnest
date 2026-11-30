@@ -712,6 +712,61 @@ test('observed cable evidence deduplicates neighbors and labels cautious FDB ass
   assert.equal(afterEdit.items[0].toPort, 'Gi9');
 });
 
+test('a cable reported by both switches is saved once even when they spell the ports differently', async () => {
+  const { app, db } = await fixture();
+  const registration = (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' },
+    payload: { name: 'closet-probe', platform: 'linux', hostname: 'closet-probe' } })).json();
+  const payload = { observedAt: new Date().toISOString(), hosts: [],
+    switches: [
+      { ip: '10.0.0.2', systemName: 'srv', interfaces: [{ ifIndex: 2, name: 'GigabitEthernet1/0/2' }],
+        neighbors: [{ protocol: 'lldp', localIfIndex: 2, localPort: 'GigabitEthernet1/0/2', remoteMgmtIp: '10.0.0.3',
+          remoteSystemName: 'idf', remotePortId: '49', remotePortDescription: '49' }] },
+      { ip: '10.0.0.3', systemName: 'idf', interfaces: [
+        { ifIndex: 49, name: '49' }, { ifIndex: 25, name: '25' }, { ifIndex: 27, name: '27' }],
+      neighbors: [
+        { protocol: 'cdp', localIfIndex: 49, localPort: '49', remoteMgmtIp: '10.0.0.2',
+          remoteSystemName: 'srv', remotePortId: 'GigabitEthernet1/0/2 Interface' },
+        { protocol: 'lldp', localIfIndex: 25, localPort: '25', remoteMgmtIp: '10.0.0.4', remoteSystemName: 'edge', remotePortId: '25' },
+        { protocol: 'lldp', localIfIndex: 27, localPort: '27', remoteMgmtIp: '10.0.0.4', remoteSystemName: 'edge', remotePortId: '26' },
+      ] },
+      // This switch names every local port by the same chassis MAC.
+      { ip: '10.0.0.4', systemName: 'edge', neighbors: [
+        { protocol: 'lldp', localPort: 'd0:67:26:fe:88:a6', remoteMgmtIp: '10.0.0.3', remoteSystemName: 'idf', remotePortId: '25' },
+        { protocol: 'lldp', localPort: 'd0:67:26:fe:88:a6', remoteMgmtIp: '10.0.0.3', remoteSystemName: 'idf', remotePortId: '27' },
+      ] },
+    ] };
+  const observe = () => {
+    payload.observedAt = new Date().toISOString();
+    return app.inject({ method: 'POST', url: `/api/agents/${registration.agentId}/observations`,
+      headers: { authorization: `Bearer ${registration.token}` }, payload });
+  };
+  const cablePorts = async () => ((await app.inject({ method: 'GET', url: '/api/cables' })).json().items as
+    Array<{ fromPort: string; toPort: string; source: string }>).map((cable) => `${cable.fromPort}|${cable.toPort}|${cable.source}`).sort();
+  assert.equal((await observe()).json().cablesWired, 3);
+  assert.deepEqual(await cablePorts(), ['25|25|agent', '27|26|agent', 'GigabitEthernet1/0/2|49|agent']);
+  const topology = (await app.inject({ method: 'GET', url: '/api/topology/observed' })).json();
+  assert.equal(topology.linkTotal, 3);
+  assert.ok(topology.links.every((link: { cableId: string | null }) => link.cableId));
+
+  const devices = new Map(((await app.inject({ method: 'GET', url: '/api/devices' })).json().items as
+    Array<{ id: string; ip: string; siteId: string }>).map((device) => [device.ip, device]));
+  const srv = devices.get('10.0.0.2')!, idf = devices.get('10.0.0.3')!;
+  const tenantId = (db.prepare('SELECT tenant_id FROM devices WHERE id = ?').get(srv.id) as { tenant_id: string }).tenant_id;
+  const at = new Date().toISOString();
+  db.prepare(`INSERT INTO cables (id, tenant_id, site_id, from_device_id, from_port, to_device_id, to_port, label, type, color, notes, source, created_at, updated_at)
+    VALUES ('mirror', ?, ?, ?, '49', ?, 'GigabitEthernet1/0/2 Interface', '', 'ethernet', '', '', 'agent', ?, ?)`)
+    .run(tenantId, srv.siteId, idf.id, srv.id, at, at);
+  assert.equal((await observe()).json().cablesWired, 0);
+  assert.equal((await cablePorts()).length, 3);
+
+  const manual = await app.inject({ method: 'POST', url: '/api/cables',
+    payload: { fromDeviceId: srv.id, fromPort: '2', toDeviceId: idf.id, toPort: '49', type: 'fiber' } });
+  assert.equal(manual.statusCode, 201, manual.body);
+  assert.equal((await observe()).json().cablesWired, 0);
+  assert.deepEqual(await cablePorts(), ['25|25|agent', '27|26|agent', '2|49|manual']);
+});
+
 test('FDB-only switch polling keeps tentative ifIndex links and one current snapshot per site IP', async () => {
   const { app } = await fixture();
   const enroll = async (name: string) => (await app.inject({ method: 'POST', url: '/api/agents/register',
