@@ -43,6 +43,10 @@ if ($task) {
     }
     Unregister-ScheduledTask -TaskName $legacyTaskName -Confirm:$false
 }
+$versionSyncTaskName = 'Patchnest Agent version sync'
+if (Get-ScheduledTask -TaskName $versionSyncTaskName -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskName $versionSyncTaskName -Confirm:$false
+}
 
 $dataDir = Join-Path $env:ProgramData 'Patchnest Agent'
 $installBinary = Join-Path $dataDir 'bin\patchnest-agent.exe'

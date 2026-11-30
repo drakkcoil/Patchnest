@@ -397,6 +397,15 @@ test('agent status and web-managed updates use only complete official releases',
     installType: 'systemd', networks: ['192.168.1.0/24'], scanInterval: '15m0s', updateCheckInterval: '2m0s',
     updateEnabled: true, updateState: 'downloading' };
   assert.equal((await app.inject({ method: 'POST', url: statusPath, headers: admin, payload: status })).statusCode, 401);
+  // Confirming the current release, or a manual reinstall, is not an installed update.
+  for (const reported of ['0.2.0', '0.2.5']) {
+    assert.equal((await app.inject({ method: 'POST', url: statusPath, headers: agent,
+      payload: { ...status, version: reported, updateState: 'succeeded' } })).statusCode, 200);
+    assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${first.agentId}`, headers: admin })).json().lastUpdateAt, null);
+  }
+  const updateEvents = async () => (await app.inject({ method: 'GET', url: `/api/agents/${first.agentId}/events`, headers: admin }))
+    .json().items.filter((event: { code: string }) => event.code === 'update_succeeded').length;
+  assert.equal(await updateEvents(), 0);
   assert.equal((await app.inject({ method: 'POST', url: statusPath, headers: agent, payload: status })).statusCode, 200);
   const details = (await app.inject({ method: 'GET', url: `/api/agents/${first.agentId}`, headers: admin })).json();
   assert.equal(details.arch, 'amd64');
@@ -408,6 +417,7 @@ test('agent status and web-managed updates use only complete official releases',
   assert.equal((await app.inject({ method: 'POST', url: statusPath, headers: agent,
     payload: { ...status, version: '0.2.9', updateState: 'succeeded' } })).statusCode, 200);
   assert.ok((await app.inject({ method: 'GET', url: `/api/agents/${first.agentId}`, headers: admin })).json().lastUpdateAt);
+  assert.equal(await updateEvents(), 1);
   assert.equal((await app.inject({ method: 'PATCH', url: updatePath, headers: admin,
     payload: { autoUpdate: true, desiredVersion: null } })).statusCode, 200);
   assert.equal((await app.inject({ method: 'GET', url: updatePath, headers: agent })).json().desiredVersion, '0.4.0');

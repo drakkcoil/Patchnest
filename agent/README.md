@@ -55,7 +55,7 @@ The API contract is:
 ```text
 POST /api/agents/register
 X-Bootstrap-Key: <site enrollment key>
-{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.5.10"}
+{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.5.13"}
 {"agentId":"...","token":"...","siteId":"...","siteName":"Toronto","tenantId":"..."}
 
 GET /api/agents/<agentId>/config
@@ -72,11 +72,11 @@ Authorization: Bearer <agent token>
 
 POST /api/agents/<agentId>/status
 Authorization: Bearer <agent token>
-{"version":"0.5.10","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","totalAuthorizedHosts":254,"maxHosts":1024,"updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
+{"version":"0.5.13","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","totalAuthorizedHosts":254,"maxHosts":1024,"updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
 
 GET /api/agents/<agentId>/update
 Authorization: Bearer <agent token>
-{"desiredVersion":"0.5.10"}
+{"desiredVersion":"0.5.13"}
 ```
 
 ## Install on Linux (systemd)
@@ -91,7 +91,7 @@ awk '$2 == "install-linux.sh" { print }' SHA256SUMS | sha256sum -c - && sudo bas
 
 The last command runs the installer only after its checksum matches. The installer then downloads the matching binary and project license, verifies both against `SHA256SUMS`, and installs a license copy under `/usr/share/doc/patchnest-agent/`; this guided path needs `curl` and `sha256sum` on the host. On ARM64, it selects the ARM64 binary automatically.
 
-For a host with `wget` but no `curl`, download the installer, binary, license, and checksums from one pinned release. Change `v0.5.10` to the version shown on **Agents** when a newer release is available:
+For a host with `wget` but no `curl`, download the installer, binary, license, and checksums from one pinned release. Change `v0.5.13` to the version shown on **Agents** when a newer release is available:
 
 ```sh
 patchnest_arch="$(uname -m)"
@@ -100,7 +100,7 @@ case "$patchnest_arch" in
   aarch64|arm64) patchnest_arch=arm64 ;;
   *) echo 'Unsupported Linux architecture' >&2; false ;;
 esac &&
-patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.5.10' &&
+patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.5.13' &&
 wget -O install-linux.sh "$patchnest_base/install-linux.sh" &&
 wget -O "patchnest-agent-linux-$patchnest_arch" "$patchnest_base/patchnest-agent-linux-$patchnest_arch" &&
 wget -O LICENSE "$patchnest_base/LICENSE" &&
@@ -118,7 +118,7 @@ The agent runs as the unprivileged `patchnest-agent` user. Its config is `/etc/p
 
 ## Install on Windows (service)
 
-Download `Patchnest-Agent-Setup-amd64.exe` (x64) or `Patchnest-Agent-Setup-arm64.exe` (Windows on ARM) from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest). Run the setup program as an administrator. Its wizard collects the HTTPS server URL, an optional private CA PEM file (choose it with **Browse** or enter its path), allowed CIDRs or inclusive IPv4 ranges, agent name, scan interval, and site enrollment key, and lets you enable web-managed updates. It copies a selected CA certificate to the protected agent data directory. It installs `PatchnestAgent` as an automatically starting Windows service under Local Service, reports status immediately, and starts the first scan in the background. Re-running setup can preserve the existing registration and settings or reconfigure the agent. Windows lists the uninstaller in Installed Apps; it can keep or remove registration data.
+Download `Patchnest-Agent-Setup-amd64.exe` (x64) or `Patchnest-Agent-Setup-arm64.exe` (Windows on ARM) from the [latest release](https://github.com/drakkcoil/Patchnest/releases/latest). Run the setup program as an administrator. Its wizard collects the HTTPS server URL, an optional private CA PEM file (choose it with **Browse** or enter its path), allowed CIDRs or inclusive IPv4 ranges, agent name, scan interval, and site enrollment key, and lets you enable web-managed updates. It copies a selected CA certificate to the protected agent data directory. It installs `PatchnestAgent` as an automatically starting Windows service under Local Service, reports status immediately, and starts the first scan in the background. Re-running setup can preserve the existing registration and settings or reconfigure the agent. Windows lists the uninstaller in Installed Apps; it can keep or remove registration data. Setup also registers a `Patchnest Agent version sync` scheduled task that runs as SYSTEM. Each time the service starts, the agent asks this task to copy its version into the Installed Apps entry, so the entry stays current after web-managed updates. The agent account can start the task but cannot change it, and the task accepts only a version number. Agents installed with setup 0.5.10 or earlier lack the task; run setup 0.5.13 or later once on those machines, choosing **Keep existing settings**.
 
 If the first enrollment fails, rerun setup with the corrected HTTPS URL and the site enrollment key. The wizard treats a saved configuration without registration state as unfinished, so it uses the new entries. For an enrolled agent, **Keep existing settings** preserves the scan scope, budget, name, interval, and update preference, while a newly entered server URL or selected PEM certificate replaces its saved value. Changing the server URL requires the site's enrollment key for a new registration. Setup reports the effective URL before enrollment so you can catch a wrong address in the installation log.
 
@@ -136,7 +136,7 @@ The PowerShell installer creates protected config, state, and executable directo
 
 The agent reports its version, OS, architecture, hostname, install type, local authorized scope, scan interval, update check interval, and update state to the web app. The API can select an official Patchnest release version for an agent. The local `allow_remote_updates` setting is the final opt-in: it defaults to `false` in a hand-written config, and the installers offer to enable it during setup. Manual runs cannot be updated remotely. SNMP credentials and scan scope are separate from this option.
 
-When enabled, the agent checks for a requested release every `update_check_interval` (default 2 minutes, allowed 30 seconds to 1 hour), independently of the scan interval. It accepts only a numeric `major.minor.patch` version newer than its own, builds the download URLs for the official `drakkcoil/Patchnest` GitHub Release, downloads the binary and `SHA256SUMS` over HTTPS, verifies the SHA-256 digest and reported executable version, then applies the update. The API cannot provide a download URL. The agent reports downloading, applying, success, or failure back to the web app. Failed attempts pause briefly before retrying. On Linux, systemd restarts the replaced executable; on Windows, the updater helper swaps binaries after the service stops and the Service Control Manager restarts it. The previous binary is retained as `.previous` for recovery.
+When enabled, the agent checks for a requested release every `update_check_interval` (default 2 minutes, allowed 30 seconds to 1 hour), independently of the scan interval. It accepts only a numeric `major.minor.patch` version newer than its own, builds the download URLs for the official `drakkcoil/Patchnest` GitHub Release, downloads the binary and `SHA256SUMS` over HTTPS, verifies the SHA-256 digest and reported executable version, then applies the update. The API cannot provide a download URL. The agent reports downloading, applying, success, or failure back to the web app. Failed attempts pause briefly before retrying. On Linux, systemd restarts the replaced executable; on Windows, the updater helper swaps binaries after the service stops and the Service Control Manager restarts it, and the restarted agent updates the version in Installed Apps. The previous binary is retained as `.previous` for recovery.
 
 ## Limits and privacy
 

@@ -911,8 +911,11 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     const updateError = body.updateError === undefined || body.updateError === null ? '' :
       safeUpdateError(stringValue(body.updateError, 'updateError', 500));
     const timestamp = now();
-    const lastUpdateAt = updateState === 'succeeded' &&
-      (previous.update_state !== 'succeeded' || previous.version !== version) ? timestamp : previous.last_update_at;
+    // An agent also reports "succeeded" when it already runs the requested
+    // release, and a manual reinstall changes the version without an update.
+    const updateInstalled = updateState === 'succeeded' && previous.version !== version &&
+      ['downloading', 'applying'].includes(String(previous.update_state));
+    const lastUpdateAt = updateInstalled ? timestamp : previous.last_update_at;
     run(db, `UPDATE agents SET version = ?, hostname = ?, platform = ?, architecture = ?, install_type = ?,
       configured_networks_json = ?, scan_interval = ?, total_authorized_hosts = ?, max_hosts = ?,
       device_freshness_ms = ?, device_freshness_capped = ?, update_check_interval = ?, update_enabled = ?, update_state = ?, update_error = ?,
@@ -924,7 +927,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     if (updateState === 'failed' && (previous.update_state !== 'failed' || previous.update_error !== updateError)) {
       recordServerEvents(id, [{ level: 'error', category: 'update', code: 'update_failed',
         message: updateError ? `Agent update failed: ${updateError}` : 'Agent update failed.' }]);
-    } else if (updateState === 'succeeded' && (previous.update_state !== 'succeeded' || previous.version !== version)) {
+    } else if (updateInstalled) {
       recordServerEvents(id, [{ level: 'info', category: 'update', code: 'update_succeeded',
         message: `Agent updated to version ${version}.` }]);
     }

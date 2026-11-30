@@ -1,5 +1,5 @@
 ; Build from the repository root:
-; makensis /DARCH=amd64 /DVERSION=0.5.10 agent/deploy/patchnest-agent.nsi
+; makensis /DARCH=amd64 /DVERSION=0.5.13 agent/deploy/patchnest-agent.nsi
 !ifndef ARCH
   !error "Pass /DARCH=amd64 or /DARCH=arm64"
 !endif
@@ -339,6 +339,7 @@ Section "Uninstall"
   Delete "$INSTDIR\run-windows.ps1"
   Delete "$INSTDIR\install-windows.ps1"
   Delete "$INSTDIR\uninstall-windows.ps1"
+  Delete "$INSTDIR\sync-version-windows.ps1"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

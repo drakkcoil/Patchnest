@@ -13,6 +13,17 @@ import (
 	"golang.org/x/sys/windows/svc"
 )
 
+func TestAgentVersionFileReplacesPreviousVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "agent-version.txt")
+	if err := os.WriteFile(path, []byte("0.0.1"), 0o600); err != nil { t.Fatal(err) }
+	if err := writeAgentVersionFile(path); err != nil { t.Fatal(err) }
+	data, err := os.ReadFile(path)
+	if err != nil { t.Fatal(err) }
+	if string(data) != version { t.Fatalf("version file = %q, want %q", data, version) }
+	leftovers, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".agent-version-*"))
+	if err != nil || len(leftovers) != 0 { t.Fatalf("temporary version files remain: %v %v", leftovers, err) }
+}
+
 func TestWindowsServiceStopCancelsAgent(t *testing.T) {
 	requests := make(chan svc.ChangeRequest, 1)
 	changes := make(chan svc.Status, 3)

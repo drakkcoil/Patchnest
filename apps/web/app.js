@@ -655,8 +655,8 @@ async function loadAgentActivity(id) {
 async function loadAgentReleases(force = false) {
   if (state.releasesLoaded && !force) return;
   if (state.demo) {
-    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.5.10/";
-    state.agentReleases = [{ version: "0.5.10", tag: "v0.5.10", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.5.10", assets: {
+    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.5.13/";
+    state.agentReleases = [{ version: "0.5.13", tag: "v0.5.13", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.5.13", assets: {
       "Patchnest-Agent-Setup-amd64.exe": `${base}Patchnest-Agent-Setup-amd64.exe`,
       "Patchnest-Agent-Setup-arm64.exe": `${base}Patchnest-Agent-Setup-arm64.exe`,
       "install-linux.sh": `${base}install-linux.sh`,
@@ -1484,7 +1484,7 @@ function renderAgentOperations(agent) {
   const platform = [agent.platform || agent.os, agent.arch].filter(Boolean).join(" / ") || "Awaiting first report";
   const installType = { systemd: "Linux service", "windows-service": "Windows service", "windows-task": "Windows scheduled task (legacy)", manual: "Manual" }[agent.installType] || "Not reported";
   const networks = Array.isArray(agent.networks) && agent.networks.length ? agent.networks : agent.scanCidrs || [];
-  const stateTitle = { idle: "Ready", downloading: "Downloading", applying: "Applying update", succeeded: "Updated", failed: "Update failed" }[updateState] || "Ready";
+  const stateTitle = { idle: "Ready", downloading: "Downloading", applying: "Applying update", succeeded: "Up to date", failed: "Update failed" }[updateState] || "Ready";
   const releaseMessage = state.releaseLoading ? "Checking official releases…" : state.releaseError ? `Release catalog unavailable: ${esc(state.releaseError)}` : state.agentReleases.length ? `${n(state.agentReleases.length)} verified releases available` : "No complete official release is available yet.";
   const policyTitle = agent.autoUpdate ? "Automatic updates on" : pinned ? `Pinned to v${esc(pinned)}` : "Manual updates";
   const migrationNotice = agent.installType === "windows-task" ? `<div class="update-alert" role="note">This agent still starts through Task Scheduler. Rerun the latest Windows installer on this machine to migrate it to a service; a web-managed binary update only replaces the executable. <button class="btn small quiet" data-action="show-install">Get installer</button></div>` : "";

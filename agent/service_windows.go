@@ -8,11 +8,45 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows/svc"
 )
 
 const windowsServiceName = "PatchnestAgent"
+const windowsVersionSyncTask = `\Patchnest Agent version sync`
+
+func writeAgentVersionFile(path string) error {
+	temporary, err := os.CreateTemp(filepath.Dir(path), ".agent-version-*.txt")
+	if err != nil { return err }
+	defer os.Remove(temporary.Name())
+	if _, err := temporary.WriteString(version); err != nil { _ = temporary.Close(); return err }
+	if err := temporary.Close(); err != nil { return err }
+	return os.Rename(temporary.Name(), path)
+}
+
+// Managed updates replace only the executable, while Installed apps shows the
+// DisplayVersion written by setup. The Local Service account cannot change
+// that entry, so setup registers a SYSTEM task that copies this file into it.
+// Agents installed by older setup programs have no such task.
+func requestInstalledAppVersionSync(ctx context.Context, dataDir string) error {
+	if err := writeAgentVersionFile(filepath.Join(dataDir, "agent-version.txt")); err != nil {
+		return fmt.Errorf("write agent version file: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, filepath.Join(os.Getenv("SystemRoot"), "System32", "schtasks.exe"),
+		"/Run", "/TN", windowsVersionSyncTask)
+	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	if output, err := command.CombinedOutput(); err != nil {
+		return fmt.Errorf("start version sync task: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return nil
+}
 
 // A service and an interactive command use the same agent binary. The installer
 // supplies an absolute -config path; console commands retain all existing flags.
@@ -40,6 +74,9 @@ func runPlatformService(c config) (bool, error) {
 			// restart after an update is the first safe time to remove old copies.
 			if err := cleanupStaleWindowsUpdateHelpers(); err != nil {
 				log.Printf("clean up Windows update helpers: %v", err)
+			}
+			if err := requestInstalledAppVersionSync(ctx, filepath.Dir(c.path)); err != nil {
+				log.Printf("record agent version in Windows installed apps: %v", err)
 			}
 			return run(ctx, c, false)
 		},

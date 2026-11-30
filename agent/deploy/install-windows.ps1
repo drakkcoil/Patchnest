@@ -28,6 +28,8 @@ $statePath = Join-Path $dataDir 'state.json'
 $runnerPath = Join-Path $installDir 'run-windows.ps1'
 $licensePath = Join-Path $installDir 'LICENSE.txt'
 $installedCACert = Join-Path $dataDir 'server-ca.pem'
+$versionSyncScript = Join-Path $installDir 'sync-version-windows.ps1'
+$versionSyncTaskName = 'Patchnest Agent version sync'
 
 if ($FromEnvironment) {
     $ServerUrl = $env:PATCHNEST_SETUP_SERVER_URL
@@ -165,6 +167,46 @@ function Install-LicenseCopy {
     if (-not (Test-Path -LiteralPath $licensePath)) {
         Write-Warning 'No local LICENSE was supplied. GNU AGPLv3 text is at https://github.com/drakkcoil/Patchnest/blob/main/LICENSE.'
     }
+}
+
+function Install-VersionSyncScript {
+    # Runs as SYSTEM. The Local Service agent can rewrite its version file,
+    # so the script accepts only a version string and changes only that value.
+    $script = @'
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$uninstallKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Patchnest Agent'
+$versionFile = Join-Path $env:ProgramData 'Patchnest Agent\agent-version.txt'
+if (-not (Test-Path -LiteralPath $uninstallKey)) { exit 0 }
+$file = Get-Item -LiteralPath $versionFile -Force
+if ($file -isnot [IO.FileInfo] -or $file.Length -gt 64 -or
+    ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected agent version file.' }
+$version = [IO.File]::ReadAllText($file.FullName).Trim()
+if ($version -cnotmatch '^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-[0-9A-Za-z.]{1,40})?$') { throw 'Invalid agent version.' }
+$current = (Get-ItemProperty -LiteralPath $uninstallKey).PSObject.Properties['DisplayVersion']
+if (-not $current -or $current.Value -ne $version) {
+    Set-ItemProperty -LiteralPath $uninstallKey -Name DisplayVersion -Value $version
+}
+'@
+    [IO.File]::WriteAllText($versionSyncScript, $script, [Text.UTF8Encoding]::new($false))
+}
+
+function Register-VersionSyncTask {
+    # Managed updates replace only the executable, while Installed apps shows
+    # the DisplayVersion written by setup. The agent starts this task after
+    # each service start; it may run the task but cannot change it.
+    $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $action = New-ScheduledTaskAction -Execute $powershell `
+        -Argument ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}"' -f $versionSyncScript)
+    $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit (New-TimeSpan -Minutes 1) -MultipleInstances Queue
+    Register-ScheduledTask -TaskName $versionSyncTaskName -Action $action -Principal $principal `
+        -Settings $settings -Force | Out-Null
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $scheduler.GetFolder('\').GetTask($versionSyncTaskName).SetSecurityDescriptor(
+        'D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;LS)', 0)
 }
 
 function Protect-Paths {
@@ -433,6 +475,7 @@ $hadConfig = Test-Path -LiteralPath $configPath
 New-Item -ItemType Directory -Force -Path $installDir, $dataDir, $binDir | Out-Null
 $hadService = [bool](Get-Service -Name $serviceName -ErrorAction SilentlyContinue)
 $hadTask = [bool](Get-ScheduledTask -TaskName $legacyTaskName -ErrorAction SilentlyContinue)
+$hadVersionSyncTask = [bool](Get-ScheduledTask -TaskName $versionSyncTaskName -ErrorAction SilentlyContinue)
 $hadServiceRunning = $hadService -and (Get-Service -Name $serviceName).Status -eq 'Running'
 $hadTaskRunning = $hadTask -and (Get-ScheduledTask -TaskName $legacyTaskName).State -eq 'Running'
 $serviceCreated = $false
@@ -469,6 +512,7 @@ try {
         Copy-Item -LiteralPath $CACertFile -Destination $installedCACert -Force
     }
     Install-LicenseCopy
+    Install-VersionSyncScript
     # Keep advanced discovery and scan settings when reinstalling. The Go
     # decoder rejects unknown fields, so only carry forward supported keys.
     $config = [ordered]@{}
@@ -522,6 +566,10 @@ try {
     Write-Host "Install: $installStage"
     Configure-AgentService
 
+    $installStage = 'register Installed apps version sync'
+    Write-Host "Install: $installStage"
+    Register-VersionSyncTask
+
     $installStage = 'start Windows service'
     Write-Host "Install: $installStage"
     Start-AgentService
@@ -547,6 +595,10 @@ try {
             & sc.exe delete $serviceName | Out-Null
             if ($LASTEXITCODE -ne 0) { throw "sc.exe delete exited with code $LASTEXITCODE" }
         } catch { Write-Warning "Rollback could not delete the new service: $($_.Exception.Message)" }
+    }
+    if (-not $hadVersionSyncTask -and (Get-ScheduledTask -TaskName $versionSyncTaskName -ErrorAction SilentlyContinue)) {
+        try { Unregister-ScheduledTask -TaskName $versionSyncTaskName -Confirm:$false -ErrorAction Stop }
+        catch { Write-Warning "Rollback could not remove the version sync task: $($_.Exception.Message)" }
     }
     if ($backupsCreated) {
         if (Test-Path $configBackup) {

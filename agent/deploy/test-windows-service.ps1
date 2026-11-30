@@ -12,6 +12,9 @@ $statePath = Join-Path $dataDir 'state.json'
 $installedBinary = Join-Path $binDir 'patchnest-agent.exe'
 $installScript = Join-Path $PSScriptRoot 'install-windows.ps1'
 $uninstallScript = Join-Path $PSScriptRoot 'uninstall-windows.ps1'
+$versionSyncTaskName = 'Patchnest Agent version sync'
+$uninstallRegistry = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Patchnest Agent'
+$createdUninstallEntry = $false
 $badBinary = Join-Path $env:TEMP 'patchnest-agent-invalid.exe'
 $broadConfigPath = Join-Path $env:TEMP ("patchnest-broad-scope-$([guid]::NewGuid().ToString('N')).json")
 
@@ -140,6 +143,33 @@ try {
     if ((Get-Service -Name $serviceName).Status -ne 'Running') { throw 'The installed service is not running.' }
     $recovery = Get-RecoveryConfiguration
 
+    # A managed update restarts the service with a new executable. The Local
+    # Service agent must get its version into Installed apps through the task.
+    $stage = 'sync Installed apps version after a service restart'
+    Write-Host "SMOKE: $stage"
+    $syncTask = Get-ScheduledTask -TaskName $versionSyncTaskName -ErrorAction SilentlyContinue
+    if (-not $syncTask -or $syncTask.Principal.UserId -notin @('SYSTEM', 'NT AUTHORITY\SYSTEM')) {
+        throw 'The installer did not register the SYSTEM version sync task.'
+    }
+    $expectedVersion = ((& $installedBinary -version) -replace '^patchnest-agent ', '').Trim()
+    if (Test-Path -LiteralPath $uninstallRegistry) { throw 'The runner already has a Patchnest Agent Installed apps entry.' }
+    New-Item -Path $uninstallRegistry -Force | Out-Null
+    $createdUninstallEntry = $true
+    New-ItemProperty -LiteralPath $uninstallRegistry -Name DisplayVersion -Value '0.0.1' -PropertyType String -Force | Out-Null
+    Restart-Service -Name $serviceName -ErrorAction Stop
+    $syncedVersion = ''
+    for ($attempt = 0; $attempt -lt 120 -and $syncedVersion -ne $expectedVersion; $attempt++) {
+        Start-Sleep -Milliseconds 500
+        $syncedVersion = (Get-ItemProperty -LiteralPath $uninstallRegistry).DisplayVersion
+    }
+    if ($syncedVersion -ne $expectedVersion) {
+        $taskInfo = Get-ScheduledTaskInfo -TaskName $versionSyncTaskName
+        $versionFile = Join-Path $dataDir 'agent-version.txt'
+        $reported = if (Test-Path -LiteralPath $versionFile) { Get-Content -LiteralPath $versionFile -Raw } else { 'missing' }
+        throw ("Installed apps shows '$syncedVersion' instead of agent $expectedVersion. Version file: $reported. " +
+            "Task last result: $($taskInfo.LastTaskResult), last run: $($taskInfo.LastRunTime).")
+    }
+
     $stage = 'stop and restart Windows service'
     Write-Host "SMOKE: $stage"
     Stop-Service -Name $serviceName -ErrorAction Stop
@@ -229,7 +259,12 @@ try {
         Write-Host "SMOKE CLEANUP FAILED: $($_.Exception.Message)"
         if ($_.ScriptStackTrace) { Write-Host $_.ScriptStackTrace }
     }
+    if (-not $cleanupError -and (Get-ScheduledTask -TaskName $versionSyncTaskName -ErrorAction SilentlyContinue)) {
+        $cleanupError = 'The uninstaller left the version sync task registered.'
+        Write-Host "SMOKE CLEANUP FAILED: $cleanupError"
+    }
     try {
+        if ($createdUninstallEntry) { Remove-Item -LiteralPath $uninstallRegistry -Recurse -Force -ErrorAction SilentlyContinue }
         Remove-Item -LiteralPath $badBinary -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $broadConfigPath -Force -ErrorAction SilentlyContinue
         $installDir = Join-Path $env:ProgramFiles 'Patchnest Agent'
