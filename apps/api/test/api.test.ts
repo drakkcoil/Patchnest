@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, test } from 'node:test';
 import type { FastifyInstance } from 'fastify';
 import { openDatabase, type PatchnestDatabase } from '../dist/db.js';
@@ -52,6 +55,105 @@ test('manual rack, device, cable and VLAN CRUD is persistent', async () => {
   const deleted = await app.inject({ method: 'DELETE', url: `/api/devices/${first.json().id}` });
   assert.equal(deleted.statusCode, 204);
   assert.equal((await app.inject({ method: 'GET', url: '/api/cables' })).json().total, 0);
+});
+
+test('generic rack items are flagged, kept out of device counts, and backfilled on upgrade', async () => {
+  const { app } = await fixture();
+  const rackId = (await app.inject({ method: 'POST', url: '/api/racks', payload: { name: 'Rack B', heightU: 42 } })).json().id;
+  const generic = await app.inject({ method: 'POST', url: '/api/devices', payload: {
+    name: 'Rack server', type: 'server', rackId, rackUnit: 10, rackHeightU: 2, rackItem: true } });
+  assert.equal(generic.statusCode, 201, generic.body);
+  assert.equal(generic.json().rackItem, true);
+  const real = (await app.inject({ method: 'POST', url: '/api/devices', payload: { name: 'web-01', ip: '10.0.0.10' } })).json();
+  assert.equal(real.rackItem, false);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/devices', payload: { name: 'Bad', rackItem: 'yes' } })).statusCode, 400);
+
+  const summary = (await app.inject({ method: 'GET', url: '/api/summary' })).json();
+  assert.equal(summary.devices.total, 1);
+  assert.equal(summary.racks.occupiedUnits, 2);
+  const sites = (await app.inject({ method: 'GET', url: '/api/sites' })).json();
+  assert.equal(sites.items.find((site: { id: string }) => site.id === real.siteId).deviceCount, 1);
+
+  const promoted = await app.inject({ method: 'PATCH', url: `/api/devices/${generic.json().id}`, payload: { rackItem: false } });
+  assert.equal(promoted.json().rackItem, false);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/summary' })).json().devices.total, 2);
+
+  const dir = mkdtempSync(join(tmpdir(), 'patchnest-rack-item-'));
+  try {
+    const path = join(dir, 'legacy.sqlite');
+    const legacy = openDatabase(path);
+    const insert = legacy.prepare(`INSERT INTO devices (id,tenant_id,site_id,name,type,ip,source,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,'manual','2026-01-01T00:00:00.000Z','2026-01-01T00:00:00.000Z')`);
+    const site = legacy.prepare('SELECT tenant_id, id FROM sites LIMIT 1').get() as { tenant_id: string; id: string };
+    insert.run('blank', site.tenant_id, site.id, 'Blanking panel', 'blanking panel', '');
+    insert.run('ups', site.tenant_id, site.id, 'Rackmount UPS', 'UPS', '');
+    insert.run('real-ups', site.tenant_id, site.id, 'APC Smart-UPS', 'UPS', '10.0.0.5');
+    insert.run('panel-with-ip', site.tenant_id, site.id, 'Managed panel', 'patch panel', '10.0.0.6');
+    legacy.exec('ALTER TABLE devices DROP COLUMN rack_item');
+    legacy.close();
+    const upgraded = openDatabase(path);
+    const flags = Object.fromEntries((upgraded.prepare('SELECT id, rack_item FROM devices').all() as Array<{ id: string; rack_item: number }>)
+      .map((row) => [row.id, row.rack_item]));
+    upgraded.close();
+    assert.deepEqual(flags, { blank: 1, ups: 1, 'real-ups': 0, 'panel-with-ip': 0 });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('topology layout saves device positions per site view and follows device deletion', async () => {
+  const { app } = await fixture();
+  const router = (await app.inject({ method: 'POST', url: '/api/devices', payload: { name: 'Router', type: 'router' } })).json();
+  const host = (await app.inject({ method: 'POST', url: '/api/devices', payload: { name: 'Host' } })).json();
+  const layout = (siteId?: string) => app.inject({ method: 'GET', url: `/api/topology/layout${siteId ? `?siteId=${siteId}` : ''}` });
+
+  const initial = await layout();
+  assert.equal(initial.statusCode, 200, initial.body);
+  assert.deepEqual(initial.json(), { scope: 'all', positions: [], updatedAt: null });
+
+  const saved = await app.inject({ method: 'PUT', url: '/api/topology/layout', payload: { positions: [
+    { deviceId: router.id, x: 48, y: 96 }, { deviceId: host.id, x: 400, y: 96 }, { deviceId: 'not-a-device', x: 0, y: 0 },
+  ] } });
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.equal(saved.json().scope, 'all');
+  assert.deepEqual(saved.json().positions.map((item: { deviceId: string }) => item.deviceId).sort(), [router.id, host.id].sort());
+  assert.equal(typeof saved.json().updatedAt, 'string');
+
+  const moved = await app.inject({ method: 'PUT', url: '/api/topology/layout', payload: { siteId: null,
+    positions: [{ deviceId: host.id, x: 640, y: 200 }] } });
+  assert.equal(moved.statusCode, 200, moved.body);
+  const positions = Object.fromEntries(moved.json().positions.map((item: { deviceId: string; x: number; y: number }) =>
+    [item.deviceId, { x: item.x, y: item.y }]));
+  assert.deepEqual(positions, { [router.id]: { x: 48, y: 96 }, [host.id]: { x: 640, y: 200 } });
+
+  const siteView = await layout(router.siteId);
+  assert.equal(siteView.json().scope, router.siteId);
+  assert.deepEqual(siteView.json().positions, []);
+  const siteSave = await app.inject({ method: 'PUT', url: '/api/topology/layout', payload: { siteId: router.siteId,
+    positions: [{ deviceId: router.id, x: 800, y: 24 }] } });
+  assert.equal(siteSave.statusCode, 200, siteSave.body);
+  assert.deepEqual(siteSave.json().positions, [{ deviceId: router.id, x: 800, y: 24 }]);
+  assert.equal((await layout()).json().positions.find((item: { deviceId: string }) => item.deviceId === router.id).x, 48);
+
+  for (const payload of [
+    { positions: [{ deviceId: host.id, x: -1, y: 0 }] },
+    { positions: [{ deviceId: host.id, x: 1.5, y: 0 }] },
+    { positions: [{ deviceId: '', x: 0, y: 0 }] },
+    { positions: 'nope' },
+    { positions: [], extra: true },
+  ]) {
+    const rejected = await app.inject({ method: 'PUT', url: '/api/topology/layout', payload });
+    assert.equal(rejected.statusCode, 400, JSON.stringify(payload));
+  }
+  assert.equal((await layout('missing-site')).statusCode, 404);
+
+  assert.equal((await app.inject({ method: 'DELETE', url: `/api/devices/${host.id}` })).statusCode, 204);
+  assert.deepEqual((await layout()).json().positions.map((item: { deviceId: string }) => item.deviceId), [router.id]);
+
+  const reset = await app.inject({ method: 'DELETE', url: '/api/topology/layout' });
+  assert.equal(reset.statusCode, 204);
+  assert.deepEqual((await layout()).json().positions, []);
+  assert.equal((await layout(router.siteId)).json().positions.length, 1);
 });
 
 test('agent token is required and observations preserve manual rack metadata', async () => {

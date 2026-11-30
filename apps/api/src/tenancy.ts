@@ -63,7 +63,7 @@ function mapSite(row: Row): SiteRecord {
 function siteItems(db: PatchnestDatabase, tenantId: string): Row[] {
   return all(db, `SELECT s.id,s.tenant_id,s.name,s.location,s.created_at,s.updated_at,
     (SELECT COUNT(*) FROM agents a WHERE a.site_id = s.id AND a.tenant_id = s.tenant_id) AS agent_count,
-    (SELECT COUNT(*) FROM devices d WHERE d.site_id = s.id AND d.tenant_id = s.tenant_id) AS device_count,
+    (SELECT COUNT(*) FROM devices d WHERE d.site_id = s.id AND d.tenant_id = s.tenant_id AND d.rack_item = 0) AS device_count,
     (SELECT COUNT(*) FROM racks r WHERE r.site_id = s.id AND r.tenant_id = s.tenant_id) AS rack_count
     FROM sites s WHERE s.tenant_id = ? ORDER BY s.name COLLATE NOCASE`, tenantId)
     .map((row) => ({ id: row.id, tenantId: row.tenant_id, name: row.name,

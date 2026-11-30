@@ -10,6 +10,8 @@ import { createReleaseCatalog, isStableVersion, type AgentRelease } from './rele
 import { listSwitches, parseSwitches, readAgentConfig, redactAgentConfig, sanitizeSwitchDiagnostics, saveSwitches, writeAgentConfig } from './discovery.js';
 import { listObservedTopology } from './observed-topology.js';
 import { cableAlreadyExists, clearCableSuppression, suppressCablePair, wireObservedCables } from './cable-wiring.js';
+import { ALL_SITES_SCOPE, clearTopologyLayout, parseTopologyPositions, readTopologyLayout,
+  saveTopologyPositions } from './topology-layout.js';
 import { registerAuthRoutes } from './auth/routes.js';
 import type { EntraProvider } from './auth/entra.js';
 import type { LdapConfig, LdapIdentity } from './auth/ldap.js';
@@ -155,7 +157,7 @@ function mapDevice(row: Row): Row {
     vendor: row.vendor, model: row.model, serial: row.serial, os: row.os, type: row.type,
     status, siteId: row.site_id, siteName: row.site_name ?? null, rackId: row.rack_id, rackName: row.rack_name ?? null,
     vlanId: row.vlan_id, vlanName: row.vlan_name ?? null, rackUnit: row.rack_unit,
-    rackHeightU: row.rack_height_u, powerDrawWatts: row.power_draw_watts,
+    rackHeightU: row.rack_height_u, powerDrawWatts: row.power_draw_watts, rackItem: Number(row.rack_item) === 1,
     ports: parseJsonList(row.ports_json), services: parseJsonList(row.services_json),
     notes: row.notes, source: row.source, agentId: row.agent_id, agentName: row.agent_name ?? null,
     observedByAgent: Boolean(row.first_seen_at), observedIp: row.observed_ip,
@@ -311,7 +313,7 @@ function listEntity(db: PatchnestDatabase, entity: Entity, query: JsonObject,
   return { items: rows.map(mapper), total };
 }
 
-type FieldKind = 'string' | 'nullableString' | 'int' | 'nullableInt' | 'date' | 'nullableDate';
+type FieldKind = 'string' | 'nullableString' | 'int' | 'nullableInt' | 'boolean' | 'date' | 'nullableDate';
 interface Field { key: string; column: string; kind: FieldKind; required?: boolean; max?: number; min?: number; }
 const fields: Record<Entity, Field[]> = {
   racks: [
@@ -342,6 +344,7 @@ const fields: Record<Entity, Field[]> = {
     { key: 'rackUnit', column: 'rack_unit', kind: 'nullableInt', min: 1, max: 64 },
     { key: 'rackHeightU', column: 'rack_height_u', kind: 'int', min: 1, max: 64 },
     { key: 'powerDrawWatts', column: 'power_draw_watts', kind: 'int', min: 0, max: 1_000_000 },
+    { key: 'rackItem', column: 'rack_item', kind: 'boolean' },
     { key: 'notes', column: 'notes', kind: 'string', max: 10_000 },
   ],
   cables: [
@@ -392,6 +395,9 @@ function parseFields(entity: Entity, body: JsonObject, create: boolean): Record<
       result[field.column] = nullableString(value, field.key, field.max);
     } else if (field.kind === 'int' || field.kind === 'nullableInt') {
       result[field.column] = field.kind === 'nullableInt' && value === null ? null : integerValue(value, field.key, field.min ?? 0, field.max ?? 1_000_000);
+    } else if (field.kind === 'boolean') {
+      if (typeof value !== 'boolean') fail(`${field.key} must be true or false`);
+      result[field.column] = value ? 1 : 0;
     } else {
       result[field.column] = optionalDate(value, field.key);
       if (field.kind === 'date' && result[field.column] === null) fail(`${field.key} cannot be empty`);
@@ -587,7 +593,7 @@ function summary(db: PatchnestDatabase, tenantId: string, siteId: string | null)
   const args: Scalar[] = siteId ? [tenantId, siteId] : [tenantId];
   const devices = all(db, `SELECT d.status, d.agent_id, d.last_seen_at, d.source,
     a.last_seen_at AS agent_last_seen_at, a.device_freshness_ms, a.device_freshness_capped
-    FROM devices d LEFT JOIN agents a ON a.id = d.agent_id WHERE ${scope('d')}`, ...args);
+    FROM devices d LEFT JOIN agents a ON a.id = d.agent_id WHERE ${scope('d')} AND d.rack_item = 0`, ...args);
   const online = devices.filter((d) => effectiveDeviceStatus(d) === 'online').length;
   const offline = devices.filter((d) => effectiveDeviceStatus(d) === 'offline').length;
   const agents = all(db, `SELECT last_seen_at FROM agents a WHERE ${scope('a')}`, ...args);
@@ -644,7 +650,8 @@ function registerCrud(app: FastifyInstance, db: PatchnestDatabase, entity: Entit
 function serveBuiltWeb(app: FastifyInstance, webDist: string): void {
   const root = resolve(webDist);
   if (!existsSync(join(root, 'index.html'))) return;
-  const publicFiles = new Set(['index.html', 'app.js', 'core.css', 'styles.css', 'cable-map.js', 'cable-map.css', 'observed-map.js', 'favicon.svg',
+  const publicFiles = new Set(['index.html', 'app.js', 'core.css', 'styles.css', 'cable-map.js', 'cable-map.css', 'observed-map.js',
+    'topology-map.js', 'topology-map.css', 'topology-pdf.js', 'favicon.svg',
     'vendor/simplewebauthn-browser.js', 'vendor/simplewebauthn-LICENSE.md']);
   const mimes: Record<string, string> = {
     '.html': 'text/html; charset=utf-8', '.js': 'application/javascript; charset=utf-8',
@@ -1004,6 +1011,34 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     if (typeof siteId === 'string') tenancy.site(tenant.id, siteId);
     reply.header('Cache-Control', 'no-store');
     return listObservedTopology(db, tenant.id, siteId as string | undefined);
+  });
+  const layoutScope = (tenantId: string, siteId: unknown): string => {
+    if (siteId === undefined || siteId === null || siteId === '' || siteId === ALL_SITES_SCOPE) return ALL_SITES_SCOPE;
+    return tenancy.site(tenantId, stringValue(siteId, 'siteId', 100)).id;
+  };
+  const requireWorkspaceWrite = (tenant: TenantSelection): void => {
+    if (tenant.role !== 'member' && tenant.role !== 'owner') fail('Workspace write access is required', 403);
+  };
+  app.get('/api/topology/layout', async (request, reply) => {
+    const tenant = await tenancy.select(request);
+    const scope = layoutScope(tenant.id, (request.query as JsonObject).siteId);
+    reply.header('Cache-Control', 'no-store');
+    return readTopologyLayout(db, tenant.id, scope);
+  });
+  app.put('/api/topology/layout', async (request) => {
+    const tenant = await tenancy.select(request);
+    requireWorkspaceWrite(tenant);
+    const input = bodyObject(request.body);
+    for (const key of Object.keys(input)) if (!['siteId', 'positions'].includes(key)) fail(`Unknown field: ${key}`);
+    const scope = layoutScope(tenant.id, input.siteId);
+    saveTopologyPositions(db, tenant.id, scope, parseTopologyPositions(input.positions), now());
+    return readTopologyLayout(db, tenant.id, scope);
+  });
+  app.delete('/api/topology/layout', async (request, reply) => {
+    const tenant = await tenancy.select(request);
+    requireWorkspaceWrite(tenant);
+    clearTopologyLayout(db, tenant.id, layoutScope(tenant.id, (request.query as JsonObject).siteId));
+    reply.code(204).send();
   });
   app.delete('/api/agents/:id', async (request, reply) => {
     const tenant = await tenancy.select(request);

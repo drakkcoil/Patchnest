@@ -61,6 +61,22 @@ test('observed connection map stays within the selected tenant and site', async 
     assert.deepEqual(secondA.json().switches.map((item: { systemName: string }) => item.systemName), ['a-second-switch']);
     assert.deepEqual(allB.json().switches.map((item: { systemName: string }) => item.systemName), ['b-switch']);
     assert.equal((await observed(b.tenant.id, a.site.id)).statusCode, 404);
+
+    const deviceA = (await app.inject({ method: 'POST', url: '/api/devices', headers: adminHeaders(a.tenant.id),
+      payload: { name: 'a-host', siteId: a.site.id } })).json();
+    const deviceB = (await app.inject({ method: 'POST', url: '/api/devices', headers: adminHeaders(b.tenant.id),
+      payload: { name: 'b-host' } })).json();
+    const saveLayout = (tenantId: string, payload: Record<string, unknown>) => app.inject({ method: 'PUT',
+      url: '/api/topology/layout', headers: adminHeaders(tenantId), payload });
+    const crossTenant = await saveLayout(a.tenant.id, { positions: [
+      { deviceId: deviceA.id, x: 10, y: 20 }, { deviceId: deviceB.id, x: 30, y: 40 }] });
+    assert.equal(crossTenant.statusCode, 200, crossTenant.body);
+    assert.deepEqual(crossTenant.json().positions, [{ deviceId: deviceA.id, x: 10, y: 20 }]);
+    const wrongSite = await saveLayout(a.tenant.id, { siteId: a2.site.id, positions: [{ deviceId: deviceA.id, x: 1, y: 2 }] });
+    assert.deepEqual(wrongSite.json().positions, []);
+    assert.equal((await saveLayout(b.tenant.id, { siteId: a.site.id, positions: [] })).statusCode, 404);
+    const layoutB = await app.inject({ method: 'GET', url: '/api/topology/layout', headers: adminHeaders(b.tenant.id) });
+    assert.deepEqual(layoutB.json().positions, []);
   } finally {
     await app.close();
     db.close();

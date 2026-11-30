@@ -202,6 +202,8 @@ Agents can include a `switches` array of SNMP observations. Each record contains
 
 `GET /api/topology/observed` returns a tenant-scoped, site-filterable `{ switches, links, total, linkTotal, truncated }` view for the Cables page. `?siteId=<id>` restricts it to one site. `switches` contains lightweight identity summaries; `links` contains normalized port-to-neighbor evidence. LLDP/CDP links have `confidence: "neighbor"`. A forwarding-table link is emitted only for a uniquely resolved endpoint on a port and has `confidence: "possible"`; a learned MAC does not establish a direct physical cable. Reciprocal reports are deduplicated, stale observations are flagged, and the response is capped at 2,000 links. This endpoint never creates or changes documented cable records. Neighbor links with both ports are saved when an observation is accepted. The Cables page can still prefill a cable for a link that was not saved.
 
+`GET /api/topology/layout` returns `{ scope, positions, updatedAt }` for the Topology page. `scope` is `all` or the site ID passed as `?siteId=<id>`, so each site view keeps its own arrangement. `PUT /api/topology/layout` with `{ siteId?, positions: [{ deviceId, x, y }] }` saves positions. Coordinates are integers from 0 to 50,000, and up to 5,000 positions are accepted per request. Positions are merged into the saved layout. Devices outside the tenant or site are ignored. `DELETE /api/topology/layout?siteId=<id>` clears a view so it is arranged automatically again. Saving or clearing requires workspace write access. Deleting a device removes its saved positions.
+
 ## Demo data
 
 ```sh

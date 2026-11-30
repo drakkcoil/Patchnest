@@ -100,7 +100,7 @@
 .cable-map-node > small { display: block; overflow: hidden; margin-top: 2px; color: #98b0ad; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .cable-map-node-ports { display: flex; gap: 4px; overflow: hidden; margin-top: 8px; }
 .cable-map-node-ports span { max-width: 74px; overflow: hidden; padding: 2px 5px; border: 1px solid #4b6964; border-radius: 4px; color: #bad2cb; background: #1c3538; font-size: 9px; font-family: ui-monospace, monospace; text-overflow: ellipsis; white-space: nowrap; }
-.cable-map-node-ports .no-port { color: #779491; }
+.cable-map-node-ports .no-port { max-width: none; color: #779491; }
 .cable-map-bottom { display: grid; grid-template-columns: minmax(0, 1fr) minmax(310px, .95fr); gap: 15px; padding: 19px 22px 12px; }
 .cable-map-index, .cable-map-detail { min-width: 0; border: 1px solid #39524e; border-radius: 13px; background: #172a2c; }
 .cable-map-index { padding: 15px; }

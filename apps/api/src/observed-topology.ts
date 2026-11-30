@@ -113,7 +113,7 @@ export function listObservedTopology(db: PatchnestDatabase, tenantId: string, si
   }
   const rows = [...latestBySiteIp.values()];
   const deviceRows = db.prepare(`SELECT id,site_id,name,name_override,ip,observed_ip,mac,observed_mac,hostname,observed_hostname
-    FROM devices WHERE tenant_id = ? AND source != 'demo'${siteId ? ' AND site_id = ?' : ''}`)
+    FROM devices WHERE tenant_id = ? AND source != 'demo' AND rack_item = 0${siteId ? ' AND site_id = ?' : ''}`)
     .all(...args) as Row[];
   const devices: Device[] = deviceRows.map((row) => ({
     id: String(row.id), siteId: String(row.site_id), name: String(row.name_override || row.name || ''),

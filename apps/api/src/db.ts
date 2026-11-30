@@ -73,6 +73,7 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
       rack_unit INTEGER,
       rack_height_u INTEGER NOT NULL DEFAULT 1 CHECK (rack_height_u BETWEEN 1 AND 64),
       power_draw_watts INTEGER NOT NULL DEFAULT 0 CHECK (power_draw_watts >= 0),
+      rack_item INTEGER NOT NULL DEFAULT 0 CHECK (rack_item IN (0, 1)),
       ports_json TEXT NOT NULL DEFAULT '[]',
       services_json TEXT NOT NULL DEFAULT '[]',
       notes TEXT NOT NULL DEFAULT '',
@@ -114,6 +115,16 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
       created_at TEXT NOT NULL,
       PRIMARY KEY (tenant_id, site_id, device_a_id, port_a, device_b_id, port_b)
     );
+    CREATE TABLE IF NOT EXISTS topology_positions (
+      tenant_id TEXT NOT NULL,
+      scope TEXT NOT NULL,
+      device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+      x INTEGER NOT NULL,
+      y INTEGER NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (tenant_id, scope, device_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_topology_positions_device ON topology_positions(device_id);
     CREATE TABLE IF NOT EXISTS vlans (
       id TEXT PRIMARY KEY,
       number INTEGER NOT NULL CHECK (number BETWEEN 1 AND 4094),
@@ -313,6 +324,14 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
     if (!deviceColumns.some((existing) => existing.name === column)) {
       db.exec(`ALTER TABLE devices ADD COLUMN ${column} TEXT NOT NULL DEFAULT ''`);
     }
+  }
+  if (!deviceColumns.some((column) => column.name === 'rack_item')) {
+    db.exec('ALTER TABLE devices ADD COLUMN rack_item INTEGER NOT NULL DEFAULT 0 CHECK (rack_item IN (0, 1))');
+    // Items placed from the rack equipment catalog before the flag existed.
+    db.exec(`UPDATE devices SET rack_item = 1 WHERE source IN ('manual', 'demo') AND ip = '' AND mac = ''
+      AND agent_id IS NULL AND first_seen_at IS NULL AND (LOWER(type) IN ('cable manager', 'brush panel', 'blanking panel',
+        'rack shelf', 'patch panel', 'rackmount pdu', 'fan panel', 'rack drawer', 'rack accessory')
+        OR (LOWER(type) = 'ups' AND name = 'Rackmount UPS') OR (LOWER(type) = 'kvm console' AND name = 'Rack KVM console'))`);
   }
   const runColumns = db.prepare('PRAGMA table_info(agent_runs)').all() as Array<{ name: string }>;
   if (!runColumns.some((column) => column.name === 'switch_count')) {
