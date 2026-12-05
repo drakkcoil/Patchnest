@@ -62,12 +62,29 @@
 .backup-device-main strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
 .backup-device-main small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #91a9a3; font-size: 11px; }
 .backup-status { display: inline-flex; align-items: center; gap: 6px; border: 1px solid #365047; border-radius: 8px; padding: 6px 8px; color: #a8c2b2; background: #20332e; font-size: 10px; font-weight: 750; white-space: nowrap; }
-.backup-status i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.backup-status i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .backup-status--green { border-color: #4f7959; background: #274a35; color: #b9ed9c; }
 .backup-status--amber { border-color: #8b6a3b; background: #483d2a; color: #ffcf89; }
 .backup-status--red { border-color: #835550; background: #49312e; color: #f5ada0; }
 .backup-status--blue { border-color: #3e6972; background: #24414a; color: #a2dbe1; }
 .backup-status--quiet { color: #9eb2ad; }
+.backup-status--collecting i { position: relative; }
+.backup-status--collecting i::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  opacity: .55;
+  animation: backup-collecting-pulse 1.55s ease-out infinite;
+}
+@keyframes backup-collecting-pulse {
+  0% { opacity: .9; transform: scale(.55); }
+  80%, 100% { opacity: 0; transform: scale(1.55); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .backup-status--collecting i::after { animation: none; }
+}
 .backup-device .backup-status { font-size: 9px; padding: 5px 7px; }
 .backup-device .backup-status i { width: 6px; height: 6px; }
 .backup-detail { padding: 25px; }
@@ -84,6 +101,7 @@
 .backup-detail-facts strong { color: #f1f9f2; font-size: 12px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .backup-detail-facts small { color: #819b94; font-size: 10px; white-space: nowrap; }
 .backup-detail-actions { display: flex; gap: 9px; flex-wrap: wrap; }
+.btn.backup-run--busy:disabled { opacity: 1; border-color: #3e6972; background: #24414a; color: #a2dbe1; }
 .backup-inline-tip { color: #859d98; display: flex; align-items: start; gap: 8px; font-size: 11px; margin: 17px 0 24px; line-height: 1.5; }
 .backup-inline-tip svg { flex: none; }
 .backup-inline-tip code { overflow-wrap: anywhere; color: #afc6b8; }

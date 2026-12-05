@@ -64,6 +64,42 @@ test('saved AOS-S paging errors offer an agent update only until the site agent 
   assert.doesNotMatch(updatedAgent, /data-page="agents">Open Agents/);
 });
 
+test('backup page animates active configuration reads and distinguishes queueing and SSH probes', () => {
+  const target = { id: 'target-aoss', agentId: 'agent-east', siteId: 'east',
+    ip: '10.1.2.4', driver: 'aruba_aoss', enabled: true, hostKeySha256: 'SHA256:pinned' };
+  const snapshot = { id: 'saved-snapshot', capturedAt: '2026-12-05T18:39:10Z', byteSize: 5000, changed: true };
+  const render = (changes, requestingTargetIds, filter = 'all') => renderConfigBackups({
+    backup: { targets: [{ ...target, ...changes }], snapshots: { [target.id]: [snapshot] },
+      requestingTargetIds, filter, selectedKey: 'agent-east:10.1.2.4' },
+    agents, sites, siteId: 'east', esc, svg, dateAgo: () => 'Just now', pageHeader,
+  });
+
+  const queued = render({ status: 'queued' });
+  assert.match(queued, /backup-status--blue"[^>]*><i aria-hidden="true"><\/i>Queued/);
+  assert.match(queued, /data-action="backup-run"[^>]*disabled>Waiting for agent/);
+  assert.doesNotMatch(queued, /backup-status--collecting/);
+
+  const collecting = render({ status: 'running' });
+  assert.equal(collecting.match(/backup-status--collecting/g)?.length, 2);
+  assert.match(collecting, /data-action="backup-run"[^>]*disabled>Collecting…/);
+  assert.match(collecting, /Last success<\/span><strong>Just now/);
+  assert.match(collecting, /1 saved version/);
+  assert.match(render({ status: 'running' }, undefined, 'attention'), /data-action="backup-run"[^>]*disabled>Collecting…/);
+
+  const checking = render({ status: 'running', hostKeySha256: '' });
+  assert.match(checking, /Checking SSH key/);
+  assert.doesNotMatch(checking, /backup-status--collecting/);
+
+  const finished = render({ status: 'healthy', lastSuccessAt: snapshot.capturedAt });
+  assert.match(finished, /backup-status--green"[^>]*><i aria-hidden="true"><\/i>Backed up/);
+  assert.match(finished, /data-action="backup-run" data-id="target-aoss">Back up now/);
+  assert.doesNotMatch(finished, /backup-status--collecting/);
+
+  const requesting = render({ status: 'healthy' }, new Set([target.id]));
+  assert.match(requesting, /data-action="backup-run"[^>]*disabled>Queuing…/);
+  assert.doesNotMatch(requesting, /backup-status--collecting/);
+});
+
 test('backup device list joins observed switches and configured targets by agent and IP', () => {
   const result = backupDevices({
     switches: [{ agentId: 'agent-east', siteId: 'east', ip: '10.1.2.4', systemName: 'CORE-1' }],

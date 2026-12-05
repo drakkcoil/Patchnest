@@ -5,7 +5,7 @@ import { applyTopologyZoom, beginTopologyDrag, beginTopologyPan, buildTopology, 
   renderTopologyMap, topologyCaption, topologyPositionsPayload } from "./topology-map.js";
 import { configuredTopologyScopes, filterTopologyData } from "./topology-filter.js";
 import { downloadTopologyPdf } from "./topology-pdf.js";
-import { backupDevices, backupDrivers, renderBackupModal, renderConfigBackups } from "./config-backups.js";
+import { backupDevices, backupDrivers, backupInProgress, renderBackupModal, renderConfigBackups } from "./config-backups.js";
 
 const API_BASE = window.PATCHNEST_API_BASE || "";
 const app = document.getElementById("app");
@@ -454,7 +454,8 @@ const demoData = () => {
 function emptyBackupData() {
   return { profiles: [], targets: [], switches: [], snapshots: {}, previews: {}, selectedKey: null,
     selectedSnapshotId: null, tab: "devices", search: "", filter: "all", loading: false,
-    historyLoading: false, error: null, forbidden: false };
+    historyLoading: false, error: null, forbidden: false, requestingTargetIds: new Set(),
+    loadRevision: 0, historyRevision: 0, statusRefreshPending: false, statusRefreshedAt: 0 };
 }
 const state = {
   page: "overview",
@@ -731,6 +732,9 @@ async function loadBackups() {
   const tenantId = state.selectedTenantId;
   const siteId = state.selectedSiteId;
   const backup = state.backupData;
+  const revision = ++backup.loadRevision;
+  const isCurrent = () => state.backupData === backup && state.selectedTenantId === tenantId &&
+    state.selectedSiteId === siteId && revision === backup.loadRevision;
   if (state.demo) {
     backup.switches = sampleAgentTopology().switches.map((device) => ({ ...device,
       agentId: "a1", siteId: "demo-main", displayName: device.systemName }));
@@ -748,61 +752,153 @@ async function loadBackups() {
       api("/api/config-backups"),
       api(`/api/topology/observed${siteQuery()}`),
     ]);
-    if (tenantId !== state.selectedTenantId || siteId !== state.selectedSiteId) return;
+    if (!isCurrent()) return;
     backup.profiles = summary.profiles || [];
     backup.targets = summary.targets || [];
     backup.switches = observed.switches || [];
     backup.forbidden = false;
+    backup.statusRefreshedAt = Date.now();
     const devices = backupDevices(backup, state.data.agents)
       .filter((device) => siteId === "all" || device.siteId === siteId);
-    if (!devices.some((device) => device.key === backup.selectedKey)) backup.selectedKey = devices[0]?.key || null;
+    if (!devices.some((device) => device.key === backup.selectedKey)) {
+      backup.selectedKey = devices[0]?.key || null;
+      backup.selectedSnapshotId = null;
+    }
     const selected = devices.find((device) => device.key === backup.selectedKey);
     if (selected?.target) void loadBackupHistory(selected.target.id);
   } catch (err) {
-    if (tenantId !== state.selectedTenantId || siteId !== state.selectedSiteId) return;
+    if (!isCurrent()) return;
     backup.forbidden = err.status === 403;
     backup.error = backup.forbidden ? null : err.message;
   } finally {
-    if (tenantId === state.selectedTenantId && siteId === state.selectedSiteId) {
+    if (isCurrent()) {
       backup.loading = false;
       if (state.page === "backups") render();
     }
   }
 }
-async function loadBackupHistory(targetId) {
+function backupStatusVisible() {
+  return state.page === "backups" && !state.demo && !state.loading && !state.needsAuth &&
+    !state.noWorkspaceAccess && !state.modal && !state.mobileOpen && !state.accountMenuOpen &&
+    document.visibilityState === "visible";
+}
+function renderBackupView() {
+  return renderConfigBackups({ backup: state.backupData, agents: state.data.agents,
+    sites: state.tenancy?.sites || [], siteId: state.selectedSiteId, esc, svg, dateAgo, pageHeader });
+}
+function renderBackupProgress() {
+  const view = document.getElementById("backup-view");
+  if (!view || !backupStatusVisible()) return;
+  const active = document.activeElement;
+  let focusSelector;
+  if (view.contains(active)) {
+    const attribute = ["id", "data-backup-device", "data-backup-snapshot", "data-action"]
+      .find((name) => active.hasAttribute(name));
+    if (attribute) {
+      focusSelector = `[${attribute}="${CSS.escape(active.getAttribute(attribute))}"]`;
+      for (const name of ["data-id", "data-key", "data-tab", "data-filter"]) {
+        if (active.hasAttribute(name)) focusSelector += `[${name}="${CSS.escape(active.getAttribute(name))}"]`;
+      }
+    }
+  }
+  const selection = active?.id === "backup-search" ? [active.selectionStart, active.selectionEnd] : null;
+  const scroll = [".backup-device-rows", ".backup-code"].map((selector) => {
+    const area = view.querySelector(selector);
+    return [selector, area?.scrollTop || 0, area?.scrollLeft || 0];
+  });
+  const outerScroll = window.scrollY;
+  view.innerHTML = renderBackupView();
+  for (const [selector, top, left] of scroll) {
+    const area = view.querySelector(selector);
+    if (area) { area.scrollTop = top; area.scrollLeft = left; }
+  }
+  const control = focusSelector && view.querySelector(focusSelector);
+  if (control && !control.disabled) {
+    control.focus({ preventScroll: true });
+    if (selection) control.setSelectionRange(...selection);
+  }
+  if (window.scrollY !== outerScroll) window.scrollTo(0, outerScroll);
+}
+async function refreshBackupStatuses({ force = false } = {}) {
+  const backup = state.backupData;
+  if (!backupStatusVisible() || backup.loading || backup.forbidden || backup.statusRefreshPending ||
+      backup.requestingTargetIds.size) return;
+  const visibleTargets = () => backup.targets.filter((target) => state.selectedSiteId === "all" || target.siteId === state.selectedSiteId);
+  const previous = visibleTargets();
+  if (!force && !previous.some(backupInProgress) && Date.now() - backup.statusRefreshedAt < 15000) return;
+  const revision = backup.loadRevision;
+  const siteId = state.selectedSiteId;
+  const tenantId = state.selectedTenantId;
+  const isCurrent = () => state.backupData === backup && state.selectedSiteId === siteId &&
+    state.selectedTenantId === tenantId && backup.loadRevision === revision && backupStatusVisible();
+  backup.statusRefreshPending = true;
+  try {
+    const result = await api("/api/config-backups/targets", { signal: AbortSignal.timeout(10000) });
+    if (!isCurrent()) return;
+    backup.targets = result.targets || [];
+    const next = visibleTargets();
+    if (JSON.stringify(previous) === JSON.stringify(next)) return;
+    const selected = backupDevices(backup, state.data.agents).find((device) => device.key === backup.selectedKey);
+    const target = selected?.target;
+    const prior = previous.find((item) => item.id === target?.id);
+    if (target?.lastSuccessAt && (target.lastSuccessAt !== prior?.lastSuccessAt ||
+        target.snapshotCount !== prior?.snapshotCount)) {
+      void loadBackupHistory(target.id, { background: true });
+    }
+    renderBackupProgress();
+  } catch (err) {
+    if (isCurrent() && err.status === 403) {
+      backup.forbidden = true;
+      renderBackupProgress();
+    }
+  } finally {
+    backup.statusRefreshPending = false;
+    backup.statusRefreshedAt = Date.now();
+  }
+}
+async function loadBackupHistory(targetId, { background = false } = {}) {
   const tenantId = state.selectedTenantId;
   const backup = state.backupData;
   const selectedKey = backup.selectedKey;
-  backup.historyLoading = true;
-  if (state.page === "backups") render();
+  const revision = ++backup.historyRevision;
+  const isCurrent = () => tenantId === state.selectedTenantId && state.backupData === backup &&
+    backup.selectedKey === selectedKey && backup.historyRevision === revision;
+  if (!background) {
+    backup.historyLoading = true;
+    if (state.page === "backups") render();
+  }
   try {
     const result = await api(`/api/config-backups/targets/${encodeURIComponent(targetId)}/snapshots`);
-    if (tenantId !== state.selectedTenantId || state.backupData !== backup) return;
+    if (!isCurrent()) return;
     backup.snapshots[targetId] = result.items || [];
-    if (backup.selectedKey !== selectedKey) return;
-    if (!backup.snapshots[targetId].some((snapshot) => snapshot.id === backup.selectedSnapshotId))
+    if (!backup.snapshots[targetId].some((snapshot) => snapshot.id === backup.selectedSnapshotId)) {
       backup.selectedSnapshotId = backup.snapshots[targetId][0]?.id || null;
-    if (backup.selectedSnapshotId) void loadBackupPreview(backup.selectedSnapshotId);
+    }
+    if (backup.selectedSnapshotId) void loadBackupPreview(backup.selectedSnapshotId, { background });
   } catch (err) {
-    backup.error = `Backup history: ${err.message}`;
+    if (isCurrent() && !background) backup.error = `Backup history: ${err.message}`;
   } finally {
-    if (tenantId === state.selectedTenantId && state.backupData === backup) {
+    if (isCurrent()) {
       backup.historyLoading = false;
-      if (state.page === "backups") render();
+      if (background) renderBackupProgress();
+      else if (state.page === "backups") render();
     }
   }
 }
-async function loadBackupPreview(snapshotId) {
+async function loadBackupPreview(snapshotId, { background = false } = {}) {
   const tenantId = state.selectedTenantId;
   const backup = state.backupData;
   if (backup.previews[snapshotId]) return;
   try {
     backup.previews[snapshotId] = await api(`/api/config-backups/snapshots/${encodeURIComponent(snapshotId)}`);
   } catch (err) {
-    if (tenantId === state.selectedTenantId && state.backupData === backup)
+    if (tenantId === state.selectedTenantId && state.backupData === backup && backup.selectedSnapshotId === snapshotId)
       backup.error = `Configuration preview: ${err.message}`;
   } finally {
-    if (tenantId === state.selectedTenantId && state.backupData === backup && state.page === "backups") render();
+    if (tenantId === state.selectedTenantId && state.backupData === backup && backup.selectedSnapshotId === snapshotId) {
+      if (background) renderBackupProgress();
+      else if (state.page === "backups") render();
+    }
   }
 }
 async function downloadBackupRaw(snapshotId) {
@@ -1149,8 +1245,7 @@ function renderPage() {
     case "agents":
       return renderAgents();
     case "backups":
-      return renderConfigBackups({ backup: state.backupData, agents: state.data.agents,
-        sites: state.tenancy?.sites || [], siteId: state.selectedSiteId, esc, svg, dateAgo, pageHeader });
+      return `<div id="backup-view">${renderBackupView()}</div>`;
     case "sites":
       return renderSites();
     case "settings":
@@ -3340,12 +3435,28 @@ document.addEventListener("click", async (event) => {
   }
   if (action === "backup-run") {
     if (state.demo) { notify("Connect Patchnest to collect a live switch configuration.", true); return; }
-    actionEl.disabled = true;
+    const backup = state.backupData;
+    const targetId = actionEl.dataset.id;
+    const target = backup.targets.find((item) => item.id === targetId);
+    if (!target || backupInProgress(target) || backup.requestingTargetIds.has(targetId)) return;
+    const device = backupDevices(backup, state.data.agents).find((item) => item.target?.id === targetId);
+    if (device && device.key !== backup.selectedKey) {
+      backup.selectedKey = device.key;
+      backup.selectedSnapshotId = null;
+    }
+    backup.requestingTargetIds.add(targetId);
+    renderBackupProgress();
     try {
-      await api(`/api/config-backups/targets/${encodeURIComponent(actionEl.dataset.id)}/run`, { method: "POST" });
-      notify("Backup job queued for the site agent.");
+      const result = await api(`/api/config-backups/targets/${encodeURIComponent(targetId)}/run`, { method: "POST" });
+      if (state.backupData !== backup) return;
+      notify(result.alreadyQueued ? "A backup job is already queued or running." : "Backup job queued for the site agent.");
       await loadBackups();
-    } catch (err) { notify(err.message, true); actionEl.disabled = false; }
+    } catch (err) {
+      if (state.backupData === backup) notify(err.message, true);
+    } finally {
+      backup.requestingTargetIds.delete(targetId);
+      if (state.backupData === backup) renderBackupProgress();
+    }
     return;
   }
   if (action === "backup-approve-key") {
@@ -4795,6 +4906,8 @@ document.addEventListener("focusout", (event) => {
   if (healthTipTarget(event)) hideHealthTip();
 });
 window.addEventListener("scroll", hideHealthTip, { passive: true, capture: true });
+setInterval(() => { void refreshBackupStatuses(); }, 3000);
+document.addEventListener("visibilitychange", () => { void refreshBackupStatuses({ force: true }); });
 setInterval(() => {
   if (state.page !== "health" || state.demo || state.loading || state.needsAuth || state.modal || state.mobileOpen) return;
   if (document.visibilityState !== "visible") return;

@@ -83,6 +83,15 @@ function unsupportedHint(device) {
   if (/nexus|nx.os/.test(identity)) return "Cisco Nexus / NX-OS does not have a tested backup adapter yet.";
   return "Platform not identified. Backups support Cisco IOS/IOS XE, Aruba AOS-S, and Aruba AOS-CX.";
 }
+
+function backupRunning(target) {
+  return target?.status === "running" || target?.status === "leased";
+}
+
+export function backupInProgress(target) {
+  return target?.status === "queued" || backupRunning(target);
+}
+
 function badge(device) {
   const target = device.target;
   if (!target) return { label: "Not configured", tone: "quiet" };
@@ -92,13 +101,16 @@ function badge(device) {
   if (target.candidateHostKeySha256 && target.candidateHostKeySha256 !== target.hostKeySha256) return { label: "Verify host key", tone: "amber" };
   if (target.status === "pending_host_key") return { label: "Verify host key", tone: "amber" };
   if (["failed", "error"].includes(target.status)) return { label: "Needs attention", tone: "red" };
-  if (["queued", "running", "leased"].includes(target.status)) return { label: "Collecting", tone: "blue" };
+  if (target.status === "queued") return { label: "Queued", tone: "blue" };
+  if (backupRunning(target)) return target.hostKeySha256 ? { label: "Collecting", tone: "blue", collecting: true }
+    : { label: "Checking SSH key", tone: "blue" };
   if (target.lastSuccessAt) return { label: "Backed up", tone: "green" };
   return { label: "Awaiting backup", tone: "blue" };
 }
-function statusTag(device, esc) {
+function statusTag(device, esc, announce = false) {
   const value = badge(device);
-  return `<span class="backup-status backup-status--${value.tone}"><i></i>${esc(value.label)}</span>`;
+  const motionClass = value.collecting ? " backup-status--collecting" : "";
+  return `<span class="backup-status backup-status--${value.tone}${motionClass}"${announce ? ' role="status"' : ""}><i aria-hidden="true"></i>${esc(value.label)}</span>`;
 }
 function place(siteId, sites) { return sites.find((site) => site.id === siteId)?.name || "Site"; }
 function agentAtLeast(agent, required) {
@@ -116,7 +128,8 @@ function failureStage(code) {
   if (["command_failed", "command_rejected", "config_confirmation_required", "config_header_missing"].includes(code)) return "running-config command";
   if (code === "paging_prompt_timeout") return "paging setup";
   if (["pager_stalled", "config_prompt_timeout", "prompt_timeout", "connection_closed", "incomplete_output", "invalid_output", "output_too_large"].includes(code)) return "configuration read";
-  if (["connection_failed", "ssh_connect_failed", "timeout"].includes(code)) return "SSH connection";
+  if (["connection_failed", "ssh_connect_failed"].includes(code)) return "SSH connection";
+  if (code === "timeout") return "backup completion";
   if (["scope_denied", "out_of_scope", "policy_unavailable"].includes(code)) return "agent network scope";
   return "backup capture";
 }
@@ -139,8 +152,10 @@ export function renderConfigBackups({ backup, agents, sites, siteId, esc, svg, d
   const query = (backup.search || "").trim().toLowerCase();
   const filtered = all.filter((device) => {
     const status = badge(device);
-    if (backup.filter === "attention" && status.tone !== "red" && status.tone !== "amber") return false;
-    if (backup.filter === "protected" && status.label !== "Backed up") return false;
+    const selectedInProgress = device.key === backup.selectedKey && backupInProgress(device.target);
+    if (backup.filter === "attention" && status.tone !== "red" && status.tone !== "amber" && !selectedInProgress) return false;
+    if (backup.filter === "protected" && status.label !== "Backed up" &&
+        !(device.target?.lastSuccessAt && backupInProgress(device.target))) return false;
     if (backup.filter === "unconfigured" && device.target) return false;
     return !query || [nameOf(device), device.ip, device.vendor, device.model, place(device.siteId, sites)]
       .some((value) => String(value || "").toLowerCase().includes(query));
@@ -193,7 +208,7 @@ function renderSelected({ backup, device, agents, sites, esc, svg, dateAgo }) {
   const requiredVersion = (target?.driver || suggestBackupDriver(device)) === "aruba_aoscx" ? "0.6.1" : "0.6.0";
   const needsUpdate = !agentMissing && !agentAtLeast(agent, requiredVersion);
   const versionNotice = agentMissing ? `<div class="backup-notice backup-notice--update"><span>${svg("agent", 19)}</span><div><strong>Assign a replacement site agent</strong><p>The previous agent was removed. Choose another agent at this site in Settings to resume backups without losing the saved history.</p></div></div>` : needsUpdate ? `<div class="backup-notice backup-notice--update"><span>${svg("agent", 19)}</span><div><strong>Update this site agent to v${requiredVersion}</strong><p>${agent?.version ? `It reports v${esc(String(agent.version).replace(/^v/, ""))}.` : "Its version is not reported yet."} ${requiredVersion === "0.6.1" ? "Aruba AOS-CX backup needs the newer adapter." : "Older agents cannot collect configuration backups."} Update it from the Agents page, then return here.</p></div><button class="btn small quiet" data-page="agents">Open agents</button></div>` : "";
-  const identity = `<div class="backup-selected-head"><div class="backup-selected-icon">${svg("switch", 26)}</div><div><p class="eyebrow">${esc(place(device.siteId, sites))} · ${esc(agent?.name || (agentMissing ? "No agent assigned" : "Site agent"))}</p><h2>${esc(nameOf(device))}</h2><span>${esc(device.ip)}${device.model ? ` · ${esc(device.model)}` : ""}</span></div>${statusTag(device, esc)}</div>`;
+  const identity = `<div class="backup-selected-head"><div class="backup-selected-icon">${svg("switch", 26)}</div><div><p class="eyebrow">${esc(place(device.siteId, sites))} · ${esc(agent?.name || (agentMissing ? "No agent assigned" : "Site agent"))}</p><h2>${esc(nameOf(device))}</h2><span>${esc(device.ip)}${device.model ? ` · ${esc(device.model)}` : ""}</span></div>${statusTag(device, esc, true)}</div>`;
   if (!target) return `<section class="panel backup-detail">${identity}${versionNotice}<div class="backup-unconfigured"><span>${svg("lock", 26)}</span><h3>Ready for a first backup.</h3><p>Choose a supported switch OS and a site access profile. The first run only checks the SSH host key; you approve it before credentials are used.</p>${suggestBackupDriver(device) ? `<div class="backup-suggestion">Suggested platform <strong>${esc(driverName(suggestBackupDriver(device)))}</strong></div>` : `<div class="backup-suggestion backup-suggestion--manual">${esc(unsupportedHint(device))} Choose a driver only if it matches this switch.</div>`}<button class="btn primary" data-action="backup-configure-device" data-key="${esc(device.key)}">${svg("plus", 16)}Enable backups</button></div></section>`;
   const unsupportedAdapter = !backupDrivers.some((item) => item.id === target.driver);
   const unsupportedNotice = unsupportedAdapter ? `<div class="backup-notice backup-notice--key"><span>${svg("info", 19)}</span><div><strong>Adapter not available in this release</strong><p>This target uses ${esc(target.driver)}. Select a supported switch OS in Settings, or wait for a compatible agent release.</p></div></div>` : "";
@@ -210,11 +225,28 @@ function renderSelected({ backup, device, agents, sites, esc, svg, dateAgo }) {
   }
   const error = errorMessage && target.status === "failed" ? `<div class="backup-notice backup-notice--error"><span>${svg("info", 19)}</span><div><strong>Backup failed during ${esc(failureStage(target.lastErrorCode))}</strong><p>${esc(errorMessage)}</p>${target.lastAttemptAt ? `<small>Attempted ${esc(new Date(target.lastAttemptAt).toLocaleString())}</small>` : ""}</div>${needsPagingFix ? `<button type="button" class="btn small quiet" data-page="agents">Open Agents</button>` : ""}</div>` : "";
   const snapshots = backup.snapshots?.[target.id] || [];
+  // History can arrive before the next status response after a successful run.
+  const lastSuccess = target.lastSuccessAt || snapshots[0]?.capturedAt;
+  const requesting = backup.requestingTargetIds?.has(target.id);
+  const busy = requesting || backupInProgress(target);
+  let runLabel = target.hostKeySha256 ? "Back up now" : "Check SSH identity";
+  if (target.status === "queued") runLabel = "Waiting for agent";
+  else if (backupRunning(target)) runLabel = target.hostKeySha256 ? "Collecting…" : "Checking SSH key…";
+  else if (requesting) runLabel = "Queuing…";
+  const runDisabled = busy || !target.enabled || agentMissing || needsUpdate || unsupportedAdapter ||
+    Boolean(candidate && candidate !== target.hostKeySha256);
+  const runAction = `<button type="button" class="btn ${busy ? "backup-run--busy" : "primary"}" data-action="backup-run" data-id="${esc(target.id)}"${runDisabled ? " disabled" : ""}>${svg(target.status === "queued" ? "clock" : "activity", 16)}${runLabel}</button>`;
   const selected = snapshots.find((snapshot) => snapshot.id === backup.selectedSnapshotId) || snapshots[0];
   const preview = selected ? backup.previews?.[selected.id] : null;
   const history = `<div class="backup-history"><div class="backup-section-head"><div><p class="eyebrow">VERSION HISTORY</p><h3>${snapshots.length ? `${snapshots.length} saved ${snapshots.length === 1 ? "version" : "versions"}` : "No versions yet"}</h3></div>${backup.historyLoading ? `<span class="backup-tiny-loader">Loading…</span>` : ""}</div>${snapshots.length ? `<div class="backup-history-list">${snapshots.map((snapshot, index) => `<button class="backup-history-item ${selected?.id === snapshot.id ? "active" : ""}" data-backup-snapshot="${esc(snapshot.id)}"><span class="backup-history-point"></span><span><strong>${index === 0 ? "Latest capture" : `Version ${snapshots.length - index}`}</strong><small>${esc(new Date(snapshot.capturedAt).toLocaleString())} · ${Math.round((snapshot.byteSize || 0) / 1024)} KB</small></span><em class="${snapshot.changed ? "changed" : ""}">${snapshot.changed ? "Changed" : "Verified"}</em></button>`).join("")}</div>` : `<div class="backup-history-empty">${svg("clock", 20)}<p>Run a backup to start this switch's configuration history.</p></div>`}</div>`;
   const previewPanel = selected ? `<div class="backup-preview"><div class="backup-section-head"><div><p class="eyebrow">${preview?.diff ? "CHANGE REVIEW" : "MASKED PREVIEW"}</p><h3>${preview?.diff ? "Compared with previous version" : "Running configuration"}</h3></div><button class="btn small quiet" data-action="backup-download-raw" data-id="${esc(selected.id)}">${svg("download", 14)}Download original</button></div>${preview ? `<div class="backup-code-summary"><span>${svg("lock", 15)} Best-effort masking · treat this preview as sensitive</span><span>${rowCount(preview.diff || preview.redactedContent)} lines</span></div><div class="backup-code" role="region" aria-label="Redacted configuration ${preview.diff ? "difference" : "preview"}" tabindex="0">${renderLines(preview.diff || preview.redactedContent, esc, preview.diff ? "diff" : "content")}</div>` : `<div class="backup-preview-loading">${svg("activity", 18)}Loading a masked preview…</div>`}</div>` : "";
-  return `<section class="panel backup-detail">${identity}<div class="backup-detail-divider"></div><div class="backup-detail-facts"><div><span>Switch OS</span><strong>${esc(driverName(target.driver))}</strong></div><div><span>Access profile</span><strong>${esc(profile?.name || "Missing profile")}</strong><small>Credentials only; OS set separately</small></div><div><span>Last success</span><strong>${esc(compactTime(target.lastSuccessAt, dateAgo))}</strong>${target.lastSuccessAt ? `<small>${esc(new Date(target.lastSuccessAt).toLocaleString())}</small>` : ""}</div><div><span>Checks every</span><strong>${esc(target.intervalMinutes || 1440)} min</strong></div></div>${versionNotice}${unsupportedNotice}${keyNotice}${error}<div class="backup-detail-actions"><button class="btn primary" data-action="backup-run" data-id="${esc(target.id)}" ${!target.enabled || agentMissing || needsUpdate || unsupportedAdapter || Boolean(candidate && candidate !== target.hostKeySha256) ? "disabled" : ""}>${svg("activity", 16)}${!target.hostKeySha256 ? "Check SSH identity" : "Back up now"}</button><button class="btn quiet" data-action="backup-edit-device" data-key="${esc(device.key)}">${svg("settings", 16)}Settings</button></div><div class="backup-inline-tip">${svg("info", 15)}${target.hostKeySha256 ? `Pinned SSH fingerprint: <code>${esc(target.hostKeySha256)}</code>` : "First capture checks the SSH identity before sending credentials."}</div>${history}${previewPanel}</section>`;
+  return `<section class="panel backup-detail">
+    ${identity}<div class="backup-detail-divider"></div>
+    <div class="backup-detail-facts"><div><span>Switch OS</span><strong>${esc(driverName(target.driver))}</strong></div><div><span>Access profile</span><strong>${esc(profile?.name || "Missing profile")}</strong><small>Credentials only; OS set separately</small></div><div><span>Last success</span><strong>${esc(compactTime(lastSuccess, dateAgo))}</strong>${lastSuccess ? `<small>${esc(new Date(lastSuccess).toLocaleString())}</small>` : ""}</div><div><span>Checks every</span><strong>${esc(target.intervalMinutes || 1440)} min</strong></div></div>
+    ${versionNotice}${unsupportedNotice}${keyNotice}${error}
+    <div class="backup-detail-actions">${runAction}<button type="button" class="btn quiet" data-action="backup-edit-device" data-key="${esc(device.key)}">${svg("settings", 16)}Settings</button></div>
+    <div class="backup-inline-tip">${svg("info", 15)}${target.hostKeySha256 ? `Pinned SSH fingerprint: <code>${esc(target.hostKeySha256)}</code>` : "First capture checks the SSH identity before sending credentials."}</div>
+    ${history}${previewPanel}</section>`;
 }
 
 function renderBulkSetupModal({ modal, backup, agents, sites, siteId, esc, svg }) {

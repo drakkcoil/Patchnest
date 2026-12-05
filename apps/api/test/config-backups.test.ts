@@ -232,6 +232,21 @@ test('untrusted SSH host is probed without secrets, then approved before encrypt
   const jobUrl = '/api/agents/agent-one/config-backup/jobs?limit=1';
   const resultUrl = '/api/agents/agent-one/config-backup/jobs/';
   const agentHeaders = { authorization: 'Bearer token-one' };
+  const queueUrl = '/api/config-backups/targets/' + targetId + '/run';
+  const summariesUrl = '/api/config-backups/targets';
+  const readStatus = async () => {
+    const result = await app.inject({ method: 'GET', url: summariesUrl, headers: browserHeaders });
+    assert.equal(result.statusCode, 200, result.body);
+    assert.equal(result.headers['cache-control'], 'no-store');
+    assert.deepEqual(Object.keys(result.json()), ['targets']);
+    return result.json().targets[0];
+  };
+  assert.equal((await app.inject({ method: 'GET', url: summariesUrl, headers: agentHeaders })).statusCode, 401);
+  const queued = await app.inject({ method: 'POST', url: queueUrl, headers: browserHeaders });
+  assert.equal(queued.statusCode, 202, queued.body);
+  assert.equal((await readStatus()).status, 'queued');
+  const duplicate = await app.inject({ method: 'POST', url: queueUrl, headers: browserHeaders });
+  assert.equal(duplicate.json().jobId, queued.json().jobId);
   const first = await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders });
   assert.equal(first.statusCode, 200, first.body);
   const probe = first.json().jobs[0];
@@ -239,6 +254,9 @@ test('untrusted SSH host is probed without secrets, then approved before encrypt
   assert.equal(probe.hostKeySha256, '');
   assert.equal(probe.password, undefined);
   assert.equal(probe.enablePassword, undefined);
+  const checkingKey = await readStatus();
+  assert.equal(checkingKey.status, 'running');
+  assert.equal(checkingKey.hostKeySha256, '');
   assert.equal((await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs.length, 0);
   const fingerprint = 'SHA256:' + Buffer.alloc(32, 1).toString('base64').replace(/=+$/, '');
   const observed = await app.inject({ method: 'POST', url: resultUrl + probe.id + '/result',
@@ -261,6 +279,9 @@ test('untrusted SSH host is probed without secrets, then approved before encrypt
   assert.equal(job.password, ' ssh-password-value ');
   assert.equal(job.enablePassword, ' enable-secret-value ');
   assert.equal(job.hostKeySha256, fingerprint);
+  const collecting = await readStatus();
+  assert.equal(collecting.status, 'running');
+  assert.equal(collecting.hostKeySha256, fingerprint);
   const raw = 'hostname sw1\ninterface 1\npassword my-router-secret\n-----BEGIN CERTIFICATE-----\nQUJDREVGR0g=\n-----END CERTIFICATE-----\ninterface 2\n';
   const uploaded = await app.inject({ method: 'POST', url: resultUrl + job.id + '/result',
     headers: agentHeaders, payload: { status: 'success', observedHostKeySha256: fingerprint,
@@ -276,6 +297,10 @@ test('untrusted SSH host is probed without secrets, then approved before encrypt
   const snapshots = (await app.inject({ method: 'GET',
     url: '/api/config-backups/targets/' + targetId + '/snapshots', headers: browserHeaders })).json().items;
   assert.equal(snapshots.length, 1);
+  const completed = await readStatus();
+  assert.equal(completed.status, 'healthy');
+  assert.equal(completed.snapshotCount, 1);
+  assert.equal(completed.lastSuccessAt, snapshots[0].capturedAt);
   const preview = await app.inject({ method: 'GET', url: '/api/config-backups/snapshots/' + snapshots[0].id,
     headers: browserHeaders });
   assert.equal(preview.statusCode, 200);
@@ -489,6 +514,12 @@ test('expired agent leases are audited and cannot overwrite a later capture', as
   const first = (await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs[0];
   db.prepare('UPDATE config_backup_jobs SET lease_until = ? WHERE id = ?')
     .run('2000-01-01T00:00:00.000Z', first.id);
+  const polled = await app.inject({ method: 'GET', url: '/api/config-backups/targets', headers: browserHeaders });
+  assert.equal(polled.statusCode, 200, polled.body);
+  assert.equal(polled.json().targets[0].status, 'failed');
+  assert.equal(polled.json().targets[0].lastErrorCode, 'timeout');
+  assert.equal((db.prepare('SELECT state FROM config_backup_jobs WHERE id = ?').get(first.id) as
+    { state: string }).state, 'leased');
   assert.equal((await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs.length, 0);
   const expired = db.prepare('SELECT state,error_code FROM config_backup_jobs WHERE id = ?').get(first.id) as
     { state: string; error_code: string };
