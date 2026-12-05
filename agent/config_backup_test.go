@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -23,6 +24,11 @@ func startBackupTestSwitch(t *testing.T) (int, string, *atomic.Int32, *atomic.In
 type backupTestSwitchOptions struct {
 	prompt            string
 	configuration     string
+	loginBanner       bool
+	loginKey          *atomic.Int32
+	enablePromotes    bool
+	splitCRLF         bool
+	emptyCommands     *atomic.Int32
 	pagerMarker       string
 	pagerFirstPage    string
 	pagerSecondPage   string
@@ -109,22 +115,48 @@ func serveBackupTestSwitch(connection net.Conn, config *ssh.ServerConfig, noPage
 					continue
 				}
 				_ = request.Reply(true, nil)
-				_, _ = stream.Write([]byte(options.prompt))
 				reader := bufio.NewReader(stream)
+				prompt := options.prompt
+				if options.loginBanner {
+					_, _ = stream.Write([]byte("HP Aruba Switch\r\nPress any key to continue"))
+					continuation, err := reader.ReadByte()
+					if options.loginKey != nil {
+						options.loginKey.Store(int32(continuation))
+					}
+					if err != nil || continuation != '\r' {
+						return
+					}
+				}
+				_, _ = stream.Write([]byte(prompt))
+				skipLF := false
 				for {
-					line, err := reader.ReadString('\n')
+					line, err := readBackupTestCommand(reader, options.splitCRLF, &skipLF)
 					if err != nil {
 						return
 					}
+					if strings.TrimSpace(line) == "" {
+						if options.emptyCommands != nil {
+							options.emptyCommands.Add(1)
+						}
+						_, _ = stream.Write([]byte(prompt))
+						continue
+					}
 					switch strings.TrimSpace(line) {
 					case "terminal length 0":
-						_, _ = stream.Write([]byte("terminal length 0\r\n" + options.prompt))
+						_, _ = stream.Write([]byte("terminal length 0\r\n" + prompt))
 					case "no page":
 						noPageCommands.Add(1)
 						if options.rejectPaging {
-							_, _ = stream.Write([]byte("no page\r\n% Invalid input\r\n" + options.prompt))
+							_, _ = stream.Write([]byte("no page\r\n% Invalid input\r\n" + prompt))
 						} else {
-							_, _ = stream.Write([]byte("no page\r\n" + options.prompt))
+							_, _ = stream.Write([]byte("no page\r\n" + prompt))
+						}
+					case "enable":
+						if options.enablePromotes {
+							prompt = strings.TrimSuffix(prompt, ">") + "#"
+							_, _ = stream.Write([]byte("enable\r\n" + prompt))
+						} else {
+							_, _ = stream.Write([]byte("enable\r\n% Access denied\r\n" + prompt))
 						}
 					case "show running-config":
 						if options.closeDuringConfig {
@@ -132,7 +164,7 @@ func serveBackupTestSwitch(connection net.Conn, config *ssh.ServerConfig, noPage
 							return
 						}
 						if options.rejectConfig {
-							_, _ = stream.Write([]byte("show running-config\r\n% Invalid input\r\n" + options.prompt))
+							_, _ = stream.Write([]byte("show running-config\r\n% Invalid input\r\n" + prompt))
 							continue
 						}
 						if options.pagerMarker != "" {
@@ -141,16 +173,43 @@ func serveBackupTestSwitch(connection net.Conn, config *ssh.ServerConfig, noPage
 							if err != nil || continuation != ' ' {
 								return
 							}
-							_, _ = stream.Write([]byte("\r\n" + options.pagerSecondPage + "\r\n" + options.prompt))
+							_, _ = stream.Write([]byte("\r\n" + options.pagerSecondPage + "\r\n" + prompt))
 							continue
 						}
-						_, _ = stream.Write([]byte("show running-config\r\n" + options.configuration + "\r\n" + options.prompt))
+						_, _ = stream.Write([]byte("show running-config\r\n" + options.configuration + "\r\n" + prompt))
 					default:
-						_, _ = stream.Write([]byte("% Invalid input\r\n" + options.prompt))
+						_, _ = stream.Write([]byte("% Invalid input\r\n" + prompt))
 					}
 				}
 			}
 		}()
+	}
+}
+
+func readBackupTestCommand(reader *bufio.Reader, splitCRLF bool, skipLF *bool) (string, error) {
+	var command strings.Builder
+	for {
+		character, err := reader.ReadByte()
+		if err != nil {
+			return "", err
+		}
+		if *skipLF {
+			*skipLF = false
+			if character == '\n' {
+				continue
+			}
+		}
+		switch character {
+		case '\r':
+			if !splitCRLF {
+				*skipLF = true
+			}
+			return command.String(), nil
+		case '\n':
+			return command.String(), nil
+		default:
+			command.WriteByte(character)
+		}
 	}
 }
 
@@ -220,6 +279,22 @@ func TestConfigBackupCollectsPinnedArubaAOSSConfiguration(t *testing.T) {
 	}
 }
 
+func TestConfigBackupContinuesAOSSLoginBannerOnce(t *testing.T) {
+	var loginKey atomic.Int32
+	port, fingerprint, _, _ := startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{
+		loginBanner:   true,
+		loginKey:      &loginKey,
+		configuration: "Running configuration:\r\n; JL254A Configuration Editor;\r\nhostname SB-CORE-SW1\r\nvlan 1\r\n   name DEFAULT_VLAN",
+	})
+	job := configBackupJob{TargetIP: "127.0.0.1", Port: port, Driver: "aruba_aoss", Username: "backup", AuthType: "password", Password: "example-password", HostKeySHA256: fingerprint}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	content, _, failure := collectConfigBackup(ctx, job)
+	if failure != nil || !strings.Contains(string(content), "hostname SB-CORE-SW1") {
+		t.Fatalf("AOS-S login banner prevented capture: failure=%+v content=%q loginKey=%d", failure, content, loginKey.Load())
+	}
+}
+
 func TestConfigBackupAdvancesAOSSPagerWhenNoPageIsRejected(t *testing.T) {
 	port, fingerprint, _, noPageCommands := startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{
 		pagerMarker:  "-- MORE --",
@@ -250,8 +325,74 @@ func TestConfigBackupCollectsAOSCXOperatorConfiguration(t *testing.T) {
 	if failure != nil {
 		t.Fatalf("Aruba AOS-CX backup failed: %+v", failure)
 	}
-	if noPageCommands.Load() != 1 || !strings.Contains(string(content), "!Version AOS-CX") {
+	if noPageCommands.Load() != 0 || !strings.Contains(string(content), "!Version AOS-CX") {
 		t.Fatalf("AOS-CX operator backup missed configuration: count=%d content=%q", noPageCommands.Load(), content)
+	}
+}
+
+func TestConfigBackupPromotesAOSCXManagerWhenAuthorized(t *testing.T) {
+	port, fingerprint, _, noPageCommands := startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{
+		prompt:         "SB-SRV-SW3>",
+		enablePromotes: true,
+		configuration:  "Current configuration:\r\n!Version AOS-CX 10.16.1000\r\nhostname SB-SRV-SW3\r\ninterface 1/1/1\r\n    description Uplink",
+	})
+	job := configBackupJob{TargetIP: "127.0.0.1", Port: port, Driver: "aruba_aoscx", Username: "backup", AuthType: "password", Password: "example-password", HostKeySHA256: fingerprint}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	content, _, failure := collectConfigBackup(ctx, job)
+	if failure != nil || !strings.Contains(string(content), "hostname SB-SRV-SW3") || noPageCommands.Load() != 1 {
+		t.Fatalf("AOS-CX manager context capture failed: failure=%+v content=%q noPage=%d", failure, content, noPageCommands.Load())
+	}
+}
+
+func TestBackupConversationSendsOneTerminalEnter(t *testing.T) {
+	var output bytes.Buffer
+	conversation := &backupConversation{input: &output}
+	if err := conversation.send("show running-config"); err != nil {
+		t.Fatal(err)
+	}
+	if got := output.String(); got != "show running-config\r" {
+		t.Fatalf("interactive CLI received extra newline: %q", got)
+	}
+}
+
+func TestConfigBackupAvoidsExtraPTYEnterOnAOSCX(t *testing.T) {
+	var emptyCommands atomic.Int32
+	port, fingerprint, _, _ := startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{
+		prompt:        "SB-SRV-SW3#",
+		configuration: "Current configuration:\r\n!Version AOS-CX 10.17.1000\r\nhostname SB-SRV-SW3\r\ninterface 1/1/1\r\n    description Uplink",
+		splitCRLF:     true,
+		emptyCommands: &emptyCommands,
+	})
+	job := configBackupJob{TargetIP: "127.0.0.1", Port: port, Driver: "aruba_aoscx", Username: "backup", AuthType: "password", Password: "example-password", HostKeySHA256: fingerprint}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	content, _, failure := collectConfigBackup(ctx, job)
+	if failure != nil || !strings.Contains(string(content), "hostname SB-SRV-SW3") {
+		t.Fatalf("AOS-CX capture failed with a CR/LF-sensitive CLI: failure=%+v content=%q", failure, content)
+	}
+	if got := emptyCommands.Load(); got != 0 {
+		t.Fatalf("interactive shell executed %d extra empty commands", got)
+	}
+}
+
+func TestBackupConversationContinuesDocumentedLoginBannerOnlyOnce(t *testing.T) {
+	output, switchOutput := io.Pipe()
+	var input bytes.Buffer
+	conversation := newBackupConversation(output, &input)
+	defer conversation.close()
+	defer switchOutput.Close()
+	go func() {
+		_, _ = io.WriteString(switchOutput, "HP Aruba Switch\r\nPress any key to continue\r\nPress any key to continue\r\n")
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, _, _, err := conversation.readUntilLogin(ctx, true)
+	if failure := backupReadProblemAt(err, "login"); failure.code != "login_prompt_timeout" {
+		t.Fatalf("expected login timeout after single banner continuation, got %+v from %v", failure, err)
+	}
+	if got := input.String(); got != "\r" {
+		t.Fatalf("login banner caused repeated or unsafe keystrokes: %q", got)
 	}
 }
 
@@ -329,8 +470,22 @@ func TestConfigBackupRejectsWrongDriverHeader(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, _, failure := collectConfigBackup(ctx, job)
-	if failure == nil || failure.code != "incomplete_output" {
-		t.Fatalf("expected incomplete_output for wrong OS driver, got %+v", failure)
+	if failure == nil || failure.code != "config_header_missing" {
+		t.Fatalf("expected config_header_missing for wrong OS driver, got %+v", failure)
+	}
+}
+
+func TestConfigBackupRejectsHeaderlessAOSCXResponse(t *testing.T) {
+	port, fingerprint, _, _ := startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{
+		prompt:        "switch#",
+		configuration: "!Version AOS-CX 10.17.1000\r\nhostname switch\r\ninterface 1/1/1\r\n  description partial result",
+	})
+	job := configBackupJob{TargetIP: "127.0.0.1", Port: port, Driver: "aruba_aoscx", Username: "backup", AuthType: "password", Password: "example-password", HostKeySHA256: fingerprint}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _, failure := collectConfigBackup(ctx, job)
+	if failure == nil || failure.code != "config_header_missing" {
+		t.Fatalf("partial AOS-CX output was accepted: %+v", failure)
 	}
 }
 
@@ -413,6 +568,9 @@ func TestBackupCommandRejectionOnlyChecksResponseStart(t *testing.T) {
 	}
 	if backupCommandRejected("Current configuration:\nerror: a legitimate banner line\n") {
 		t.Fatal("configuration body was mistaken for command rejection")
+	}
+	if !backupCommandRejected("Command authorization failed\n") {
+		t.Fatal("AOS-CX authorization rejection was not recognized")
 	}
 }
 

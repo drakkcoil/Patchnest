@@ -20,7 +20,7 @@ test('switch OS suggestion selects Aruba AOS-CX without mistaking AOS-S or Cisco
 });
 
 test('AOS-CX needs the newer agent and backup failures identify the capture stage', () => {
-  const backup = { profiles: [{ id: 'profile-1', siteId: 'east', name: 'Switch account' }],
+  const backup = { profiles: [{ id: 'profile-1', siteId: 'east', name: 'Aruba AOS-S' }],
     switches: [{ agentId: 'agent-east', siteId: 'east', ip: '10.1.2.4', vendor: 'Aruba',
       model: 'CX 6300', systemName: 'CORE-CX' }], targets: [], snapshots: {}, previews: {},
     selectedKey: 'agent-east:10.1.2.4', tab: 'devices', filter: 'all' };
@@ -32,14 +32,19 @@ test('AOS-CX needs the newer agent and backup failures identify the capture stag
     backup, agents, sites, siteId: 'east', esc, svg });
   assert.match(setup, /Aruba AOS-CX needs agent v0\.6\.1 or later/);
   assert.match(setup, /selected agent reports v0\.6\.0/);
+  assert.match(setup, /Switch operating system above controls the CLI commands/);
+  assert.match(setup, /id="backup-target-cx-access-hint"[^>]*>For AOS-CX, use an SSH account authorized for show running-config/);
+  assert.match(setup, /no page command may require manager or admin access/);
   const failed = renderConfigBackups({ backup: { ...backup, targets: [{ id: 'target-cx',
     agentId: 'agent-east', siteId: 'east', ip: '10.1.2.4', driver: 'aruba_aoscx',
-    profileId: 'profile-1', enabled: true, status: 'failed', lastErrorCode: 'pager_stalled',
-    lastErrorMessage: 'Configuration output stopped at a CLI pager.' }] },
+    profileId: 'profile-1', enabled: true, status: 'failed', lastErrorCode: 'config_prompt_timeout',
+    lastErrorMessage: 'The agent did not receive a final CLI prompt.' }] },
     agents: [{ ...agents[0], version: '0.6.1' }], sites, siteId: 'east', esc, svg,
     dateAgo: () => '1 day ago', pageHeader });
   assert.match(failed, /Backup failed during configuration read/);
-  assert.match(failed, /CLI pager/);
+  assert.match(failed, /final CLI prompt/);
+  assert.match(failed, /Credentials only; OS set separately/);
+  assert.match(failed, /Aruba AOS-CX/);
   assert.doesNotMatch(failed, /Update this site agent to v0\.6\.1/);
 });
 
@@ -83,6 +88,7 @@ test('unassigned target settings let an owner choose a replacement agent at the 
   assert.match(html, /name="agentId"/);
   assert.match(html, /value="agent-east"/);
   assert.match(html, /Only agents at East/);
+  assert.match(html, /id="backup-target-cx-access-hint" hidden/);
 });
 
 test('backup page explains changed SSH keys and does not mark their state as a normal success', () => {

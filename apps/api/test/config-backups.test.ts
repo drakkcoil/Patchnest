@@ -79,13 +79,13 @@ test('AOS-CX targets wait for a v0.6.1 agent and expose only fixed capture diagn
   assert.equal(job.password, undefined);
   const failed = await app.inject({ method: 'POST',
     url: `/api/agents/agent-one/config-backup/jobs/${job.id}/result`, headers: agentHeaders,
-    payload: { status: 'failed', errorCode: 'prompt_timeout',
+    payload: { status: 'failed', errorCode: 'config_header_missing',
       errorMessage: 'secret running-config output that must never reach the UI' } });
   assert.equal(failed.statusCode, 200, failed.body);
   const current = (await app.inject({ method: 'GET', url: '/api/config-backups',
     headers: browserHeaders })).json().targets[0];
-  assert.equal(current.lastErrorCode, 'prompt_timeout');
-  assert.match(current.lastErrorMessage, /CLI prompt/);
+  assert.equal(current.lastErrorCode, 'config_header_missing');
+  assert.match(current.lastErrorMessage, /running-configuration header/);
   assert.doesNotMatch(current.lastErrorMessage, /secret running-config/);
 });
 
