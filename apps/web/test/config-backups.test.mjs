@@ -88,6 +88,24 @@ test('saved AOS-S paging errors offer an agent update only until the site agent 
   assert.doesNotMatch(updatedAgent, /data-page="agents">Open Agents/);
 });
 
+test('Comware login diagnostics identify the switch CLI stage and offer a targeted update', () => {
+  const target = { id: 'target-comware', agentId: 'agent-east', siteId: 'east',
+    ip: '192.0.2.10', driver: 'hpe_comware7', enabled: true, status: 'failed', hostKeySha256: 'SHA256:pinned' };
+  const render = (version, lastErrorCode, lastErrorMessage) => renderConfigBackups({
+    backup: { targets: [{ ...target, lastErrorCode, lastErrorMessage }], selectedKey: 'agent-east:192.0.2.10' },
+    agents: [{ ...agents[0], version }], sites, siteId: 'east', esc, svg, dateAgo: () => 'Just now', pageHeader,
+  });
+  const oldAgent = render('0.6.4', 'login_prompt_timeout', 'The switch did not present a recognizable CLI prompt.');
+  assert.match(oldAgent, /Backup failed during switch CLI login/);
+  assert.match(oldAgent, /Update the site agent to v0\.6\.5 or later for improved Comware login compatibility/);
+  assert.match(oldAgent, /data-page="agents">Open Agents/);
+  assert.match(oldAgent, /data-action="backup-run" data-id="target-comware">Back up now/);
+  const confirmation = render('0.6.5', 'login_confirmation_required', 'The switch requires interactive confirmation.');
+  assert.match(confirmation, /Backup failed during switch CLI login/);
+  assert.match(confirmation, /The switch requires interactive confirmation/);
+  assert.doesNotMatch(confirmation, /improved Comware login compatibility/);
+});
+
 test('backup page animates active configuration reads and distinguishes queueing and SSH probes', () => {
   const target = { id: 'target-aoss', agentId: 'agent-east', siteId: 'east',
     ip: '10.1.2.4', driver: 'aruba_aoss', enabled: true, hostKeySha256: 'SHA256:pinned' };

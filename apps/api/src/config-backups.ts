@@ -39,6 +39,7 @@ const errorDescriptions: Record<string, string> = {
   pager_stalled: 'The switch paused between pages of the running configuration. Using the backup profile’s SSH account, check which paging prompt appears when reading the configuration.',
   prompt_timeout: 'The agent did not receive a recognizable CLI prompt before the capture deadline. Check that SSH opens the switch CLI and the selected switch OS matches this device.',
   login_prompt_timeout: 'SSH connected, but the switch did not present a recognizable CLI prompt. Check whether this account opens a menu or shell before the switch CLI.',
+  login_confirmation_required: 'The switch requires interactive confirmation before opening its CLI. Sign in with the backup profile’s SSH account to review the prompt and check whether the account can open the CLI unattended.',
   privilege_prompt_timeout: 'The agent did not receive a privileged CLI prompt. Check the account role and enable password if this switch requires one.',
   paging_prompt_timeout: 'The switch did not return a CLI prompt after the paging command. Check that the selected switch OS and account permissions allow this command.',
   config_prompt_timeout: 'The switch did not return to its CLI prompt after the running configuration command. Using the backup profile’s SSH account, check whether the command pauses before finishing.',
