@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -37,6 +38,8 @@ func backupDriver(name string) (backupDriverSpec, bool) {
 		// session's no page command may require manager rights, in which case
 		// the bounded pager fallback below still captures the configuration.
 		return backupDriverSpec{"no page", "show running-config", "Current configuration:", false}, true
+	case "hpe_comware7":
+		return backupDriverSpec{configCommand: "display current-configuration"}, true
 	default:
 		return backupDriverSpec{}, false
 	}
@@ -58,6 +61,9 @@ var (
 	errBackupPagination       = errors.New("backup output is paginated")
 	errBackupConfirmation     = errors.New("switch requires confirmation before showing configuration")
 	backupPromptPattern       = regexp.MustCompile("^[A-Za-z0-9_@./:()~\\[\\]-]{1,160}[#>]$")
+	backupComwarePrompt       = regexp.MustCompile(`^<[A-Za-z0-9_.-]{1,160}>$`)
+	backupComwareVersion      = regexp.MustCompile(`^version[ \t]+7(?:\.[0-9]+)+[ \t]*,[ \t]*Release[ \t]+[A-Za-z0-9._-]+$`)
+	backupComwareCursorLeft   = regexp.MustCompile(`^\x1b\[([0-9]{1,3})D`)
 	backupANSIPattern         = regexp.MustCompile("\\x1b\\[[0-9;?]*[A-Za-z]")
 	backupAOSSLineBreak       = regexp.MustCompile(`\x1bE|\x1b\[1M\x1b\[[0-9;?]*[A-Za-z]\x1b\[1L`)
 	backupAOSSKeypadModes     = strings.NewReplacer("\x1b=", "", "\x1b>", "")
@@ -68,6 +74,7 @@ var (
 
 const (
 	maxBackupPagerAdvances = 4096
+	comwarePagerPrompt     = "---- More ----"
 	// AOS-S can print a CLI prompt before drawing the login banner.
 	aossLoginPromptSettle = 500 * time.Millisecond
 )
@@ -108,6 +115,7 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 		return nil, "", backupProblem("unsupported_driver", "This switch OS is not supported by the installed agent")
 	}
 	aosSwitch := job.Driver == "aruba_aoss"
+	comware := job.Driver == "hpe_comware7"
 	if job.HostKeySHA256 != "" && (!strings.HasPrefix(job.HostKeySHA256, "SHA256:") || len(job.HostKeySHA256) > 90) {
 		return nil, "", backupProblem("invalid_job", "Approved SSH host key is invalid")
 	}
@@ -179,7 +187,7 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 	}
 	session.Stderr = io.Discard
 	rows, columns := 80, 40
-	if aosSwitch {
+	if aosSwitch || comware {
 		// A narrow terminal can wrap configuration lines and pager text.
 		columns = 160
 	}
@@ -195,7 +203,7 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 		// ProCurve SSH clients use a single LF for interactive commands.
 		conversation.enter = "\n"
 	}
-	_, prompt, _, err := conversation.readUntilLogin(ctx, aosSwitch)
+	_, prompt, _, err := conversation.readUntilLogin(ctx, aosSwitch, comware)
 	if err != nil {
 		return nil, observed, backupReadProblemAt(err, "login")
 	}
@@ -260,7 +268,8 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 		return nil, observed, backupReadProblem(err)
 	}
 	output, finalPrompt, _, err := conversation.readUntilOptions(ctx, backupReadOptions{
-		expectedPrompt: nextPrompt, limit: maxConfigBackupBytes + 64*1024, advancePages: true, aosSwitch: aosSwitch,
+		expectedPrompt: nextPrompt, limit: maxConfigBackupBytes + 64*1024, advancePages: true,
+		aosSwitch: aosSwitch, comware: comware,
 	})
 	if err != nil {
 		return nil, observed, backupReadProblemAt(err, "config")
@@ -287,7 +296,11 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 	if len(strings.TrimSpace(content)) < 20 {
 		return nil, observed, backupProblem("incomplete_output", "Switch did not return a complete configuration")
 	}
-	if !backupHasConfigHeader(content, driver.configHeader) {
+	if comware {
+		if failure := validateComwareConfig(content); failure != nil {
+			return nil, observed, failure
+		}
+	} else if !backupHasConfigHeader(content, driver.configHeader) {
 		return nil, observed, backupProblem("config_header_missing", "Switch response did not contain the expected configuration header")
 	}
 	return []byte(content), observed, nil
@@ -383,8 +396,8 @@ func (conversation *backupConversation) send(command string) error {
 	return err
 }
 
-func (conversation *backupConversation) readUntilLogin(ctx context.Context, aosSwitch bool) (string, string, bool, error) {
-	return conversation.readUntilOptions(ctx, backupReadOptions{limit: 64 * 1024, aosSwitch: aosSwitch, login: true})
+func (conversation *backupConversation) readUntilLogin(ctx context.Context, aosSwitch, comware bool) (string, string, bool, error) {
+	return conversation.readUntilOptions(ctx, backupReadOptions{limit: 64 * 1024, aosSwitch: aosSwitch, comware: comware, login: true})
 }
 
 // readUntil only accepts a prompt at the end of a line. The capture stage is
@@ -404,7 +417,13 @@ type backupReadOptions struct {
 	limit           int
 	advancePages    bool
 	aosSwitch       bool
+	comware         bool
 	login           bool
+}
+
+type comwarePage struct {
+	start int
+	end   int
 }
 
 func backupTerminalLineStart(tail string, aosSwitch bool) int {
@@ -435,6 +454,7 @@ func (conversation *backupConversation) readUntilOptions(ctx context.Context, op
 	}()
 	lastPagerOffset := -1
 	pagerAdvances := 0
+	var comwarePages []comwarePage
 	bannerContinued := false
 	for {
 		select {
@@ -480,6 +500,14 @@ func (conversation *backupConversation) readUntilOptions(ctx context.Context, op
 				tail = tail[len(tail)-2048:]
 			}
 			lineStart := backupTerminalLineStart(tail, options.aosSwitch)
+			lineOffset := content.Len() - len(tail) + lineStart
+			if options.comware && lineStart == 0 && lineOffset > 0 {
+				// A clipped line cannot establish a new prompt or pager frame.
+				previous := content.String()[lineOffset-1]
+				if previous != '\r' && previous != '\n' {
+					continue
+				}
+			}
 			lastLine := tail[lineStart:]
 			if options.aosSwitch {
 				lastLine = backupAOSSKeypadModes.Replace(lastLine)
@@ -492,17 +520,19 @@ func (conversation *backupConversation) readUntilOptions(ctx context.Context, op
 				beforeNewline := strings.TrimRight(backupANSIPattern.ReplaceAllString(joined, ""), " \t\r\n")
 				interaction = strings.TrimSpace(beforeNewline[strings.LastIndexAny(beforeNewline, "\r\n")+1:])
 			}
-			if backupPagerLinePattern.MatchString(lastLine) {
-				pagerOffset := content.Len() - len(tail) + lineStart
-				if pagerOffset != lastPagerOffset {
+			if (options.comware && lastLine == comwarePagerPrompt) || (!options.comware && backupPagerLinePattern.MatchString(lastLine)) {
+				if lineOffset != lastPagerOffset {
 					if !options.advancePages || pagerAdvances >= maxBackupPagerAdvances {
 						return "", "", false, errBackupPagination
 					}
 					if _, err := io.WriteString(conversation.input, " "); err != nil {
 						return "", "", false, err
 					}
-					lastPagerOffset = pagerOffset
+					lastPagerOffset = lineOffset
 					pagerAdvances++
+					if options.comware {
+						comwarePages = append(comwarePages, comwarePage{start: lineOffset, end: content.Len()})
+					}
 				}
 				continue
 			}
@@ -512,7 +542,11 @@ func (conversation *backupConversation) readUntilOptions(ctx context.Context, op
 			if options.aosSwitch && options.login {
 				lastLine = interaction
 			}
-			if backupPromptPattern.MatchString(lastLine) && (options.expectedPrompt == "" || lastLine == options.expectedPrompt) {
+			promptPattern := backupPromptPattern
+			if options.comware {
+				promptPattern = backupComwarePrompt
+			}
+			if promptPattern.MatchString(lastLine) && (options.expectedPrompt == "" || lastLine == options.expectedPrompt) {
 				if options.aosSwitch && options.login && !bannerContinued {
 					pendingPrompt = lastLine
 					if promptTimer == nil {
@@ -523,7 +557,11 @@ func (conversation *backupConversation) readUntilOptions(ctx context.Context, op
 					promptReady = promptTimer.C
 					continue
 				}
-				return content.String(), lastLine, false, nil
+				output := content.String()
+				if len(comwarePages) > 0 {
+					output = stripComwarePages(output, comwarePages)
+				}
+				return output, lastLine, false, nil
 			}
 			if !options.aosSwitch || (!options.login && !options.advancePages) {
 				continue
@@ -550,24 +588,87 @@ func (conversation *backupConversation) readUntilOptions(ctx context.Context, op
 	}
 }
 
+// Remove only pager lines the agent actually advanced. Their redraw can share
+// a terminal line with the start of the next page, including indented commands.
+func stripComwarePages(output string, pages []comwarePage) string {
+	var clean strings.Builder
+	previousEnd := 0
+	for i, page := range pages {
+		clean.WriteString(output[previousEnd:page.start])
+		nextStart := len(output)
+		if i+1 < len(pages) {
+			nextStart = pages[i+1].start
+		}
+		suffix := output[page.end:nextStart]
+		redraw := comwarePagerRedrawLength(suffix)
+		previousEnd = page.end + redraw
+		if strings.HasPrefix(suffix[redraw:], "\r\n") {
+			previousEnd += 2
+		} else if strings.HasPrefix(suffix[redraw:], "\r") || strings.HasPrefix(suffix[redraw:], "\n") {
+			previousEnd++
+		}
+	}
+	clean.WriteString(output[previousEnd:])
+	return clean.String()
+}
+
+func comwarePagerRedrawLength(suffix string) int {
+	// Pager padding may arrive after the marker, in its own packet. Strip it
+	// only if a recognized erase sequence follows, to preserve indentation.
+	tail := strings.TrimLeft(suffix, " \t")
+	padding := len(suffix) - len(tail)
+	if match := backupComwareCursorLeft.FindStringSubmatch(tail); match != nil {
+		columns, _ := strconv.Atoi(match[1])
+		if columns > 0 && columns <= 512 {
+			erase := strings.Repeat(" ", columns) + match[0]
+			if strings.HasPrefix(tail[len(match[0]):], erase) {
+				return padding + len(match[0]) + len(erase)
+			}
+			return padding + len(match[0])
+		}
+	}
+	backspaces := len(tail) - len(strings.TrimLeft(tail, "\b"))
+	if backspaces > 0 && backspaces <= 512 {
+		erase := strings.Repeat(" ", backspaces) + tail[:backspaces]
+		if strings.HasPrefix(tail[backspaces:], erase) {
+			return padding + backspaces + len(erase)
+		}
+	}
+	// A terminal can erase one cell at a time instead of using a blank run.
+	erased := 0
+	for strings.HasPrefix(tail, "\b \b") {
+		tail = tail[3:]
+		erased += 3
+	}
+	if erased > 0 {
+		return padding + erased
+	}
+	return 0
+}
+
 func stripBackupShell(output, command, prompt string) string {
 	clean := backupANSIPattern.ReplaceAllString(output, "")
 	clean = backupNewlines.Replace(clean)
 	lines := strings.Split(clean, "\n")
 	// Pager prompts are display controls, never part of the configuration.
 	// AOS-S uses "-- MORE --" while AOS-CX appends instructions after it.
-	withoutPager := lines[:0]
-	for _, line := range lines {
-		if !backupPagerLinePattern.MatchString(strings.TrimSpace(line)) {
-			withoutPager = append(withoutPager, line)
+	if !backupComwarePrompt.MatchString(prompt) {
+		withoutPager := lines[:0]
+		for _, line := range lines {
+			if !backupPagerLinePattern.MatchString(strings.TrimSpace(line)) {
+				withoutPager = append(withoutPager, line)
+			}
 		}
+		lines = withoutPager
 	}
-	lines = withoutPager
 	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
 		lines = lines[1:]
 	}
-	if len(lines) > 0 && strings.TrimSpace(lines[0]) == command {
-		lines = lines[1:]
+	if len(lines) > 0 {
+		echo := strings.TrimSpace(lines[0])
+		if strings.TrimSpace(strings.TrimPrefix(echo, prompt)) == command {
+			lines = lines[1:]
+		}
 	}
 	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
 		lines = lines[:len(lines)-1]
@@ -581,16 +682,49 @@ func stripBackupShell(output, command, prompt string) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
+func validateComwareConfig(content string) *backupCollectionError {
+	var versionFound, commandFound bool
+	var lastLine string
+	for line := range strings.Lines(content) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		lastLine = line
+		if line == "#" {
+			continue
+		}
+		if !versionFound {
+			if !backupComwareVersion.MatchString(line) {
+				break
+			}
+			versionFound = true
+			continue
+		}
+		if line != "return" {
+			commandFound = true
+		}
+	}
+	if !versionFound {
+		return backupProblem("config_header_missing", "Switch response did not begin with a Comware 7 configuration version")
+	}
+	if !commandFound || lastLine != "return" {
+		return backupProblem("incomplete_output", "Switch did not return a complete Comware configuration")
+	}
+	return nil
+}
+
 func backupCommandRejected(output string) bool {
 	// Rejection messages occur at the start of a command response. Configs may
 	// legitimately contain a banner or comment with these words later on.
 	for _, line := range strings.Split(output, "\n") {
 		line = strings.ToLower(strings.TrimSpace(line))
-		if line == "" || line == "building configuration..." {
+		if line == "" || line == "^" || line == "building configuration..." {
 			continue
 		}
+		plain := strings.TrimPrefix(line, "% ")
 		for _, prefix := range []string{"% invalid", "% error", "% unknown", "% ambiguous", "invalid input", "invalid command", "unknown command", "unrecognized command", "command not found", "command authorization failed", "command not authorized", "access denied", "access is denied", "permission denied", "authorization denied", "you are not authorized", "not authorized", "not permitted", "insufficient privilege", "authorization failed", "error:"} {
-			if strings.HasPrefix(line, prefix) {
+			if strings.HasPrefix(line, prefix) || strings.HasPrefix(plain, prefix) {
 				return true
 			}
 		}

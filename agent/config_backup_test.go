@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -22,6 +23,7 @@ func startBackupTestSwitch(t *testing.T) (int, string, *atomic.Int32, *atomic.In
 }
 
 type backupTestSwitchOptions struct {
+	shell             func(ssh.Channel)
 	prompt            string
 	configuration     string
 	loginBanner       bool
@@ -123,6 +125,10 @@ func serveBackupTestSwitch(connection net.Conn, config *ssh.ServerConfig, noPage
 					continue
 				}
 				_ = request.Reply(true, nil)
+				if options.shell != nil {
+					options.shell(stream)
+					return
+				}
 				reader := bufio.NewReader(stream)
 				prompt := options.prompt
 				if options.loginBanner {
@@ -460,7 +466,7 @@ func TestBackupConversationContinuesDocumentedLoginBannerOnlyOnce(t *testing.T) 
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_, _, _, err := conversation.readUntilLogin(ctx, true)
+	_, _, _, err := conversation.readUntilLogin(ctx, true, false)
 	if failure := backupReadProblemAt(err, "login"); failure.code != "login_prompt_timeout" {
 		t.Fatalf("expected login timeout after single banner continuation, got %+v from %v", failure, err)
 	}
@@ -534,6 +540,131 @@ func TestBackupConversationHandlesSplitPagerAndTerminalErase(t *testing.T) {
 	}
 	if strings.Contains(content, "MORE") || strings.Contains(content, "\x1b") {
 		t.Fatalf("pager control leaked into configuration: %q", content)
+	}
+}
+
+const comwareTestPrompt = "<LAB-COMWARE>"
+const comwareTestVersion = " version 7.1.070, Release 3507P10"
+
+func startComwareBackupTestSwitch(t *testing.T, sendConfiguration func(io.Writer, *bufio.Reader) error) (configBackupJob, <-chan error) {
+	t.Helper()
+	finished := make(chan error, 1)
+	port, fingerprint, _, _ := startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{
+		shell: func(stream ssh.Channel) {
+			if _, err := io.WriteString(stream, "Comware switch\r\nAuthorized administrators only\r\n"+comwareTestPrompt); err != nil {
+				finished <- err
+				return
+			}
+			input := bufio.NewReader(stream)
+			command, err := input.ReadString('\r')
+			if err != nil {
+				finished <- err
+				return
+			}
+			if command != "display current-configuration\r" {
+				finished <- fmt.Errorf("unexpected Comware command: %q", command)
+				return
+			}
+			if _, err := io.WriteString(stream, comwareTestPrompt+strings.TrimSuffix(command, "\r")+"\r\n"); err != nil {
+				finished <- err
+				return
+			}
+			finished <- sendConfiguration(stream, input)
+		},
+	})
+	return configBackupJob{TargetIP: "127.0.0.1", Port: port, Driver: "hpe_comware7", Username: "backup", AuthType: "password", Password: "example-password", HostKeySHA256: fingerprint}, finished
+}
+
+func TestConfigBackupCollectsPagedComware7Configuration(t *testing.T) {
+	pages := []string{
+		"#\r\n" + comwareTestVersion + "\r\n#\r\n sysname LAB-COMWARE\r\n#\r\nvlan 1\r\n",
+		"#\r\nvlan 24\r\n name LAB_NETWORK\r\n#\r\ninterface GigabitEthernet1/0/1\r\n",
+		" port access vlan 24\r\n#\r\nreturn\r\n",
+	}
+	job, finished := startComwareBackupTestSwitch(t, func(output io.Writer, input *bufio.Reader) error {
+		for i, page := range pages {
+			if _, err := io.WriteString(output, page); err != nil {
+				return err
+			}
+			if i == len(pages)-1 {
+				break
+			}
+			const prefix, suffix = "  ---- Mo", "re ----"
+			if _, err := io.WriteString(output, prefix); err != nil {
+				return err
+			}
+			if _, err := io.WriteString(output, suffix); err != nil {
+				return err
+			}
+			key, err := input.ReadByte()
+			if err != nil {
+				return err
+			}
+			if key != ' ' {
+				return fmt.Errorf("Comware pager expected a space, got %q", key)
+			}
+			// The CLI clears the pager in place before continuing on the same line.
+			width := len(prefix + suffix)
+			cursorLeft := strings.Repeat("\b", width)
+			if i == 1 {
+				width = 42
+				cursorLeft = "\x1b[42D"
+			}
+			if _, err := io.WriteString(output, cursorLeft+strings.Repeat(" ", width)); err != nil {
+				return err
+			}
+			if _, err := io.WriteString(output, cursorLeft); err != nil {
+				return err
+			}
+		}
+		_, err := io.WriteString(output, comwareTestPrompt)
+		return err
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	content, observed, failure := collectConfigBackup(ctx, job)
+	if failure != nil {
+		t.Fatalf("Comware backup failed: %+v", failure)
+	}
+	if err := <-finished; err != nil {
+		t.Fatalf("switch transcript failed: %v", err)
+	}
+	if observed != job.HostKeySHA256 {
+		t.Fatalf("host key mismatch: %q", observed)
+	}
+	want := strings.ReplaceAll(strings.Join(pages, ""), "\r\n", "\n")
+	if string(content) != want {
+		t.Fatalf("stored configuration differs from the paged switch output:\ngot:  %q\nwant: %q", content, want)
+	}
+}
+
+func TestConfigBackupRejectsIncompleteOrWrongComwareConfiguration(t *testing.T) {
+	const prefix = "#\r\n" + comwareTestVersion + "\r\n#\r\n"
+	const body = " sysname LAB-COMWARE\r\n#\r\nvlan 1\r\n#\r\n"
+	for _, test := range []struct {
+		name, response, code string
+	}{
+		{"missing configuration end", prefix + body + comwareTestPrompt, "incomplete_output"},
+		{"missing configuration body", prefix + "return\r\n" + comwareTestPrompt, "incomplete_output"},
+		{"wrong OS version", "#\r\n version 5.20, Release 2220P02\r\n#\r\n" + body + "return\r\n" + comwareTestPrompt, "config_header_missing"},
+		{"wrong final prompt", prefix + body + "return\r\n<OTHER-SWITCH>", "connection_closed"},
+		{"command rejection", "                             ^\r\n% Unrecognized command found at '^' position.\r\n" + comwareTestPrompt, "command_rejected"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			job, finished := startComwareBackupTestSwitch(t, func(output io.Writer, _ *bufio.Reader) error {
+				_, err := io.WriteString(output, test.response)
+				return err
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			content, _, failure := collectConfigBackup(ctx, job)
+			if len(content) != 0 || failure == nil || failure.code != test.code {
+				t.Fatalf("expected %s without saved content, got %q and %+v", test.code, content, failure)
+			}
+			if err := <-finished; err != nil {
+				t.Fatalf("switch transcript failed: %v", err)
+			}
+		})
 	}
 }
 

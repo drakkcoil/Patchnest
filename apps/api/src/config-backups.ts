@@ -10,7 +10,14 @@ type Sql = string | number | null;
 type Input = Record<string, unknown>;
 type BackupSecrets = { password?: string; privateKey?: string; passphrase?: string; enablePassword?: string };
 
-const drivers = ['cisco_ios', 'aruba_aoss', 'aruba_aoscx'] as const;
+const backupDrivers = {
+  cisco_ios: { label: 'Cisco IOS/IOS XE', minimumPatch: 0 },
+  aruba_aoss: { label: 'Aruba AOS-S', minimumPatch: 0 },
+  aruba_aoscx: { label: 'Aruba AOS-CX', minimumPatch: 1 },
+  hpe_comware7: { label: 'HPE Comware 7', minimumPatch: 4 },
+} as const;
+type BackupDriver = keyof typeof backupDrivers;
+const drivers = Object.keys(backupDrivers) as BackupDriver[];
 const maxConfigBytes = 2 * 1024 * 1024;
 const fingerprintPattern = /^SHA256:[A-Za-z0-9+/]{32,64}$/;
 const leaseExpiredMessage = 'The agent did not finish the backup before its lease expired.';
@@ -26,15 +33,15 @@ const errorDescriptions: Record<string, string> = {
   command_failed: 'The switch did not return a usable running configuration.',
   command_rejected: 'The switch rejected a backup CLI command. Check the selected switch OS and the backup account’s command permissions.',
   config_confirmation_required: 'The switch requires interactive confirmation before it will show the running configuration. Check whether your switch supports a configuration-read account or export method approved for unattended backups.',
-  config_header_missing: 'The switch returned output without a recognizable running-configuration header. Check the selected switch OS and permission to run show running-config.',
+  config_header_missing: 'The switch returned output without a recognizable running-configuration header. Check the selected switch OS and permission to read the running configuration.',
   privilege_required: 'The backup account lacks permission to read the complete running configuration.',
   insufficient_privilege: 'The backup account could not enter the privilege level needed to read the running configuration.',
-  pager_stalled: 'The switch paused between pages of the running configuration. Using the backup profile’s SSH account, check which paging prompt appears when you run show running-config.',
+  pager_stalled: 'The switch paused between pages of the running configuration. Using the backup profile’s SSH account, check which paging prompt appears when reading the configuration.',
   prompt_timeout: 'The agent did not receive a recognizable CLI prompt before the capture deadline. Check that SSH opens the switch CLI and the selected switch OS matches this device.',
   login_prompt_timeout: 'SSH connected, but the switch did not present a recognizable CLI prompt. Check whether this account opens a menu or shell before the switch CLI.',
   privilege_prompt_timeout: 'The agent did not receive a privileged CLI prompt. Check the account role and enable password if this switch requires one.',
   paging_prompt_timeout: 'The switch did not return a CLI prompt after the paging command. Check that the selected switch OS and account permissions allow this command.',
-  config_prompt_timeout: 'The switch did not return to its CLI prompt after show running-config. Using the backup profile’s SSH account, check whether the command pauses before finishing.',
+  config_prompt_timeout: 'The switch did not return to its CLI prompt after the running configuration command. Using the backup profile’s SSH account, check whether the command pauses before finishing.',
   connection_closed: 'The switch closed the SSH session during capture. Check SSH session limits and CLI access on the switch.',
   incomplete_output: 'The agent could not verify a complete running configuration. Check the selected switch OS, CLI prompt, and paging settings.',
   output_too_large: 'The switch configuration exceeded the 2 MiB capture limit.',
@@ -190,6 +197,7 @@ function inScope(ip: string, text: unknown): boolean {
 }
 function redacted(content: string): string {
   let inPemBlock = false;
+  let inWrappedCredential = false;
   return content.split('\n').map((line) => {
     if (/-----BEGIN [A-Z0-9][A-Z0-9 ]*-----/i.test(line)) {
       inPemBlock = !/-----END [A-Z0-9][A-Z0-9 ]*-----/i.test(line);
@@ -199,7 +207,15 @@ function redacted(content: string): string {
       if (/-----END [A-Z0-9][A-Z0-9 ]*-----/i.test(line)) inPemBlock = false;
       return null;
     }
-    return /\b(password|passwd|secret|community|private.key|certificate|token|pre.shared|authentication.key|snmp-server user|snmpv3\s+(?:remote-engine-id\s+\S+\s+)?user)\b|\b(?:radius|tacacs)-server\b.*\bkey\b/i.test(line)
+    // Comware can print a password hash or cipher in one or more bare lines
+    // after its command. Consume those lines until the next setting or section.
+    const trimmed = line.trim();
+    if (inWrappedCredential && (!trimmed ||
+      (/^\S+$/.test(trimmed) && !/^(?:[#!]|return|quit)$/i.test(trimmed)))) return null;
+    inWrappedCredential = /\bpassword\s+(?:hash|cipher|simple)(?:\s|$)/i.test(line) ||
+      /\bkey\s+(?:(?:authentication|accounting)\s+)?(?:cipher|simple)(?:\s|$)/i.test(line) ||
+      /^\s*snmp-agent\s+(?:community|usm-user)\b/i.test(line);
+    return inWrappedCredential || /\b(password|passwd|secret|community|private.key|certificate|token|pre.shared|authentication.key|snmp-server user|snmpv3\s+(?:remote-engine-id\s+\S+\s+)?user)\b|\b(?:radius|tacacs)-server\b.*\bkey\b/i.test(line)
       ? '[redacted sensitive configuration line]' : line;
   }).filter((line) => line !== null).join('\n');
 }
@@ -226,16 +242,29 @@ function agentForToken(db: PatchnestDatabase, id: string, authorization: string 
   }
   return row;
 }
-function supportsAoscx(agent: Row): boolean {
-  const version = String(agent.version || '').replace(/^v/, '').match(/^(\d+)\.(\d+)\.(\d+)/);
-  if (!version) return false;
-  const [major, minor, patch] = version.slice(1).map(Number);
-  return major > 0 || minor > 6 || (minor === 6 && patch >= 1);
+function supportsBackups(version: unknown, minimumPatch = 0): boolean {
+  const parsed = String(version || '').match(/^v?(\d+)\.(\d+)\.(\d+)/);
+  if (!parsed) return false;
+  const [major, minor, patch] = parsed.slice(1).map(Number);
+  return major > 0 || minor > 6 || (minor === 6 && patch >= minimumPatch);
 }
-function supportsBackups(agent: Row): boolean {
-  const version = String(agent.version || '').replace(/^v/, '').match(/^(\d+)\.(\d+)\.(\d+)/);
-  if (!version) return false;
-  return Number(version[1]) > 0 || Number(version[2]) >= 6;
+
+function parseBackupDriver(value: unknown, message = 'Unsupported switch operating system'): BackupDriver {
+  const driver = str(value, 'driver', 50);
+  if (!Object.hasOwn(backupDrivers, driver)) fail(message);
+  return driver as BackupDriver;
+}
+
+function supportsDriver(version: unknown, driver: BackupDriver): boolean {
+  const { minimumPatch } = backupDrivers[driver];
+  // Keep original adapters available to capable agents with no version report.
+  return minimumPatch === 0 || supportsBackups(version, minimumPatch);
+}
+
+function requireDriver(agent: Row, driver: BackupDriver, action: 'enabling' | 'running'): void {
+  if (supportsDriver(agent.version, driver)) return;
+  const { label, minimumPatch } = backupDrivers[driver];
+  fail(`Update this site agent to v0.6.${minimumPatch} or later before ${action} ${label} backups`, 409);
 }
 
 export function registerConfigBackupRoutes(app: FastifyInstance, input: {
@@ -405,14 +434,12 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
     const ip = ipv4(body.ip, 'ip');
     if (!inScope(ip, selectedAgent.configured_networks_json))
       fail('Switch address must be within the agent’s reported authorized network scope', 400);
-    const driver = str(body.driver, 'driver', 50);
-    if (!(drivers as readonly string[]).includes(driver)) fail('Unsupported switch operating system');
+    const driver = parseBackupDriver(body.driver);
     const profileId = str(body.profileId, 'profileId', 100);
     const selectedProfile = profile(profileId, tenantId);
     if (selectedProfile.site_id !== selectedAgent.site_id) fail('Backup profile and agent must belong to the same site');
     const enabled = body.enabled === undefined ? true : bool(body.enabled, 'enabled');
-    if (enabled && driver === 'aruba_aoscx' && !supportsAoscx(selectedAgent))
-      fail('Update this site agent to v0.6.1 or later before enabling Aruba AOS-CX backups', 409);
+    if (enabled) requireDriver(selectedAgent, driver, 'enabling');
     const intervalMinutes = body.intervalMinutes === undefined ? 1440 : int(body.intervalMinutes, 'intervalMinutes', 60, 10080);
     const id = randomUUID(), at = timestamp();
     run(db, 'INSERT INTO config_backup_targets (id,tenant_id,site_id,agent_id,ip,driver,profile_id,enabled,interval_minutes,next_due_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -429,7 +456,7 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
     only(body, ['agentId', 'profileId', 'intervalMinutes', 'targets']);
     const agentId = str(body.agentId, 'agentId', 100);
     const selectedAgent = agent(agentId, tenantId);
-    if (!supportsBackups(selectedAgent))
+    if (!supportsBackups(selectedAgent.version))
       fail('Update this site agent to v0.6.0 or later before enabling switch backups', 409);
     const profileId = str(body.profileId, 'profileId', 100);
     const selectedProfile = profile(profileId, tenantId);
@@ -451,10 +478,8 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
       seen.add(ip);
       if (!inScope(ip, selectedAgent.configured_networks_json))
         fail('Switch address ' + ip + ' is outside the agent’s reported authorized network scope');
-      const driver = str(item.driver, 'driver', 50);
-      if (!(drivers as readonly string[]).includes(driver)) fail('Unsupported switch operating system for ' + ip);
-      if (driver === 'aruba_aoscx' && !supportsAoscx(selectedAgent))
-        fail('Update this site agent to v0.6.1 or later before enabling Aruba AOS-CX backups', 409);
+      const driver = parseBackupDriver(item.driver, 'Unsupported switch operating system for ' + ip);
+      requireDriver(selectedAgent, driver, 'enabling');
       return { ip, driver };
     });
 
@@ -492,20 +517,18 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
     only(body, ['agentId', 'driver', 'profileId', 'enabled', 'intervalMinutes', 'hostKeySha256']);
     const agentId = body.agentId === undefined ? (current.agent_id ? String(current.agent_id) : null) :
       str(body.agentId, 'agentId', 100);
-    if (agentId) {
-      const selectedAgent = agent(agentId, tenantId);
+    const selectedAgent = agentId ? agent(agentId, tenantId) : null;
+    if (selectedAgent) {
       if (selectedAgent.site_id !== current.site_id) fail('Backup agent must belong to the same site');
       if (!inScope(String(current.ip), selectedAgent.configured_networks_json))
         fail('Switch address must be within the agent’s reported authorized network scope');
     }
-    const driver = body.driver === undefined ? String(current.driver) : str(body.driver, 'driver', 50);
-    if (!(drivers as readonly string[]).includes(driver)) fail('Unsupported switch operating system');
+    const driver = parseBackupDriver(body.driver === undefined ? current.driver : body.driver);
     const profileId = body.profileId === undefined ? String(current.profile_id) : str(body.profileId, 'profileId', 100);
     const selectedProfile = profile(profileId, tenantId);
     if (selectedProfile.site_id !== current.site_id) fail('Backup profile and target must belong to the same site');
     const enabled = body.enabled === undefined ? Boolean(current.enabled) : bool(body.enabled, 'enabled');
-    if (enabled && driver === 'aruba_aoscx' && agentId && !supportsAoscx(agent(agentId, tenantId)))
-      fail('Update this site agent to v0.6.1 or later before enabling Aruba AOS-CX backups', 409);
+    if (enabled && selectedAgent) requireDriver(selectedAgent, driver, 'enabling');
     const intervalMinutes = body.intervalMinutes === undefined ? Number(current.interval_minutes) :
       int(body.intervalMinutes, 'intervalMinutes', 60, 10080);
     let pinned = String(current.host_key_sha256), candidate = String(current.candidate_host_key_sha256);
@@ -621,8 +644,7 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
     const current = target(id, tenantId);
     if (!current.enabled) fail('Enable this backup target before running it', 409);
     if (!current.agent_id) fail('Assign a site agent before running this backup', 409);
-    if (current.driver === 'aruba_aoscx' && !supportsAoscx(agent(String(current.agent_id), tenantId)))
-      fail('Update this site agent to v0.6.1 or later before running Aruba AOS-CX backups', 409);
+    requireDriver(agent(String(current.agent_id), tenantId), parseBackupDriver(current.driver), 'running');
     const at = timestamp();
     const expired = all(db,
       "SELECT id FROM config_backup_jobs WHERE target_id = ? AND state = 'leased' AND lease_until < ?",
@@ -646,7 +668,11 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
   app.get('/api/agents/:id/config-backup/jobs', async (request, reply) => {
     const id = (request.params as { id: string }).id;
     const selectedAgent = agentForToken(db, id, request.headers.authorization);
-    const canCollectAoscx = supportsAoscx(selectedAgent) ? 1 : 0;
+    // An agent that has just downgraded can poll before reporting its new version.
+    const clientVersion = /^patchnest-agent\/(\S*)$/.exec(request.headers['user-agent'] ?? '')?.[1];
+    const supportedDrivers = drivers.filter((driver) => supportsDriver(selectedAgent.version, driver) &&
+      (clientVersion === undefined || supportsDriver(clientVersion, driver)));
+    const driverCondition = `t.driver IN (${supportedDrivers.map(() => '?').join(',')})`;
     const query = request.query as Input;
     if (query.limit !== undefined && query.limit !== '1') fail('limit must be 1');
     const at = timestamp();
@@ -667,12 +693,12 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
           null, id, String(job.target_id), { jobId: job.id });
       }
       let job = get(db,
-        "SELECT j.id,j.target_id FROM config_backup_jobs j JOIN config_backup_targets t ON t.id = j.target_id WHERE j.agent_id = ? AND j.state = 'queued' AND t.enabled = 1 AND (? = 1 OR t.driver <> 'aruba_aoscx') ORDER BY j.created_at LIMIT 1",
-        id, canCollectAoscx);
+        `SELECT j.id,j.target_id FROM config_backup_jobs j JOIN config_backup_targets t ON t.id = j.target_id WHERE j.agent_id = ? AND j.state = 'queued' AND t.enabled = 1 AND ${driverCondition} ORDER BY j.created_at LIMIT 1`,
+        id, ...supportedDrivers);
       if (!job) {
         const due = get(db,
-          "SELECT t.* FROM config_backup_targets t WHERE t.agent_id = ? AND t.enabled = 1 AND t.next_due_at IS NOT NULL AND t.next_due_at <= ? AND (? = 1 OR t.driver <> 'aruba_aoscx') AND NOT EXISTS (SELECT 1 FROM config_backup_jobs j WHERE j.target_id = t.id AND j.state IN ('queued','leased')) ORDER BY t.next_due_at LIMIT 1",
-          id, at, canCollectAoscx);
+          `SELECT t.* FROM config_backup_targets t WHERE t.agent_id = ? AND t.enabled = 1 AND t.next_due_at IS NOT NULL AND t.next_due_at <= ? AND ${driverCondition} AND NOT EXISTS (SELECT 1 FROM config_backup_jobs j WHERE j.target_id = t.id AND j.state IN ('queued','leased')) ORDER BY t.next_due_at LIMIT 1`,
+          id, at, ...supportedDrivers);
         if (due) {
           job = { id: randomUUID(), target_id: due.id };
           run(db, "INSERT INTO config_backup_jobs (id,target_id,agent_id,state,manual,created_at) VALUES (?,?,?,'queued',0,?)",
