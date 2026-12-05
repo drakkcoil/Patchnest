@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-var version = "0.5.13"
+var version = "0.5.15"
 
 type apiClient struct {
 	baseURL string
@@ -32,6 +32,7 @@ type registration struct {
 	SiteName string `json:"siteName,omitempty"`
 	TenantID string `json:"tenantId,omitempty"`
 	ScanCursor uint64 `json:"scanCursor,omitempty"`
+	ScanScope string `json:"scanScope,omitempty"`
 	SNMPCursor uint64 `json:"snmpCursor,omitempty"`
 }
 
@@ -47,7 +48,19 @@ var errObservationTooLarge = errors.New("observation exceeds request size")
 
 type remoteConfig struct {
 	Revision int `json:"revision"`
+	Discovery *remoteDiscoveryConfig `json:"discovery"`
 	SNMP snmpSettings `json:"snmp"`
+}
+
+// A nil discovery override keeps the settings installed on this agent. An
+// override replaces the network scope while omitted tuning fields retain the
+// installed values. This lets the web app add private VLAN subnets without
+// reinstalling or restarting the Windows service.
+type remoteDiscoveryConfig struct {
+	Networks []string `json:"networks"`
+	Ports *[]int `json:"ports,omitempty"`
+	ScanInterval *string `json:"scanInterval,omitempty"`
+	MaxHosts *int `json:"maxHosts,omitempty"`
 }
 
 func newAPIClient(serverURL, caCertFile string) (*apiClient, error) {
@@ -174,8 +187,13 @@ func boundedObservation(observedAt string, hosts []host, switches []switchObserv
 }
 
 func (a *apiClient) fetchConfig(ctx context.Context, registered registration) (remoteConfig, error) {
+	return a.fetchConfigWithPoll(ctx, registered, false)
+}
+
+func (a *apiClient) fetchConfigWithPoll(ctx context.Context, registered registration, quietPoll bool) (remoteConfig, error) {
 	var result remoteConfig
 	path := "/api/agents/" + url.PathEscape(registered.AgentID) + "/config"
+	if quietPoll { path += "?poll=1" }
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.baseURL+path, nil)
 	if err != nil {
 		return result, fmt.Errorf("create config request: %w", err)

@@ -201,6 +201,8 @@ function mapAgent(row: Row): Row {
     lastSeenAt: row.last_seen_at, createdAt: row.created_at, deviceCount: row.device_count ?? 0,
     arch: row.architecture || null, installType: row.install_type || null,
     networks: parseJsonList(row.configured_networks_json), scanInterval: row.scan_interval || null,
+    configRevision: row.config_revision ?? 0,
+    appliedConfigRevision: row.applied_config_revision ?? null,
     totalAuthorizedHosts: row.total_authorized_hosts ?? null, maxHosts: row.max_hosts ?? null,
     deviceFreshnessMs: row.device_freshness_ms ?? activeWindowMs,
     deviceFreshnessCapped: Boolean(row.device_freshness_capped),
@@ -822,8 +824,9 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     const query = request.query as JsonObject;
     const siteId = query.siteId === undefined || query.siteId === '' ? null :
       tenancy.site(tenant.id, stringValue(query.siteId, 'siteId', 100)).id;
-    const rows = all(db, `SELECT a.*,s.name AS site_name,COUNT(d.id) AS device_count FROM agents a
+    const rows = all(db, `SELECT a.*,s.name AS site_name,ac.revision AS config_revision,COUNT(d.id) AS device_count FROM agents a
       LEFT JOIN devices d ON d.agent_id = a.id AND d.tenant_id = a.tenant_id
+      LEFT JOIN agent_configs ac ON ac.agent_id = a.id
       LEFT JOIN sites s ON s.id = a.site_id WHERE a.tenant_id = ?
       ${siteId ? 'AND a.site_id = ?' : ''} GROUP BY a.id ORDER BY a.name COLLATE NOCASE`,
     ...(siteId ? [tenant.id, siteId] : [tenant.id]));
@@ -832,8 +835,9 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
   app.get('/api/agents/:id', async (request) => {
     const tenant = await tenancy.select(request);
     const { id } = request.params as { id: string };
-    const row = get(db, `SELECT a.*,s.name AS site_name,COUNT(d.id) AS device_count FROM agents a
+    const row = get(db, `SELECT a.*,s.name AS site_name,ac.revision AS config_revision,COUNT(d.id) AS device_count FROM agents a
       LEFT JOIN devices d ON d.agent_id = a.id AND d.tenant_id = a.tenant_id
+      LEFT JOIN agent_configs ac ON ac.agent_id = a.id
       LEFT JOIN sites s ON s.id = a.site_id WHERE a.id = ? AND a.tenant_id = ? GROUP BY a.id`, id, tenant.id);
     return row ? mapAgent(row) : fail('Not found', 404);
   });
@@ -870,8 +874,9 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     const timestamp = now();
     run(db, 'UPDATE agents SET auto_update = ?, desired_version = ?, desired_version_at = ? WHERE id = ? AND tenant_id = ?',
       body.autoUpdate ? 1 : 0, desiredVersion, desiredVersion ? timestamp : null, id, tenant.id);
-    const row = get(db, `SELECT a.*,s.name AS site_name,COUNT(d.id) AS device_count FROM agents a
+    const row = get(db, `SELECT a.*,s.name AS site_name,ac.revision AS config_revision,COUNT(d.id) AS device_count FROM agents a
       LEFT JOIN devices d ON d.agent_id = a.id AND d.tenant_id = a.tenant_id
+      LEFT JOIN agent_configs ac ON ac.agent_id = a.id
       LEFT JOIN sites s ON s.id = a.site_id WHERE a.id = ? AND a.tenant_id = ? GROUP BY a.id`, id, tenant.id);
     return mapAgent(row!);
   });
@@ -880,7 +885,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     const previous = authenticatedAgent(db, id, request.headers.authorization);
     const body = bodyObject(request.body);
     for (const key of Object.keys(body)) {
-      if (!['version', 'os', 'arch', 'hostname', 'installType', 'networks', 'scanInterval',
+      if (!['version', 'os', 'arch', 'hostname', 'installType', 'networks', 'scanInterval', 'appliedConfigRevision',
         'totalAuthorizedHosts', 'maxHosts', 'updateCheckInterval',
         'updateEnabled', 'updateState', 'updateError', 'siteId', 'siteName', 'tenantId'].includes(key)) fail(`Unknown field: ${key}`);
     }
@@ -896,6 +901,8 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     if (!Array.isArray(body.networks) || body.networks.length > 64) fail('networks must be an array of at most 64 IPv4 CIDRs, ranges, or addresses');
     const networks = body.networks.map((network, index) => stringValue(network, `networks[${index}]`, 50));
     const scanInterval = stringValue(body.scanInterval, 'scanInterval', 50);
+    const appliedConfigRevision = body.appliedConfigRevision === undefined || body.appliedConfigRevision === null ? null :
+      integerValue(body.appliedConfigRevision, 'appliedConfigRevision', 0, 2_147_483_647);
     const hasScopeMetadata = body.totalAuthorizedHosts !== undefined || body.maxHosts !== undefined;
     const totalAuthorizedHosts = hasScopeMetadata ? integerValue(body.totalAuthorizedHosts, 'totalAuthorizedHosts', 1, 2 ** 32) : null;
     const maxHosts = hasScopeMetadata ? integerValue(body.maxHosts, 'maxHosts', 1, 4096) : null;
@@ -917,10 +924,10 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
       ['downloading', 'applying'].includes(String(previous.update_state));
     const lastUpdateAt = updateInstalled ? timestamp : previous.last_update_at;
     run(db, `UPDATE agents SET version = ?, hostname = ?, platform = ?, architecture = ?, install_type = ?,
-      configured_networks_json = ?, scan_interval = ?, total_authorized_hosts = ?, max_hosts = ?,
+      configured_networks_json = ?, scan_interval = ?, applied_config_revision = ?, total_authorized_hosts = ?, max_hosts = ?,
       device_freshness_ms = ?, device_freshness_capped = ?, update_check_interval = ?, update_enabled = ?, update_state = ?, update_error = ?,
       update_status_at = ?, last_update_at = ?, last_seen_at = ? WHERE id = ?`,
-      version, hostname, os, arch, installType, JSON.stringify(networks), scanInterval,
+      version, hostname, os, arch, installType, JSON.stringify(networks), scanInterval, appliedConfigRevision,
       totalAuthorizedHosts, maxHosts, freshness.windowMs, freshness.capped ? 1 : 0, updateCheckInterval,
       body.updateEnabled ? 1 : 0, updateState, updateError, timestamp,
       lastUpdateAt ? String(lastUpdateAt) : null, timestamp, id);
@@ -990,8 +997,11 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
         message: 'The server could not deliver discovery settings. Check PATCHNEST_CREDENTIAL_KEY and stored agent configuration.' }]);
       throw error;
     }
-    if (agentAuthenticated) recordServerEvents(id, [{ level: 'info', category: 'configuration',
-      code: 'config_delivered', message: `Discovery settings delivered: revision ${config.revision}, SNMP ${config.snmp.enabled ? 'enabled' : 'disabled'}, ${config.snmp.targets.length} switch targets, automatic discovery ${config.snmp.autoDiscover ? 'enabled' : 'disabled'} (${config.snmp.discoveryProfiles.length} profiles).` }]);
+    // Idle checks happen more often than scans. Keep their successful delivery
+    // out of the bounded activity history; failures must still be visible.
+    const quietPoll = (request.query as { poll?: unknown }).poll === '1';
+    if (agentAuthenticated && !quietPoll) recordServerEvents(id, [{ level: 'info', category: 'configuration',
+      code: 'config_delivered', message: `Discovery settings delivered: revision ${config.revision}, scan scope ${config.discovery ? `${config.discovery.networks.length} segments` : 'installed local settings'}, SNMP ${config.snmp.enabled ? 'enabled' : 'disabled'}, ${config.snmp.targets.length} switch targets, automatic discovery ${config.snmp.autoDiscover ? 'enabled' : 'disabled'} (${config.snmp.discoveryProfiles.length} profiles).` }]);
     return agentAuthenticated ? config : redactAgentConfig(config);
   });
   app.patch('/api/agents/:id/config', async (request) => {
@@ -1000,7 +1010,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     if (!get(db, 'SELECT id FROM agents WHERE id = ? AND tenant_id = ?', id, tenant.id)) fail('Agent not found', 404);
     const config = writeAgentConfig(db, id, request.body, credentialKey);
     recordServerEvents(id, [{ level: 'info', category: 'configuration', code: 'config_saved',
-      message: `Discovery settings saved: revision ${config.revision}, SNMP ${config.snmp.enabled ? 'enabled' : 'disabled'}, ${config.snmp.targets.length} switch targets, automatic discovery ${config.snmp.autoDiscover ? 'enabled' : 'disabled'} (${config.snmp.discoveryProfiles.length} profiles).` }]);
+      message: `Discovery settings saved: revision ${config.revision}, scan scope ${config.discovery ? `${config.discovery.networks.length} segments` : 'installed local settings'}, SNMP ${config.snmp.enabled ? 'enabled' : 'disabled'}, ${config.snmp.targets.length} switch targets, automatic discovery ${config.snmp.autoDiscover ? 'enabled' : 'disabled'} (${config.snmp.discoveryProfiles.length} profiles).` }]);
     return redactAgentConfig(config);
   });
   app.get('/api/agents/:id/topology', async (request) => {

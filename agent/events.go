@@ -87,6 +87,9 @@ func (a *apiClient) reportEventsBestEffort(ctx context.Context, registered regis
 
 func configEvent(remote remoteConfig, err error) agentEvent {
 	if err != nil {
+		if errors.Is(err, errInvalidRemoteDiscovery) {
+			return newAgentEvent("error", "discovery_config", "Web-managed scan scope is invalid; using the installed local networks.", "")
+		}
 		message := "Could not fetch discovery settings; check the API connection and agent authorization."
 		if match := serverStatusPattern.FindStringSubmatch(err.Error()); match != nil {
 			message = "Could not fetch discovery settings (HTTP " + match[1] + ")."

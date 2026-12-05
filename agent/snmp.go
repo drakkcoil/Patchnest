@@ -15,8 +15,8 @@ import (
 )
 
 // SNMP targets and automatic credential profiles are supplied by the web app
-// on each scan. The local networks in config.json remain the agent's
-// authorization boundary; remote settings cannot expand its contact scope.
+// on each scan. The effective discovery scope is validated before polling;
+// web-managed scopes may add private/local ranges but never public ranges.
 type snmpSettings struct {
 	Enabled           bool                   `json:"enabled"`
 	Targets           []snmpTarget           `json:"targets"`
@@ -26,7 +26,7 @@ type snmpSettings struct {
 
 // Discovery profiles carry reusable credentials, while the authorized host
 // sweep and neighbors reported by configured switches supply the addresses.
-// No address from the web app can expand the local network authorization.
+// Candidates are constrained to the agent's current effective scan scope.
 type snmpDiscoveryProfile struct {
 	ID            string      `json:"id"`
 	Name          string      `json:"name"`

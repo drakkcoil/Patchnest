@@ -42,8 +42,16 @@ interface DiscoveryProfile extends SnmpSettings {
   name: string;
 }
 
+interface ScanSettings {
+  networks: string[];
+  ports?: number[];
+  scanInterval?: string;
+  maxHosts?: number;
+}
+
 export interface AgentDiscoveryConfig {
   revision: number;
+  discovery: ScanSettings | null;
   snmp: { enabled: boolean; autoDiscover: boolean; discoveryProfiles: DiscoveryProfile[]; targets: SnmpTarget[] };
 }
 
@@ -82,7 +90,8 @@ const privProtocols = ['DES', 'AES', 'AES192', 'AES256', 'AES192C', 'AES256C'] a
 const collectKeys = ['system', 'interfaces', 'lldp', 'cdp', 'fdb'] as const;
 
 export function emptyAgentConfig(): AgentDiscoveryConfig {
-  return { revision: 0, snmp: { enabled: false, autoDiscover: false, discoveryProfiles: [], targets: [] } };
+  return { revision: 0, discovery: null,
+    snmp: { enabled: false, autoDiscover: false, discoveryProfiles: [], targets: [] } };
 }
 
 function encryptionKey(secret: string | undefined): Buffer {
@@ -119,10 +128,83 @@ export function readAgentConfig(db: PatchnestDatabase, agentId: string, secret: 
   const config = decrypt(row.ciphertext, secret);
   // Configurations saved before automatic discovery existed remain usable by
   // both older agents and the current web application.
-  return { ...config, snmp: { ...config.snmp,
+  return { ...config, discovery: config.discovery ?? null, snmp: { ...config.snmp,
     autoDiscover: config.snmp.autoDiscover ?? false,
     discoveryProfiles: config.snmp.discoveryProfiles ?? [],
   } };
+}
+
+function ipv4Number(value: string): number | null {
+  if (isIP(value) !== 4) return null;
+  return value.split('.').reduce((number, octet) => number * 256 + Number(octet), 0);
+}
+
+function scanRange(value: string): [number, number] | null {
+  if (value.includes('-')) {
+    const parts = value.split('-');
+    if (parts.length !== 2) return null;
+    const start = ipv4Number(parts[0].trim());
+    const end = ipv4Number(parts[1].trim());
+    return start !== null && end !== null && start <= end ? [start, end] : null;
+  }
+  if (value.includes('/')) {
+    const parts = value.split('/');
+    if (parts.length !== 2 || !/^(?:0|[1-9]|[12][0-9]|3[0-2])$/.test(parts[1])) return null;
+    const address = ipv4Number(parts[0]);
+    if (address === null) return null;
+    const size = 2 ** (32 - Number(parts[1]));
+    const network = Math.floor(address / size) * size;
+    // Match the agent: CIDRs larger than /31 omit network and broadcast addresses.
+    return size > 2 ? [network + 1, network + size - 2] : [network, network + size - 1];
+  }
+  const address = ipv4Number(value);
+  return address === null ? null : [address, address];
+}
+
+const localIPv4Blocks: [number, number][] = [
+  ['10.0.0.0', '10.255.255.255'], ['100.64.0.0', '100.127.255.255'],
+  ['127.0.0.0', '127.255.255.255'], ['169.254.0.0', '169.254.255.255'],
+  ['172.16.0.0', '172.31.255.255'], ['192.168.0.0', '192.168.255.255'],
+].map(([start, end]) => [ipv4Number(start)!, ipv4Number(end)!]);
+
+function parseScanSettings(value: unknown): ScanSettings | null {
+  if (value === null) return null;
+  const input = object(value, 'discovery');
+  for (const key of Object.keys(input)) {
+    if (!['networks', 'ports', 'scanInterval', 'maxHosts'].includes(key)) fail(`discovery.${key} is not supported`);
+  }
+  if (!Array.isArray(input.networks) || input.networks.length < 1 || input.networks.length > 64)
+    fail('discovery.networks must contain 1 to 64 IPv4 CIDRs, addresses, or ranges');
+  const networks = input.networks.map((network, index) => {
+    const entry = str(network, `discovery.networks[${index}]`, 50, true);
+    const bounds = scanRange(entry);
+    if (!bounds) fail(`discovery.networks[${index}] must be an IPv4 CIDR, address, or inclusive start-end range`);
+    if (!localIPv4Blocks.some(([start, end]) => bounds[0] >= start && bounds[1] <= end))
+      fail(`discovery.networks[${index}] must stay within a private or local IPv4 block`);
+    return entry;
+  });
+  if (new Set(networks).size !== networks.length) fail('discovery.networks must not contain duplicate entries');
+  const result: ScanSettings = { networks };
+  if (input.ports !== undefined) {
+    if (!Array.isArray(input.ports) || input.ports.length < 1 || input.ports.length > 32)
+      fail('discovery.ports must contain 1 to 32 TCP ports');
+    result.ports = input.ports.map((port, index) => int(port, `discovery.ports[${index}]`, 1, 65535));
+    if (new Set(result.ports).size !== result.ports.length) fail('discovery.ports must be unique');
+  }
+  if (input.scanInterval !== undefined) {
+    const interval = str(input.scanInterval, 'discovery.scanInterval', 50, true);
+    if (!/^(?:\d+(?:\.\d+)?(?:ms|s|m|h))+$/.test(interval))
+      fail('discovery.scanInterval must be a duration such as 15m or 1h30m');
+    const parts = interval.matchAll(/(\d+(?:\.\d+)?)(ms|s|m|h)/g);
+    let milliseconds = 0;
+    for (const [, amount, unit] of parts) milliseconds += Number(amount) *
+      ({ ms: 1, s: 1000, m: 60_000, h: 3_600_000 } as Record<string, number>)[unit];
+    if (!Number.isFinite(milliseconds) || milliseconds < 60_000 || milliseconds > 7 * 24 * 3_600_000)
+      fail('discovery.scanInterval must be between 1m and 168h');
+    result.scanInterval = interval;
+  }
+  if (input.maxHosts !== undefined) result.maxHosts = int(input.maxHosts, 'discovery.maxHosts', 1, 4096);
+  return result;
 }
 
 function preservedSecret(input: JsonObject, key: 'community' | 'authPassword' | 'privPassword', previous: SnmpSettings | undefined, name: string): string {
@@ -195,7 +277,7 @@ export function writeAgentConfig(db: PatchnestDatabase, agentId: string, body: u
   if (input.revision !== undefined && int(input.revision, 'revision', 0, 2_147_483_647) !== current.revision) {
     fail('Discovery configuration changed; reload before saving', 409);
   }
-  const snmp = object(input.snmp, 'snmp');
+  const snmp = input.snmp === undefined ? current.snmp as unknown as JsonObject : object(input.snmp, 'snmp');
   const enabled = bool(snmp.enabled, 'snmp.enabled');
   const values = snmp.targets;
   if (!Array.isArray(values) || values.length > 32) fail('snmp.targets must be an array of at most 32 targets');
@@ -213,7 +295,8 @@ export function writeAgentConfig(db: PatchnestDatabase, agentId: string, body: u
     fail('Discovery profiles must have unique IDs');
   if (autoDiscover && !enabled) fail('Enable SNMP to use automatic discovery');
   if (autoDiscover && !discoveryProfiles.length) fail('Automatic discovery requires at least one SNMP credential profile');
-  const config: AgentDiscoveryConfig = { revision: current.revision + 1,
+  const discovery = input.discovery === undefined ? current.discovery : parseScanSettings(input.discovery);
+  const config: AgentDiscoveryConfig = { revision: current.revision + 1, discovery,
     snmp: { enabled, autoDiscover, discoveryProfiles, targets } };
   const ciphertext = encrypt(config, secret);
   db.exec('BEGIN IMMEDIATE');
@@ -242,6 +325,7 @@ export function writeAgentConfig(db: PatchnestDatabase, agentId: string, body: u
 export function redactAgentConfig(config: AgentDiscoveryConfig): JsonObject {
   return {
     revision: config.revision,
+    discovery: config.discovery,
     snmp: {
       enabled: config.snmp.enabled,
       autoDiscover: config.snmp.autoDiscover,

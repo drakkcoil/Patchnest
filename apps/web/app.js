@@ -659,6 +659,20 @@ async function loadAgentActivity(id) {
     loadedAt: new Date().toISOString() };
   if (!state.modal) render();
 }
+async function loadAgentStatus() {
+  if (state.demo) { render(); return; }
+  const tenantId = state.selectedTenantId;
+  const siteId = state.selectedSiteId;
+  try {
+    const result = await api(`/api/agents${siteQuery()}`);
+    if (tenantId === state.selectedTenantId && siteId === state.selectedSiteId) {
+      state.data.agents = result.items || [];
+      render();
+    }
+  } catch (err) {
+    notify(`Agent status could not be refreshed: ${err.message}`, true);
+  }
+}
 async function loadAgentReleases(force = false) {
   if (state.releasesLoaded && !force) return;
   if (state.demo) {
@@ -1449,7 +1463,7 @@ function renderSites() {
         online ? `${n(online)} agent${online === 1 ? "" : "s"} online` : "No agents online";
     return `<article class="site-card ${selected ? "selected" : ""}"><div class="site-card-top"><span class="site-icon">${svg("location", 23)}</span><span class="site-card-status">${statusText}</span></div><h2>${esc(site.name)}</h2><p>${esc(site.location || "Location not specified")}</p><div class="site-metrics"><div><strong>${n(deviceCount)}</strong><span>devices</span></div><div><strong>${n(site.rackCount ?? state.data.racks.filter((rack) => rack.siteId === site.id).length)}</strong><span>racks</span></div><div><strong>${n(agentCount)}</strong><span>agents</span></div></div><div class="site-card-actions"><button class="btn small ${selected ? "quiet" : "primary"}" data-action="view-site" data-id="${esc(site.id)}">${selected ? "Viewing site" : "View site"}</button><button class="btn small quiet" data-action="show-install" data-id="${esc(site.id)}">Install agent</button>${managed ? `<button class="btn small quiet" data-action="site-enrollment-key" data-id="${esc(site.id)}">Agent key</button><button class="icon-button" data-action="edit-site" data-id="${esc(site.id)}" aria-label="Edit ${esc(site.name)}">${svg("edit", 17)}</button>` : ""}</div></article>`;
   }).join("");
-  return `${pageHeader("SITE DIRECTORY", "Sites & locations", `A clear view of every place in ${tenant?.name || "your workspace"}. Deploy an agent at each site to keep its network current.`, managed ? `<button class="btn primary" data-action="new-site">${svg("plus", 17)} Add site</button>` : "")}${sites.length ? `<div class="site-grid">${cards}</div>` : `<section class="panel site-empty">${empty("Give your first site a name", "Sites keep local agents and inventory in the right place.", managed ? `<button class="btn primary" data-action="new-site">Create site</button>` : "", "location")}</section>`}<section class="panel site-how"><div><span class="site-how-icon">${svg("agent", 23)}</span><div><p class="eyebrow">DISCOVERY BY LOCATION</p><h2>One site. One local view.</h2><p>Install a Patchnest agent inside each site's network. Use its enrollment key and enter authorized IPv4 CIDRs or inclusive address ranges in the installer. By default, scans cover up to 1,024 addresses per pass and rotate through larger scopes. Configure switch polling from Agents.</p></div></div><button class="btn quiet" data-action="show-install">Agent setup</button></section>${state.tenancy?.mode === "managed" ? renderTenantPanel() : ""}`;
+  return `${pageHeader("SITE DIRECTORY", "Sites & locations", `A clear view of every place in ${tenant?.name || "your workspace"}. Deploy an agent at each site to keep its network current.`, managed ? `<button class="btn primary" data-action="new-site">${svg("plus", 17)} Add site</button>` : "")}${sites.length ? `<div class="site-grid">${cards}</div>` : `<section class="panel site-empty">${empty("Give your first site a name", "Sites keep local agents and inventory in the right place.", managed ? `<button class="btn primary" data-action="new-site">Create site</button>` : "", "location")}</section>`}<section class="panel site-how"><div><span class="site-how-icon">${svg("agent", 23)}</span><div><p class="eyebrow">DISCOVERY BY LOCATION</p><h2>One site. One local view.</h2><p>Install a Patchnest agent inside each site's network. Use its enrollment key and enter initial IPv4 CIDRs or inclusive address ranges in the installer. You can manage additional routed VLAN subnets from the web app later. By default, scans cover up to 1,024 addresses per pass and rotate through larger scopes. Configure switch polling from Agents.</p></div></div><button class="btn quiet" data-action="show-install">Agent setup</button></section>${state.tenancy?.mode === "managed" ? renderTenantPanel() : ""}`;
 }
 function renderTenantPanel() {
   const tenant = state.tenancy?.tenant;
@@ -1505,12 +1519,12 @@ function renderAgentDownloads() {
   const windows = `${agentAssetLink(release, "Patchnest-Agent-Setup-amd64.exe", "Download for x64", true)}${agentAssetLink(release, "Patchnest-Agent-Setup-arm64.exe", "Download for ARM64")}`;
   const linux = agentAssetLink(release, "install-linux.sh", "Download installer", true);
   const binaries = `${agentAssetLink(release, "patchnest-agent-linux-amd64", "amd64 binary")}${agentAssetLink(release, "patchnest-agent-linux-arm64", "arm64 binary")}${agentAssetLink(release, "LICENSE", "License")}${agentAssetLink(release, "SHA256SUMS", "SHA256SUMS")}`;
-  return `<section class="panel agent-downloads" aria-label="Agent downloads"><div class="agent-downloads-head"><div><p class="eyebrow">DOWNLOAD THE AGENT</p><h2>Start discovery at a site.</h2><p>Choose a machine on the local network. Each installer asks for the site's enrollment key and authorized IPv4 CIDRs or inclusive ranges. Larger scopes rotate through scans of up to 1,024 addresses per pass by default.</p></div><span class="agent-download-version">${svg("check", 15)}${statusText}</span></div>${release ? `<div class="agent-download-grid"><article class="agent-download-card"><span class="agent-download-icon">${svg("devices", 23)}</span><p class="eyebrow">WINDOWS</p><h3>Guided setup</h3><p>Run the installer as an administrator. It configures and starts the agent for you.</p><div class="agent-download-actions">${windows}</div><small>Use x64 for most PCs, or ARM64 for Windows on ARM.</small></article><article class="agent-download-card"><span class="agent-download-icon">${svg("server", 23)}</span><p class="eyebrow">LINUX</p><h3>Installer or terminal</h3><p>Download the script or use <code>wget</code> to get the matching binary and installer together. Setup prompts for site and authorized IPv4 CIDRs or inclusive ranges, then creates a systemd service.</p><div class="agent-download-actions">${linux}${command ? `<button class="btn quiet" data-action="copy-linux-wget">${svg("copy", 16)}Copy wget install</button>` : ""}</div><div class="agent-binary-links"><span>Direct downloads</span>${binaries}</div></article></div>` : `<div class="agent-download-unavailable"><span>${svg("info", 22)}</span><div><strong>${state.releaseLoading ? "Loading official packages" : "Packages could not be loaded"}</strong><p>${state.releaseError ? esc(state.releaseError) : state.releaseLoading ? "The latest Windows and Linux downloads will appear here shortly." : "Try again, or open the official release page."}</p></div><button class="btn quiet" data-action="refresh-agent-releases">Retry</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/releases/latest" target="_blank" rel="noopener">Official release</a></div>`}${renderAgentTrustNotice()}<div class="agent-download-foot"><span>${svg("location", 16)}${context} Use its enrollment key when prompted.</span><button class="btn quiet" data-action="show-install">Site setup & instructions ${svg("chevron", 15)}</button></div></section>`;
+  return `<section class="panel agent-downloads" aria-label="Agent downloads"><div class="agent-downloads-head"><div><p class="eyebrow">DOWNLOAD THE AGENT</p><h2>Start discovery at a site.</h2><p>Choose a machine on the local network. Each installer asks for the site's enrollment key and authorized IPv4 CIDRs or inclusive ranges. Add more routed subnet and VLAN scopes later from the web app without reinstalling. Larger scopes rotate through scans of up to 1,024 addresses per pass by default.</p></div><span class="agent-download-version">${svg("check", 15)}${statusText}</span></div>${release ? `<div class="agent-download-grid"><article class="agent-download-card"><span class="agent-download-icon">${svg("devices", 23)}</span><p class="eyebrow">WINDOWS</p><h3>Guided setup</h3><p>Run the installer as an administrator. It configures and starts the agent for you.</p><div class="agent-download-actions">${windows}</div><small>Use x64 for most PCs, or ARM64 for Windows on ARM.</small></article><article class="agent-download-card"><span class="agent-download-icon">${svg("server", 23)}</span><p class="eyebrow">LINUX</p><h3>Installer or terminal</h3><p>Download the script or use <code>wget</code> to get the matching binary and installer together. Setup prompts for site and authorized IPv4 CIDRs or inclusive ranges, then creates a systemd service.</p><div class="agent-download-actions">${linux}${command ? `<button class="btn quiet" data-action="copy-linux-wget">${svg("copy", 16)}Copy wget install</button>` : ""}</div><div class="agent-binary-links"><span>Direct downloads</span>${binaries}</div></article></div>` : `<div class="agent-download-unavailable"><span>${svg("info", 22)}</span><div><strong>${state.releaseLoading ? "Loading official packages" : "Packages could not be loaded"}</strong><p>${state.releaseError ? esc(state.releaseError) : state.releaseLoading ? "The latest Windows and Linux downloads will appear here shortly." : "Try again, or open the official release page."}</p></div><button class="btn quiet" data-action="refresh-agent-releases">Retry</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/releases/latest" target="_blank" rel="noopener">Official release</a></div>`}${renderAgentTrustNotice()}<div class="agent-download-foot"><span>${svg("location", 16)}${context} Use its enrollment key when prompted.</span><button class="btn quiet" data-action="show-install">Site setup & instructions ${svg("chevron", 15)}</button></div></section>`;
 }
 function renderAgents() {
   const agents = state.data.agents;
   const selected = byId(state.selectedAgentId, agents) || agents[0];
-  return `${pageHeader("Local discovery", "Agents & discovery", "See what is connected, then collect device identity and port evidence automatically.", `<button class="btn primary" data-action="show-install">${svg("download")}Download agent</button>`)}${renderAgentDownloads()}<section class="discovery-hero"><div><p class="eyebrow">BEYOND AN IP SCAN</p><h2>Follow the signal<br>to the switch port.</h2><p>SNMP gives Patchnest interface and forwarding data. LLDP and CDP reveal announced neighbors, so you can see both ends of a connection when equipment reports them.</p></div><div class="discovery-hero-art" aria-hidden="true"><span>${svg("switch", 29)}</span><i></i><span>${svg("network", 24)}</span><i></i><span>${svg("devices", 24)}</span></div></section><div class="discovery-capabilities"><div><span class="cap-icon">${svg("activity")}</span><strong>SNMP v1, v2c & v3</strong><small>Credential profiles and per-device overrides</small></div><div><span class="cap-icon">${svg("link")}</span><strong>LLDP & CDP</strong><small>Neighbor and local-port evidence</small></div><div><span class="cap-icon">${svg("switch")}</span><strong>Port & MAC tables</strong><small>Interfaces and forwarding entries</small></div></div>${agents.length ? `<div class="section-intro"><div><p class="eyebrow">COLLECTORS</p><h2>Your agents</h2></div><span>${n(agents.length)} enrolled</span></div><div class="agent-grid">${agents.map((a) => `<section class="panel agent-card agent-card-new ${selected?.id === a.id ? "selected" : ""}"><button type="button" class="agent-pick" data-agent="${esc(a.id)}" aria-label="View ${esc(a.name || a.hostname || "agent")}"><span class="agent-icon">${svg("agent")}</span><span class="agent-identity"><strong>${esc(a.name || a.hostname || "Unnamed agent")}</strong><small>${esc([siteName(a.siteId), a.hostname, a.platform || a.os].filter(Boolean).join(" · "))}</small></span></button><div class="agent-card-side">${status(a.status)}<small>Last seen ${esc(dateAgo(a.lastSeenAt))}</small><button class="btn small quiet" data-action="configure-agent" data-id="${esc(a.id)}">${svg("settings", 15)}Configure</button></div></section>`).join("")}</div>${renderAgentOperations(selected)}${renderAgentTopology(selected)}${renderAgentActivity(selected)}` : ""}<section class="panel onboarding discovery-onboarding"><p class="eyebrow">GET CONNECTED</p><h2>${agents.length ? "Expand your view" : "Bring your network into view"}</h2><p>Install a Patchnest agent at each site on a Windows or Linux machine inside that local network. Set authorized IPv4 CIDRs and inclusive ranges locally, then add SNMP credential profiles here. The agent probes discovered devices, reads available identity and port data, and rotates through larger scopes. It connects outbound and applies saved settings on its next poll.</p><div class="steps"><div class="step"><span class="step-num">1</span><h3>Install</h3><p>Run the lightweight collector on a local host.</p></div><div class="step"><span class="step-num">2</span><h3>Configure</h3><p>Enable automatic SNMP discovery and add read-only credentials.</p></div><div class="step"><span class="step-num">3</span><h3>Explore</h3><p>Inspect device identities, neighbors, interfaces, and learned MAC addresses.</p></div></div><div class="detail-actions"><button class="btn primary" data-action="show-install">View setup instructions</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Agent source</a></div></section>`;
+  return `${pageHeader("Local discovery", "Agents & discovery", "See what is connected, then collect device identity and port evidence automatically.", `<button class="btn primary" data-action="show-install">${svg("download")}Download agent</button>`)}${renderAgentDownloads()}<section class="discovery-hero"><div><p class="eyebrow">BEYOND AN IP SCAN</p><h2>Follow the signal<br>to the switch port.</h2><p>SNMP gives Patchnest interface and forwarding data. LLDP and CDP reveal announced neighbors, so you can see both ends of a connection when equipment reports them.</p></div><div class="discovery-hero-art" aria-hidden="true"><span>${svg("switch", 29)}</span><i></i><span>${svg("network", 24)}</span><i></i><span>${svg("devices", 24)}</span></div></section><div class="discovery-capabilities"><div><span class="cap-icon">${svg("activity")}</span><strong>SNMP v1, v2c & v3</strong><small>Credential profiles and per-device overrides</small></div><div><span class="cap-icon">${svg("link")}</span><strong>LLDP & CDP</strong><small>Neighbor and local-port evidence</small></div><div><span class="cap-icon">${svg("switch")}</span><strong>Port & MAC tables</strong><small>Interfaces and forwarding entries</small></div></div>${agents.length ? `<div class="section-intro"><div><p class="eyebrow">COLLECTORS</p><h2>Your agents</h2></div><span>${n(agents.length)} enrolled</span></div><div class="agent-grid">${agents.map((a) => `<section class="panel agent-card agent-card-new ${selected?.id === a.id ? "selected" : ""}"><button type="button" class="agent-pick" data-agent="${esc(a.id)}" aria-label="View ${esc(a.name || a.hostname || "agent")}"><span class="agent-icon">${svg("agent")}</span><span class="agent-identity"><strong>${esc(a.name || a.hostname || "Unnamed agent")}</strong><small>${esc([siteName(a.siteId), a.hostname, a.platform || a.os].filter(Boolean).join(" · "))}</small></span></button><div class="agent-card-side">${status(a.status)}<small>Last seen ${esc(dateAgo(a.lastSeenAt))}</small><button class="btn small quiet" data-action="configure-agent" data-id="${esc(a.id)}">${svg("settings", 15)}Configure</button></div></section>`).join("")}</div>${renderAgentOperations(selected)}${renderAgentTopology(selected)}${renderAgentActivity(selected)}` : ""}<section class="panel onboarding discovery-onboarding"><p class="eyebrow">GET CONNECTED</p><h2>${agents.length ? "Expand your view" : "Bring your network into view"}</h2><p>Install a Patchnest agent at each site on a Windows or Linux machine inside that local network. Set the initial IPv4 scope during installation, then add or change subnet and VLAN ranges here alongside SNMP credentials. The agent probes discovered devices, reads available identity and port data, and rotates through larger scopes. It connects outbound and applies saved settings on its next poll.</p><div class="steps"><div class="step"><span class="step-num">1</span><h3>Install</h3><p>Run the lightweight collector on a local host.</p></div><div class="step"><span class="step-num">2</span><h3>Configure</h3><p>Enable automatic SNMP discovery and add read-only credentials.</p></div><div class="step"><span class="step-num">3</span><h3>Explore</h3><p>Inspect device identities, neighbors, interfaces, and learned MAC addresses.</p></div></div><div class="detail-actions"><button class="btn primary" data-action="show-install">View setup instructions</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Agent source</a></div></section>`;
 }
 function agentDurationMs(raw) {
   if (!raw || typeof raw !== "string") return null;
@@ -1532,6 +1546,12 @@ function expectedNextAgentCheck(agent) {
   if (!Number.isFinite(left) || left <= 0) return "Estimated next check is due now";
   return `Estimated next check in about ${Math.max(1, Math.ceil(left / 60000))} min`;
 }
+function agentSupportsWebScope(agent) {
+  const match = String(agent?.version || "").replace(/^v/, "").match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!match) return false;
+  const [, major, minor, patch] = match.map(Number);
+  return major > 0 || minor > 5 || (minor === 5 && patch >= 15);
+}
 function renderAgentOperations(agent) {
   if (!agent) return "";
   const current = agent.version || "Not reported yet";
@@ -1550,7 +1570,17 @@ function renderAgentOperations(agent) {
   const releaseMessage = state.releaseLoading ? "Checking official releases…" : state.releaseError ? `Release catalog unavailable: ${esc(state.releaseError)}` : state.agentReleases.length ? `${n(state.agentReleases.length)} verified releases available` : "No complete official release is available yet.";
   const policyTitle = agent.autoUpdate ? "Automatic updates on" : pinned ? `Pinned to v${esc(pinned)}` : "Manual updates";
   const migrationNotice = agent.installType === "windows-task" ? `<div class="update-alert" role="note">This agent still starts through Task Scheduler. Rerun the latest Windows installer on this machine to migrate it to a service; a web-managed binary update only replaces the executable. <button class="btn small quiet" data-action="show-install">Get installer</button></div>` : "";
-  return `<section class="panel agent-operations" aria-label="Agent details and updates"><div class="agent-ops-head"><div><p class="eyebrow">SELECTED COLLECTOR</p><h2>${esc(agent.name || agent.hostname || "Agent")}</h2><p>${esc(agent.hostname || "Hostname pending")} <span aria-hidden="true">·</span> ${esc(platform)}</p></div><div class="agent-ops-version"><small>Running version</small><strong>${esc(current === "Not reported yet" ? current : `v${current}`)}</strong><span>${status(agent.status)}</span></div></div><div class="agent-ops-facts"><div><small>Installation</small><strong>${esc(installType)}</strong></div><div><small>Scan interval</small><strong>${esc(agent.scanInterval || "Not reported")}</strong></div><div><small>Last heartbeat</small><strong>${esc(dateAgo(agent.lastSeenAt))}</strong></div><div><small>Last update</small><strong>${esc(dateAgo(agent.lastUpdateAt))}</strong></div></div>${migrationNotice}<div class="agent-ops-networks"><span>${svg("network", 16)} Allowed networks</span><div>${networks.length ? networks.map((network) => `<code>${esc(network)}</code>`).join("") : `<small>Not reported yet</small>`}</div></div><div class="agent-update-zone"><div class="agent-update-copy"><div class="agent-update-title"><span class="update-indicator ${esc(updateState)}">${svg(updating ? "activity" : updateState === "failed" ? "info" : "check", 18)}</span><div><h3>Agent updates</h3><p>${policyTitle} <span aria-hidden="true">·</span> ${stateTitle}${targetSummary ? ` <span aria-hidden="true">·</span> ${targetSummary}` : ""}</p></div></div><p class="update-cadence">${esc(expectedNextAgentCheck(agent))}${agent.updateCheckInterval ? ` · Checks every ${esc(agent.updateCheckInterval)} while running.` : "."}</p>${updateDisabled ? `<div class="update-alert">Remote updates are disabled locally. You can set a policy here; the agent will apply it only after local updates are enabled.</div>` : ""}${agent.updateError ? `<div class="update-alert error" role="alert">${esc(agent.updateError)}</div>` : ""}</div><div class="agent-update-controls"><div class="update-policy"><div><strong>Keep this agent current</strong><small>Use the latest complete stable release</small></div><button class="update-switch ${agent.autoUpdate ? "active" : ""}" data-action="toggle-agent-auto-update" data-id="${esc(agent.id)}" role="switch" aria-checked="${agent.autoUpdate ? "true" : "false"}" aria-label="Automatic updates"><i></i></button></div><div class="update-release"><label for="agent-release-select">Install a release</label><div class="update-release-row"><select id="agent-release-select" aria-label="Official agent release" ${!state.agentReleases.length ? "disabled" : ""}>${releaseOptions || '<option value="">No release available</option>'}</select><button class="btn primary" data-action="install-agent-release" data-id="${esc(agent.id)}" ${!state.agentReleases.length ? "disabled" : ""}>${svg("download", 16)}Install</button></div><small>Choosing a release pins this agent until automatic updates are turned on.</small></div>${pinned ? `<button class="update-clear" data-action="clear-agent-update" data-id="${esc(agent.id)}">Clear pinned version</button>` : ""}<div class="update-catalog"><span>${releaseMessage}</span>${latest ? `<a href="${esc(latest.url)}" target="_blank" rel="noopener">View release ${svg("chevron", 14)}</a>` : `<button data-action="refresh-agent-releases">Retry ${svg("chevron", 14)}</button>`}</div></div></div></section>`;
+  const desiredRevision = Number(agent.configRevision || 0);
+  const appliedRevision = Number(agent.appliedConfigRevision || 0);
+  const configPending = desiredRevision > 0 && appliedRevision < desiredRevision;
+  const legacyUnconfirmed = configPending && !agentSupportsWebScope(agent);
+  const configTitle = legacyUnconfirmed ? "Settings confirmation unavailable" : configPending ? "Settings waiting for agent" : "Settings applied by agent";
+  const configDetail = legacyUnconfirmed
+    ? "This agent version cannot confirm applied settings. Existing SNMP may be active; new web-managed scopes require v0.5.15 or later."
+    : configPending ? `Saved revision ${desiredRevision} · the running service has not confirmed it yet`
+      : `Revision ${desiredRevision} confirmed by the running service`;
+  const configSync = desiredRevision ? `<div class="agent-config-sync ${configPending ? "pending" : "applied"}" role="status"><span>${svg(configPending ? "activity" : "check", 18)}</span><div><strong>${configTitle}</strong><small>${esc(configDetail)}</small></div><button class="btn small quiet" data-action="refresh-agent-status">${svg("activity", 14)}Check status</button></div>` : "";
+  return `<section class="panel agent-operations" aria-label="Agent details and updates"><div class="agent-ops-head"><div><p class="eyebrow">SELECTED COLLECTOR</p><h2>${esc(agent.name || agent.hostname || "Agent")}</h2><p>${esc(agent.hostname || "Hostname pending")} <span aria-hidden="true">·</span> ${esc(platform)}</p></div><div class="agent-ops-version"><small>Running version</small><strong>${esc(current === "Not reported yet" ? current : `v${current}`)}</strong><span>${status(agent.status)}</span></div></div><div class="agent-ops-facts"><div><small>Installation</small><strong>${esc(installType)}</strong></div><div><small>Scan interval</small><strong>${esc(agent.scanInterval || "Not reported")}</strong></div><div><small>Last heartbeat</small><strong>${esc(dateAgo(agent.lastSeenAt))}</strong></div><div><small>Last update</small><strong>${esc(dateAgo(agent.lastUpdateAt))}</strong></div></div>${migrationNotice}${configSync}<div class="agent-ops-networks"><span>${svg("network", 16)} Reported scan scope</span><div>${networks.length ? networks.map((network) => `<code>${esc(network)}</code>`).join("") : `<small>Not reported yet</small>`}</div></div><div class="agent-update-zone"><div class="agent-update-copy"><div class="agent-update-title"><span class="update-indicator ${esc(updateState)}">${svg(updating ? "activity" : updateState === "failed" ? "info" : "check", 18)}</span><div><h3>Agent updates</h3><p>${policyTitle} <span aria-hidden="true">·</span> ${stateTitle}${targetSummary ? ` <span aria-hidden="true">·</span> ${targetSummary}` : ""}</p></div></div><p class="update-cadence">${esc(expectedNextAgentCheck(agent))}${agent.updateCheckInterval ? ` · Checks every ${esc(agent.updateCheckInterval)} while running.` : "."}</p>${updateDisabled ? `<div class="update-alert">Remote updates are disabled locally. You can set a policy here; the agent will apply it only after local updates are enabled.</div>` : ""}${agent.updateError ? `<div class="update-alert error" role="alert">${esc(agent.updateError)}</div>` : ""}</div><div class="agent-update-controls"><div class="update-policy"><div><strong>Keep this agent current</strong><small>Use the latest complete stable release</small></div><button class="update-switch ${agent.autoUpdate ? "active" : ""}" data-action="toggle-agent-auto-update" data-id="${esc(agent.id)}" role="switch" aria-checked="${agent.autoUpdate ? "true" : "false"}" aria-label="Automatic updates"><i></i></button></div><div class="update-release"><label for="agent-release-select">Install a release</label><div class="update-release-row"><select id="agent-release-select" aria-label="Official agent release" ${!state.agentReleases.length ? "disabled" : ""}>${releaseOptions || '<option value="">No release available</option>'}</select><button class="btn primary" data-action="install-agent-release" data-id="${esc(agent.id)}" ${!state.agentReleases.length ? "disabled" : ""}>${svg("download", 16)}Install</button></div><small>Choosing a release pins this agent until automatic updates are turned on.</small></div>${pinned ? `<button class="update-clear" data-action="clear-agent-update" data-id="${esc(agent.id)}">Clear pinned version</button>` : ""}<div class="update-catalog"><span>${releaseMessage}</span>${latest ? `<a href="${esc(latest.url)}" target="_blank" rel="noopener">View release ${svg("chevron", 14)}</a>` : `<button data-action="refresh-agent-releases">Retry ${svg("chevron", 14)}</button>`}</div></div></div></section>`;
 }
 function agentEventLevel(event) {
   return event?.level === "error" ? "error" : event?.level === "warning" ? "warning" : "info";
@@ -1722,7 +1752,7 @@ function renderSnmpTarget(target, index) {
   const collect = target.collect || {};
   const protocols = [["MD5", "MD5"], ["SHA", "SHA-1"], ["SHA224", "SHA-224"], ["SHA256", "SHA-256"], ["SHA384", "SHA-384"], ["SHA512", "SHA-512"]];
   const privacy = [["DES", "DES"], ["AES", "AES-128"], ["AES192", "AES-192"], ["AES256", "AES-256"], ["AES192C", "AES-192 (Cisco)"], ["AES256C", "AES-256 (Cisco)"]];
-  return `<article class="snmp-target" data-target-id="${esc(target.id || crypto.randomUUID())}" data-original-version="${esc(version)}" data-original-host="${esc(target.host || "")}" data-original-port="${esc(target.port ?? 161)}" data-has-community="${target.hasCommunity ? "true" : "false"}" data-has-auth-password="${target.hasAuthPassword ? "true" : "false"}" data-has-priv-password="${target.hasPrivPassword ? "true" : "false"}"><div class="target-header"><div><span class="target-icon">${svg("switch", 20)}</span><span><strong>Switch ${String(index).padStart(2, "0")}</strong><small>Explicit management address</small></span></div><button type="button" class="icon-button" data-action="remove-snmp-target" aria-label="Remove switch target" title="Remove switch target">${svg("trash", 17)}</button></div><div class="target-body"><div class="form-grid">${configInput("host", "Management IPv4 address", target.host, index, { placeholder: "192.168.1.2", required: true, hint: "Must be inside an authorized CIDR or inclusive range in the agent's local config." })}${configInput("port", "UDP port", target.port ?? 161, index, { type: "number", min: 1, max: 65535, required: true })}${configSelect("version", "SNMP version", version, index, [["3", "SNMP v3 · recommended"], ["2c", "SNMP v2c"], ["1", "SNMP v1"]], { full: true })}</div><div class="target-credential-group legacy-credentials" ${version === "3" ? "hidden" : ""}><div class="config-advisory amber">SNMP v1 and v2c send the community string without encryption on the local network. Use v3 with authentication and privacy where supported.</div><div class="form-grid">${configInput("community", "Community string", "", index, { type: "password", full: true, placeholder: target.hasCommunity ? "Saved credential · leave blank to keep" : "Read-only community", hint: target.hasCommunity ? "A credential is saved. Enter a new value only to replace it." : "Use a read-only community with limited access." })}</div></div><div class="target-credential-group v3-credentials" ${version !== "3" ? "hidden" : ""}><div class="form-grid">${configInput("username", "Username", target.username, index, { placeholder: "snmp-reader" })}${configSelect("securityLevel", "Security level", target.securityLevel || "authPriv", index, [["authPriv", "Auth + privacy · recommended"], ["authNoPriv", "Authentication only"], ["noAuthNoPriv", "No authentication"]])}${configInput("contextName", "Context name", target.contextName, index, { placeholder: "Default context" })}${configSelect("authProtocol", "Authentication", target.authProtocol || "SHA", index, protocols)}<div class="v3-auth-field target-field-wrap" ${(target.securityLevel || "authPriv") === "noAuthNoPriv" ? "hidden" : ""}>${configInput("authPassword", "Authentication password", "", index, { type: "password", full: true, placeholder: target.hasAuthPassword ? "Saved credential · leave blank to keep" : "Authentication password", hint: target.hasAuthPassword ? "A password is saved. Leave blank to keep it." : "Required for authenticated v3 security levels." })}</div>${configSelect("privProtocol", "Privacy encryption", target.privProtocol || "AES", index, privacy)}<div class="v3-priv-field target-field-wrap" ${(target.securityLevel || "authPriv") !== "authPriv" ? "hidden" : ""}>${configInput("privPassword", "Privacy password", "", index, { type: "password", full: true, placeholder: target.hasPrivPassword ? "Saved credential · leave blank to keep" : "Privacy password", hint: target.hasPrivPassword ? "A password is saved. Leave blank to keep it." : "Required for auth + privacy." })}</div></div></div><div class="target-divider"></div><div class="target-section-heading"><div><strong>Collect from this switch</strong><small>Each source uses SNMP MIBs exposed by the device.</small></div></div><div class="collector-grid">${configToggle("system", "System details", "Make, model, serial, firmware and location", collect.system !== false)}${configToggle("interfaces", "Port table", "Interface names, state, speed", collect.interfaces !== false)}${configToggle("lldp", "LLDP neighbors", "IEEE neighbor announcements", collect.lldp !== false)}${configToggle("cdp", "CDP neighbors", "Cisco neighbor announcements", collect.cdp !== false)}${configToggle("fdb", "MAC forwarding", "Learned MAC to switch port", collect.fdb !== false)}</div><details class="target-advanced"><summary>Timeouts & retries</summary><div class="form-grid">${configInput("timeoutMs", "Timeout (ms)", target.timeoutMs ?? 1500, index, { type: "number", min: 100, max: 5000, required: true })}${configInput("retries", "Retries", target.retries ?? 1, index, { type: "number", min: 0, max: 2, required: true })}</div></details></div></article>`;
+  return `<article class="snmp-target" data-target-id="${esc(target.id || crypto.randomUUID())}" data-original-version="${esc(version)}" data-original-host="${esc(target.host || "")}" data-original-port="${esc(target.port ?? 161)}" data-has-community="${target.hasCommunity ? "true" : "false"}" data-has-auth-password="${target.hasAuthPassword ? "true" : "false"}" data-has-priv-password="${target.hasPrivPassword ? "true" : "false"}"><div class="target-header"><div><span class="target-icon">${svg("switch", 20)}</span><span><strong>Switch ${String(index).padStart(2, "0")}</strong><small>Explicit management address</small></span></div><button type="button" class="icon-button" data-action="remove-snmp-target" aria-label="Remove switch target" title="Remove switch target">${svg("trash", 17)}</button></div><div class="target-body"><div class="form-grid">${configInput("host", "Management IPv4 address", target.host, index, { placeholder: "192.168.1.2", required: true, hint: "Must be inside a CIDR or inclusive range in the configured agent scan scope." })}${configInput("port", "UDP port", target.port ?? 161, index, { type: "number", min: 1, max: 65535, required: true })}${configSelect("version", "SNMP version", version, index, [["3", "SNMP v3 · recommended"], ["2c", "SNMP v2c"], ["1", "SNMP v1"]], { full: true })}</div><div class="target-credential-group legacy-credentials" ${version === "3" ? "hidden" : ""}><div class="config-advisory amber">SNMP v1 and v2c send the community string without encryption on the local network. Use v3 with authentication and privacy where supported.</div><div class="form-grid">${configInput("community", "Community string", "", index, { type: "password", full: true, placeholder: target.hasCommunity ? "Saved credential · leave blank to keep" : "Read-only community", hint: target.hasCommunity ? "A credential is saved. Enter a new value only to replace it." : "Use a read-only community with limited access." })}</div></div><div class="target-credential-group v3-credentials" ${version !== "3" ? "hidden" : ""}><div class="form-grid">${configInput("username", "Username", target.username, index, { placeholder: "snmp-reader" })}${configSelect("securityLevel", "Security level", target.securityLevel || "authPriv", index, [["authPriv", "Auth + privacy · recommended"], ["authNoPriv", "Authentication only"], ["noAuthNoPriv", "No authentication"]])}${configInput("contextName", "Context name", target.contextName, index, { placeholder: "Default context" })}${configSelect("authProtocol", "Authentication", target.authProtocol || "SHA", index, protocols)}<div class="v3-auth-field target-field-wrap" ${(target.securityLevel || "authPriv") === "noAuthNoPriv" ? "hidden" : ""}>${configInput("authPassword", "Authentication password", "", index, { type: "password", full: true, placeholder: target.hasAuthPassword ? "Saved credential · leave blank to keep" : "Authentication password", hint: target.hasAuthPassword ? "A password is saved. Leave blank to keep it." : "Required for authenticated v3 security levels." })}</div>${configSelect("privProtocol", "Privacy encryption", target.privProtocol || "AES", index, privacy)}<div class="v3-priv-field target-field-wrap" ${(target.securityLevel || "authPriv") !== "authPriv" ? "hidden" : ""}>${configInput("privPassword", "Privacy password", "", index, { type: "password", full: true, placeholder: target.hasPrivPassword ? "Saved credential · leave blank to keep" : "Privacy password", hint: target.hasPrivPassword ? "A password is saved. Leave blank to keep it." : "Required for auth + privacy." })}</div></div></div><div class="target-divider"></div><div class="target-section-heading"><div><strong>Collect from this switch</strong><small>Each source uses SNMP MIBs exposed by the device.</small></div></div><div class="collector-grid">${configToggle("system", "System details", "Make, model, serial, firmware and location", collect.system !== false)}${configToggle("interfaces", "Port table", "Interface names, state, speed", collect.interfaces !== false)}${configToggle("lldp", "LLDP neighbors", "IEEE neighbor announcements", collect.lldp !== false)}${configToggle("cdp", "CDP neighbors", "Cisco neighbor announcements", collect.cdp !== false)}${configToggle("fdb", "MAC forwarding", "Learned MAC to switch port", collect.fdb !== false)}</div><details class="target-advanced"><summary>Timeouts & retries</summary><div class="form-grid">${configInput("timeoutMs", "Timeout (ms)", target.timeoutMs ?? 1500, index, { type: "number", min: 100, max: 5000, required: true })}${configInput("retries", "Retries", target.retries ?? 1, index, { type: "number", min: 0, max: 2, required: true })}</div></details></div></article>`;
 }
 function renderSnmpProfile(profile, number) {
   const index = `profile-${number}`;
@@ -1740,15 +1770,29 @@ function renderSnmpProfile(profile, number) {
       <details class="target-advanced"><summary>Timeouts & retries</summary><div class="form-grid">${configInput("timeoutMs", "Timeout (ms)", profile.timeoutMs ?? 1500, index, { type: "number", min: 100, max: 5000, required: true })}${configInput("retries", "Retries", profile.retries ?? 1, index, { type: "number", min: 0, max: 2, required: true })}</div></details>
     </div></article>`;
 }
+function renderNetworkScopeRow(scope = "", index = 1, disabled = false) {
+  return `<div class="network-scope-row"><label for="discovery-network-${index}">Segment ${index}</label><input id="discovery-network-${index}" name="discovery-network" type="text" value="${esc(scope)}" maxlength="50" placeholder="10.1.${index}.0/24" autocomplete="off" spellcheck="false" aria-label="IPv4 subnet or range for segment ${index}" ${disabled ? "disabled" : ""}><button type="button" class="icon-button" data-action="remove-network-scope" aria-label="Remove segment ${index}" title="Remove segment">${svg("trash", 16)}</button></div>`;
+}
+function renderDiscoveryScopeSection(agent, discovery) {
+  const managed = discovery !== null && discovery !== undefined;
+  const installed = Array.isArray(agent?.networks) && agent.networks.length ? agent.networks : agent?.scanCidrs || [];
+  const networks = managed ? discovery.networks || [] : installed;
+  const siteVlans = (state.tenantVlans || state.data.vlans || [])
+    .filter((vlan) => vlan.siteId === agent?.siteId && validNetworkScope(vlan.subnet))
+    .filter((vlan, index, list) => list.findIndex((entry) => entry.subnet === vlan.subnet) === index);
+  const vlanImports = siteVlans.length ? `<div class="network-scope-import"><strong>Documented VLANs at this site</strong><p>Add their subnets to this agent's scan scope when the agent host can reach them.</p><div>${siteVlans.map((vlan) => `<button type="button" data-action="import-vlan-scope" data-scope="${esc(vlan.subnet)}" title="Add ${esc(vlan.subnet)}"><span>VLAN ${esc(vlan.number)}</span>${esc(vlan.name || "Network")} <code>${esc(vlan.subnet)}</code>${svg("plus", 13)}</button>`).join("")}</div></div>` : "";
+  return `<section class="network-scope-section" aria-label="Network scan scope"><div class="network-scope-heading"><span class="network-scope-icon">${svg("network", 22)}</span><div><p class="eyebrow">NETWORK COVERAGE</p><h3>Subnets & VLANs</h3><p>Give this agent one IPv4 subnet, range, or address per segment. It can scan multiple routed VLANs from one installation.</p></div><label class="master-switch" aria-label="Manage network scan scope from Patchnest"><input id="web-managed-scope" type="checkbox" ${managed ? "checked" : ""}><i></i></label></div><div class="network-scope-mode"><strong>${managed ? "Managed from Patchnest" : "Using installed scan scope"}</strong><span>${managed ? "The running service checks for changes at its configured interval (normally 2 minutes). An active scan finishes first; no reinstall is needed." : "Turn on web management to add or change segments without reinstalling the agent."}</span></div>${!agentSupportsWebScope(agent) ? `<p class="network-scope-compatibility">${svg("info", 16)} This agent reports v${esc(agent?.version || "unknown")}. Web-managed scan scopes require agent v0.5.15 or later; a new web-managed scan scope stays pending until it updates.</p>` : ""}<div id="web-scope-settings" ${managed ? "" : "hidden"}><div class="network-scope-list" id="network-scope-list">${(networks.length ? networks : [""]).map((scope, index) => renderNetworkScopeRow(scope, index + 1, !managed)).join("")}</div><button type="button" class="add-target network-scope-add" data-action="add-network-scope">${svg("plus", 17)}Add network segment <span>${n(networks.length)} / 64</span></button>${vlanImports}<p class="network-scope-reachability">${svg("info", 16)} A VLAN number documents the network; it does not connect the agent to that VLAN. The agent host needs a route and firewall access to each subnet.</p><details class="network-scope-advanced"><summary>Advanced scan settings</summary><p>Leave a setting blank to keep the value configured on the agent host.</p><div class="form-grid"><div class="field full"><label for="discovery-ports">TCP probe ports</label><input id="discovery-ports" name="discovery-ports" type="text" value="${esc(discovery?.ports?.join(", ") || "")}" placeholder="Use installed ports" inputmode="numeric" ${managed ? "" : "disabled"}><small>Comma-separated, for example 22, 80, 443.</small></div><div class="field"><label for="discovery-interval">Scan interval</label><input id="discovery-interval" name="discovery-interval" type="text" value="${esc(discovery?.scanInterval || "")}" placeholder="Use installed interval" ${managed ? "" : "disabled"}></div><div class="field"><label for="discovery-max-hosts">Addresses per scan</label><input id="discovery-max-hosts" name="discovery-max-hosts" type="number" value="${esc(discovery?.maxHosts ?? "")}" min="1" max="4096" placeholder="Use installed limit" ${managed ? "" : "disabled"}></div></div></details></div></section>`;
+}
 function renderDiscoveryConfigModal(agent, config) {
   const snmp = config?.snmp || { enabled: false, autoDiscover: false, discoveryProfiles: [], targets: [] };
   const profiles = snmp.discoveryProfiles || [];
   const targets = snmp.targets || [];
   return `<div class="modal-backdrop" data-action="close-modal"><section class="modal discovery-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">DISCOVERY SETTINGS</p><h2 id="modal-title">Configure ${esc(agent?.name || agent?.hostname || "agent")}</h2><p>Choose how this agent identifies devices and their connections.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body"><form id="discovery-config-form" data-agent-id="${esc(agent?.id || "")}">
-    <div class="config-intro"><span class="config-intro-icon">${svg("network", 25)}</span><div><strong>SNMP discovery</strong><p>Read device identity, ports, LLDP/CDP neighbors, and forwarding tables over SNMP. The agent stays within its locally authorized IPv4 CIDRs and ranges.</p></div><label class="master-switch" aria-label="Enable SNMP discovery"><input id="snmp-enabled" type="checkbox" ${snmp.enabled ? "checked" : ""}><i></i></label></div>
+    ${renderDiscoveryScopeSection(agent, config?.discovery)}
+    <div class="config-intro"><span class="config-intro-icon">${svg("switch", 25)}</span><div><strong>SNMP discovery</strong><p>Read device identity, ports, LLDP/CDP neighbors, and forwarding tables over SNMP within the configured network scope.</p></div><label class="master-switch" aria-label="Enable SNMP discovery"><input id="snmp-enabled" type="checkbox" ${snmp.enabled ? "checked" : ""}><i></i></label></div>
     <section class="auto-discovery-section"><div class="auto-discovery-heading"><div><p class="eyebrow">RECOMMENDED</p><h3>Discover devices automatically</h3><p>Try the profiles below on devices found during the normal network scan. The agent skips addresses already listed as explicit targets and rotates through larger scopes.</p></div><label class="master-switch" aria-label="Probe discovered devices with SNMP"><input id="snmp-auto-discover" type="checkbox" ${snmp.autoDiscover ? "checked" : ""}><i></i></label></div><div class="profile-order-note">${svg("info", 16)} Profiles are tried from top to bottom until one connects. Use read-only credentials; SNMP data depends on each device's MIB support.</div><div class="target-list" id="snmp-profile-list">${profiles.map((profile, index) => renderSnmpProfile(profile, index + 1)).join("")}</div><button type="button" class="add-target" data-action="add-snmp-profile">${svg("plus", 18)}Add credential profile <span>${n(profiles.length)} / 4</span></button><p class="config-footnote">Automatic SNMP polling requires an updated agent. Older installed agents continue their existing explicit-target scans until upgraded.</p></section>
     <details class="explicit-targets" ${targets.length ? "open" : ""}><summary><span><strong>Specific switch targets</strong><small>Optional · use for devices missed by the normal scan or requiring their own credentials</small></span><span>${n(targets.length)} configured</span></summary><div class="target-list" id="snmp-target-list">${targets.map((target, index) => renderSnmpTarget(target, index + 1)).join("")}</div><button type="button" class="add-target" data-action="add-snmp-target">${svg("plus", 18)}Add switch target <span>${n(targets.length)} / 32</span></button></details>
-    <p class="config-footnote">Passwords are write-only in this form; leave a saved password blank to keep it. The API needs <code>PATCHNEST_CREDENTIAL_KEY</code> to store credentials securely. If a switch's management IP is outside the allowed scope, add a local /32 or inclusive range on the agent.</p><div id="config-error" class="config-error" role="alert" hidden></div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">Save discovery settings</button></div>
+    <p class="config-footnote">Passwords are write-only in this form; leave a saved password blank to keep it. The API needs <code>PATCHNEST_CREDENTIAL_KEY</code> to store credentials securely. Add an out-of-subnet switch management IP as a /32 address in the scan scope.</p><div id="config-error" class="config-error" role="alert" hidden></div><div class="form-actions"><button type="button" class="btn quiet" data-action="close-modal">Cancel</button><button type="submit" class="btn primary">Save agent settings</button></div>
   </form></div></section></div>`;
 }
 function renderInstallModal() {
@@ -1767,7 +1811,7 @@ function renderInstallModal() {
   const linuxButtons = release ?
     `${agentAssetLink(release, "install-linux.sh", "Download installer", true)}${agentAssetLink(release, "patchnest-agent-linux-amd64", "amd64 binary")}${agentAssetLink(release, "patchnest-agent-linux-arm64", "arm64 binary")}${agentAssetLink(release, "LICENSE", "License")}${agentAssetLink(release, "SHA256SUMS", "SHA256SUMS")}` : fallback;
   const wget = command ? `<div class="install-wget"><div><div><p class="eyebrow">LINUX VIA WGET</p><h3>Get the agent from a terminal</h3></div><button class="btn small quiet" data-action="copy-linux-wget">${svg("copy", 15)}Copy commands</button></div><pre class="code-block"><code>${esc(command)}</code></pre><small>These commands detect the CPU, download the matching binary, installer, and license, verify their checksums, then prompt for the site key and authorized IPv4 CIDRs or inclusive ranges. No curl is needed.</small></div>` : "";
-  return `<div class="modal-backdrop" data-action="close-modal"><section class="modal install-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">LOCAL DISCOVERY</p><h2 id="modal-title">Download an agent</h2><p>One small agent. Outbound HTTPS. You control the scan ranges.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body">${siteSection}${renderAgentTrustNotice()}<div class="install-modal-intro"><span>${svg("agent", 27)}</span><div><strong>Install inside the network you want to map</strong><p>The setup prompts for your Patchnest URL, site enrollment key, and authorized IPv4 scopes. You can mix CIDRs (10.1.5.0/24), inclusive ranges (10.1.5.10-10.1.5.50), and single addresses (10.1.5.8). By default, each scan covers up to 1,024 addresses and rotates through larger scopes. Setup also asks for scan interval and update preference. Automatic SNMP discovery and specific switch targets are configured here after enrollment.</p></div></div><div class="install-choice-grid"><div class="install-choice"><span class="install-choice-icon">${svg("devices", 23)}</span><p class="eyebrow">WINDOWS</p><h3>Guided setup</h3><p>Download the installer for the machine's architecture. Its wizard enrolls the agent and starts a Windows service.</p><div class="install-choice-actions">${windowsButtons}</div><small>Choose x64 for most PCs, or ARM64 for Windows on ARM.</small></div><div class="install-choice"><span class="install-choice-icon">${svg("server", 23)}</span><p class="eyebrow">LINUX</p><h3>Installer and binaries</h3><p>Download the installer script or use <code>wget</code> to get the matching binary and installer together. Setup prompts for site and authorized IPv4 CIDRs or inclusive ranges, then creates a systemd service.</p><div class="install-choice-actions">${linuxButtons}</div><small>For a guided systemd setup, use the script. Run <code>sudo ./install-linux.sh --reconfigure</code> later to change local settings.</small></div></div>${wget}<div class="install-modal-footer"><span>${svg("info", 17)}</span><p>${releaseNote} · Agents can receive verified updates from the web app when local updates are enabled.</p></div><div class="form-actions"><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Read the agent guide</a><button class="btn" data-action="close-modal">Done</button></div></div></section></div>`;
+  return `<div class="modal-backdrop" data-action="close-modal"><section class="modal install-modal" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><div><p class="eyebrow">LOCAL DISCOVERY</p><h2 id="modal-title">Download an agent</h2><p>One small agent. Outbound HTTPS. You control the scan ranges.</p></div><button class="modal-close" data-action="close-modal" aria-label="Close">×</button></div><div class="modal-body">${siteSection}${renderAgentTrustNotice()}<div class="install-modal-intro"><span>${svg("agent", 27)}</span><div><strong>Install inside the network you want to map</strong><p>The setup prompts for your Patchnest URL, site enrollment key, and authorized IPv4 scopes. You can mix CIDRs (10.1.5.0/24), inclusive ranges (10.1.5.10-10.1.5.50), and single addresses (10.1.5.8). By default, each scan covers up to 1,024 addresses and rotates through larger scopes. Setup also asks for scan interval and update preference. After enrollment, manage scan segments, automatic SNMP credentials, and specific switch targets here. The agent host must be able to reach each VLAN subnet.</p></div></div><div class="install-choice-grid"><div class="install-choice"><span class="install-choice-icon">${svg("devices", 23)}</span><p class="eyebrow">WINDOWS</p><h3>Guided setup</h3><p>Download the installer for the machine's architecture. Its wizard enrolls the agent and starts a Windows service.</p><div class="install-choice-actions">${windowsButtons}</div><small>Choose x64 for most PCs, or ARM64 for Windows on ARM.</small></div><div class="install-choice"><span class="install-choice-icon">${svg("server", 23)}</span><p class="eyebrow">LINUX</p><h3>Installer and binaries</h3><p>Download the installer script or use <code>wget</code> to get the matching binary and installer together. Setup prompts for site and authorized IPv4 CIDRs or inclusive ranges, then creates a systemd service.</p><div class="install-choice-actions">${linuxButtons}</div><small>For guided systemd setup, use the script. Manage new routed subnet and VLAN scopes in the web app; use <code>sudo ./install-linux.sh --reconfigure</code> for local-only settings.</small></div></div>${wget}<div class="install-modal-footer"><span>${svg("info", 17)}</span><p>${releaseNote} · Agents can receive verified updates from the web app when local updates are enabled.</p></div><div class="form-actions"><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Read the agent guide</a><button class="btn" data-action="close-modal">Done</button></div></div></section></div>`;
 }
 function renderRackEquipmentModal() {
   const prefill = state.modal.prefill || {};
@@ -2075,6 +2119,35 @@ function validIPv4(value) {
   const parts = String(value).split(".");
   return parts.length === 4 && parts.every((part) => /^\d{1,3}$/.test(part) && Number(part) <= 255 && String(Number(part)) === part);
 }
+function validNetworkScope(value) {
+  const scope = String(value || "").trim();
+  if (!scope || scope.length > 50) return false;
+  if (scope.includes("-")) {
+    const parts = scope.split("-");
+    if (parts.length !== 2 || !parts.every(validIPv4)) return false;
+    const address = (ip) => ip.split(".").reduce((number, octet) => number * 256 + Number(octet), 0);
+    return address(parts[0]) <= address(parts[1]);
+  }
+  if (scope.includes("/")) {
+    const parts = scope.split("/");
+    return parts.length === 2 && validIPv4(parts[0]) && /^(?:[0-9]|[12][0-9]|3[0-2])$/.test(parts[1]);
+  }
+  return validIPv4(scope);
+}
+function refreshNetworkScopeRows() {
+  const rows = [...document.querySelectorAll("#network-scope-list .network-scope-row")];
+  rows.forEach((row, index) => {
+    const number = index + 1;
+    const label = row.querySelector("label");
+    const input = row.querySelector("input");
+    const remove = row.querySelector("button");
+    if (label) { label.textContent = `Segment ${number}`; label.htmlFor = `discovery-network-${number}`; }
+    if (input) { input.id = `discovery-network-${number}`; input.setAttribute("aria-label", `IPv4 subnet or range for segment ${number}`); }
+    if (remove) remove.setAttribute("aria-label", `Remove segment ${number}`);
+  });
+  const badge = document.querySelector('[data-action="add-network-scope"] span');
+  if (badge) badge.textContent = `${n(rows.length)} / 64`;
+}
 function configError(message) {
   const element = document.getElementById("config-error");
   if (!element) return;
@@ -2135,6 +2208,52 @@ async function openDiscoveryConfig(id) {
 async function submitDiscoveryConfig(form) {
   configError("");
   if (!form.reportValidity()) return;
+  let discovery = null;
+  if (form.querySelector("#web-managed-scope").checked) {
+    const scopeInputs = [...form.querySelectorAll('[name="discovery-network"]')];
+    const networks = scopeInputs.map((input) => input.value.trim());
+    if (!networks.length || networks.length > 64 || networks.some((scope) => !validNetworkScope(scope))) {
+      configError("Add 1 to 64 valid IPv4 CIDRs, addresses, or inclusive ranges, one per segment.");
+      scopeInputs.find((input) => !validNetworkScope(input.value))?.focus();
+      return;
+    }
+    if (new Set(networks).size !== networks.length) {
+      configError("Each network segment must have a unique scope.");
+      return;
+    }
+    discovery = { networks };
+    const rawPorts = form.querySelector("#discovery-ports").value.trim();
+    if (rawPorts) {
+      const parts = rawPorts.split(/[\s,]+/).filter(Boolean);
+      const ports = parts.map(Number);
+      if (!ports.length || ports.length > 32 || ports.some((port) => !Number.isInteger(port) || port < 1 || port > 65535) || new Set(ports).size !== ports.length) {
+        configError("Enter 1 to 32 unique TCP ports between 1 and 65535, separated by commas.");
+        form.querySelector("#discovery-ports").focus();
+        return;
+      }
+      discovery.ports = ports;
+    }
+    const interval = form.querySelector("#discovery-interval").value.trim();
+    if (interval) {
+      const intervalMs = agentDurationMs(interval) || 0;
+      if (intervalMs < 60000 || intervalMs > 7 * 24 * 3600000) {
+        configError("Enter a scan interval from 1 minute to 7 days, such as 15m or 1h.");
+        form.querySelector("#discovery-interval").focus();
+        return;
+      }
+      discovery.scanInterval = interval;
+    }
+    const rawMaxHosts = form.querySelector("#discovery-max-hosts").value.trim();
+    if (rawMaxHosts) {
+      const maxHosts = Number(rawMaxHosts);
+      if (!Number.isInteger(maxHosts) || maxHosts < 1 || maxHosts > 4096) {
+        configError("Addresses per scan must be between 1 and 4096.");
+        form.querySelector("#discovery-max-hosts").focus();
+        return;
+      }
+      discovery.maxHosts = maxHosts;
+    }
+  }
   const cards = [...form.querySelectorAll(".snmp-target")];
   const profileCards = [...form.querySelectorAll(".snmp-profile")];
   if (cards.length > 32) {
@@ -2323,22 +2442,25 @@ async function submitDiscoveryConfig(form) {
   button.disabled = true;
   button.textContent = "Saving…";
   try {
-    const payload = { revision: state.modal.config?.revision || 0, snmp: { enabled, autoDiscover, discoveryProfiles, targets } };
+    const payload = { revision: state.modal.config?.revision || 0, discovery, snmp: { enabled, autoDiscover, discoveryProfiles, targets } };
     if (state.demo) {
       state.demoAgentConfigs[form.dataset.agentId] = payload;
       state.modal = null;
       notify("Preview updated. Start the API to save discovery settings.");
     } else {
-      await api(`/api/agents/${encodeURIComponent(form.dataset.agentId)}/config`, {
+      const saved = await api(`/api/agents/${encodeURIComponent(form.dataset.agentId)}/config`, {
         method: "PATCH",
         body: JSON.stringify(payload),
       });
+      const agent = byId(form.dataset.agentId, state.data.agents);
+      if (agent) agent.configRevision = saved.revision;
       state.modal = null;
-      notify("Discovery settings saved. The agent applies them on its next poll.");
+      render();
+      notify("Agent settings saved. Waiting for confirmation, usually within 2 minutes or after the current scan.");
     }
   } catch (err) {
     button.disabled = false;
-    button.textContent = "Save discovery settings";
+    button.textContent = "Save agent settings";
     configError(err.status === 409 ? "This agent's configuration changed in another session. Close and reopen settings before saving." : err.message);
   }
 }
@@ -3310,11 +3432,11 @@ document.addEventListener("click", async (event) => {
     return;
   }
   if (action === "refresh-topology") {
-    await Promise.all([loadAgentTopology(actionEl.dataset.id), loadAgentActivity(actionEl.dataset.id)]);
+    await Promise.all([loadAgentTopology(actionEl.dataset.id), loadAgentActivity(actionEl.dataset.id), loadAgentStatus()]);
     return;
   }
   if (action === "refresh-agent-activity") {
-    await Promise.all([loadAgentActivity(actionEl.dataset.id), loadAgentTopology(actionEl.dataset.id)]);
+    await Promise.all([loadAgentActivity(actionEl.dataset.id), loadAgentTopology(actionEl.dataset.id), loadAgentStatus()]);
     return;
   }
   if (action === "jump-agent-activity") {
@@ -3338,6 +3460,36 @@ document.addEventListener("click", async (event) => {
       state.topologyExpanded[table] = !state.topologyExpanded[table];
       render();
     }
+    return;
+  }
+  if (action === "add-network-scope" || action === "import-vlan-scope") {
+    const list = document.getElementById("network-scope-list");
+    if (!list || list.children.length >= 64) {
+      configError("An agent can scan up to 64 network segments.");
+      return;
+    }
+    const scope = action === "import-vlan-scope" ? actionEl.dataset.scope || "" : "";
+    if (scope && [...list.querySelectorAll('input[name="discovery-network"]')].some((input) => input.value.trim() === scope)) {
+      configError(`${scope} is already in this agent's scan scope.`);
+      return;
+    }
+    const empty = [...list.querySelectorAll('input[name="discovery-network"]')].find((input) => !input.value.trim());
+    if (scope && empty) empty.value = scope;
+    else list.insertAdjacentHTML("beforeend", renderNetworkScopeRow(scope, list.children.length + 1));
+    refreshNetworkScopeRows();
+    configError("");
+    if (!scope) list.lastElementChild?.querySelector("input")?.focus();
+    return;
+  }
+  if (action === "remove-network-scope") {
+    actionEl.closest(".network-scope-row")?.remove();
+    refreshNetworkScopeRows();
+    configError("");
+    return;
+  }
+  if (action === "refresh-agent-status") {
+    actionEl.disabled = true;
+    await loadAgentStatus();
     return;
   }
   if (action === "add-snmp-profile") {
@@ -3784,6 +3936,20 @@ document.addEventListener("input", (event) => {
   }
 });
 document.addEventListener("change", async (event) => {
+  if (event.target.id === "web-managed-scope") {
+    const managed = event.target.checked;
+    const settings = document.getElementById("web-scope-settings");
+    if (settings) {
+      settings.hidden = !managed;
+      settings.querySelectorAll("input").forEach((input) => { input.disabled = !managed; });
+    }
+    const mode = document.querySelector(".network-scope-mode");
+    if (mode) mode.innerHTML = managed
+      ? "<strong>Managed from Patchnest</strong><span>The running service checks for changes at its configured interval (normally 2 minutes). An active scan finishes first; no reinstall is needed.</span>"
+      : "<strong>Using installed scan scope</strong><span>Turn on web management to add or change segments without reinstalling the agent.</span>";
+    configError("");
+    return;
+  }
   if (event.target.id === "snmp-auto-discover" && event.target.checked) {
     const enabled = document.getElementById("snmp-enabled");
     if (enabled) enabled.checked = true;

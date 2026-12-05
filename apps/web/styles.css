@@ -675,6 +675,14 @@ body {
 .agent-ops-networks > div { display: flex; flex-wrap: wrap; gap: 6px; }
 .agent-ops-networks code { border: 1px solid #38534b; border-radius: 6px; background: #223b35; color: #c5e6cb; padding: 4px 7px; font-size: 13px; }
 .agent-ops-networks small { color: #9fb5ad; font-size: 13px; }
+.agent-config-sync { display: flex; align-items: center; gap: 12px; padding: 13px 25px; border-bottom: 1px solid #30423f; background: #1c352d; }
+.agent-config-sync.pending { background: #352f23; }
+.agent-config-sync > span { flex: none; display: grid; place-items: center; width: 33px; height: 33px; border-radius: 9px; background: #305642; color: #b9eea2; }
+.agent-config-sync.pending > span { background: #604932; color: #ffd598; }
+.agent-config-sync > div { display: grid; gap: 3px; min-width: 0; flex: 1; }
+.agent-config-sync strong { color: #e5f2e6; font-size: 13px; }
+.agent-config-sync small { color: #9fb7aa; font-size: 11px; line-height: 1.4; }
+.agent-config-sync.pending small { color: #e2c9a4; }
 .agent-update-zone { display: grid; grid-template-columns: minmax(0, 1fr) minmax(340px, .9fr); gap: 28px; padding: 24px 26px 27px; }
 .agent-update-title { display: flex; align-items: center; gap: 12px; }
 .agent-update-title h3 { font-size: 17px; margin: 0 0 4px; }
@@ -815,6 +823,40 @@ body {
 .discovery-modal .modal-head { padding: 24px 28px 19px; }
 .discovery-modal .modal-head .eyebrow { margin: 0 0 7px; }
 .discovery-modal .modal-body { padding: 22px 28px 26px; }
+.network-scope-section { padding: 19px; border: 1px solid #446a62; border-radius: 15px; background: linear-gradient(140deg, #1e3735, #17282c 70%); }
+.network-scope-heading { display: flex; align-items: flex-start; gap: 13px; }
+.network-scope-icon { flex: none; display: grid; place-items: center; width: 43px; height: 43px; border-radius: 11px; color: #cbf8bf; background: #315c4d; }
+.network-scope-heading > div { flex: 1; min-width: 0; }
+.network-scope-heading .eyebrow { margin: 0 0 4px; font-size: 10px; }
+.network-scope-heading h3 { margin: 0; color: #ecf7ed; font-size: 18px; letter-spacing: -.02em; }
+.network-scope-heading p:not(.eyebrow) { margin: 6px 0 0; color: #abc8bb; font-size: 12px; line-height: 1.5; }
+.network-scope-heading .master-switch { margin-top: 6px; }
+.network-scope-mode { display: grid; gap: 3px; margin: 14px 0 0; padding: 11px 13px; border: 1px solid #426151; border-radius: 10px; background: #243d35; }
+.network-scope-mode strong { color: #d9f1d0; font-size: 12px; }
+.network-scope-mode span { color: #a8c2b4; font-size: 11px; line-height: 1.5; }
+.network-scope-compatibility, .network-scope-reachability { display: flex; align-items: flex-start; gap: 8px; margin: 13px 0 0; color: #c2d7c5; font-size: 11px; line-height: 1.5; }
+.network-scope-compatibility { padding: 10px 12px; border: 1px solid #806242; border-radius: 9px; color: #f4d4a0; background: #392f25; }
+.network-scope-compatibility svg, .network-scope-reachability svg { flex: none; }
+.network-scope-list { display: grid; gap: 9px; margin-top: 17px; }
+.network-scope-row { display: grid; grid-template-columns: 74px minmax(0, 1fr) 34px; align-items: center; gap: 9px; }
+.network-scope-row label { color: #bbd7c8; font-size: 11px; font-weight: 700; }
+.network-scope-row input { min-width: 0; height: 41px; border: 1px solid #496b61; border-radius: 9px; padding: 0 12px; color: #e9f6eb; background: #102329; font: 600 13px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.network-scope-row input:focus-visible { outline: 2px solid #a9ed76; outline-offset: 2px; }
+.network-scope-row .icon-button { width: 34px; height: 34px; }
+.network-scope-add { margin-top: 10px; padding: 10px 13px; }
+.network-scope-import { margin-top: 17px; padding: 13px; border: 1px solid #3f5d56; border-radius: 11px; background: #152b2b; }
+.network-scope-import > strong { color: #dcefe0; font-size: 12px; }
+.network-scope-import > p { margin: 4px 0 10px; color: #a2b9ae; font-size: 11px; }
+.network-scope-import > div { display: flex; flex-wrap: wrap; gap: 7px; }
+.network-scope-import button { display: inline-flex; align-items: center; gap: 7px; max-width: 100%; border: 1px solid #527465; border-radius: 8px; padding: 7px 9px; color: #d7eeda; background: #213a33; font-size: 11px; cursor: pointer; }
+.network-scope-import button:hover { border-color: #a9ed76; background: #2b4a3b; }
+.network-scope-import button span { color: #b7ef9a; font-weight: 700; }
+.network-scope-import button code { color: #a7c0b0; }
+.network-scope-advanced { margin-top: 16px; border-top: 1px solid #3d5a55; padding-top: 13px; color: #c8e8c6; font-size: 11px; }
+.network-scope-advanced summary { cursor: pointer; font-weight: 700; }
+.network-scope-advanced > p { color: #a4bdb2; }
+.network-scope-advanced .form-grid { margin-top: 11px; }
+.network-scope-section + .config-intro { margin-top: 19px; }
 .config-intro { display: flex; align-items: center; gap: 14px; padding: 17px; border: 1px solid #41634e; border-radius: 13px; background: linear-gradient(120deg, #263f31, #1b2b2b); }
 .config-intro-icon { flex: none; width: 45px; height: 45px; display: grid; place-items: center; border-radius: 11px; color: #c3f2a9; background: #345540; }
 .config-intro > div { min-width: 0; flex: 1; }
@@ -919,6 +961,8 @@ body {
   .agent-ops-facts > div:nth-child(2) { border-right: 0; }
   .agent-ops-facts > div:nth-child(-n+2) { border-bottom: 1px solid #30423f; }
   .agent-ops-networks { display: grid; padding: 16px 18px; gap: 9px; }
+  .agent-config-sync { flex-wrap: wrap; padding: 13px 18px; }
+  .agent-config-sync .btn { margin-left: 45px; }
   .agent-update-zone { padding: 19px 18px; }
   .update-cadence, .update-alert { margin-left: 0; }
   .topology-panel > .panel-header { align-items: start; gap: 12px; }
@@ -935,6 +979,9 @@ body {
   .config-intro { align-items: start; flex-wrap: wrap; }
   .config-intro > div { flex-basis: calc(100% - 60px); }
   .auto-discovery-section { padding: 14px; }
+  .network-scope-section { padding: 15px; }
+  .network-scope-row { grid-template-columns: minmax(0, 1fr) 34px; }
+  .network-scope-row label { grid-column: 1 / -1; }
   .explicit-targets { padding: 13px; }
   .collector-grid { grid-template-columns: 1fr; }
 }

@@ -108,23 +108,37 @@ type scanResult struct {
 	hostCount int
 	switchCount int
 	nextCursor uint64
+	nextScope string
 	nextSNMPCursor uint64
 	err error
 }
 
-func scanAndReport(ctx context.Context, c config, api *apiClient, saved registration) scanResult {
-	targets, nextCursor := networkWindow(c.ranges, c.totalHosts, saved.ScanCursor, c.MaxHosts)
+func scanAndReport(ctx context.Context, local config, api *apiClient, saved registration) scanResult {
+	remote, effective, configErr := fetchEffectiveConfig(ctx, local, api, saved)
+	return scanAndReportConfigured(ctx, effective, remote, configErr, api, saved)
+}
+
+func scanAndReportConfigured(ctx context.Context, c config, remote remoteConfig, configErr error, api *apiClient, saved registration) scanResult {
+	if configErr != nil { log.Printf("remote discovery config unavailable: %v", configErr) }
+	api.reportEventsBestEffort(ctx, saved, configEvent(remote, configErr))
+	if configErr == nil && remote.Discovery != nil {
+		api.reportEventsBestEffort(ctx, saved, newAgentEvent("info", "discovery_config", fmt.Sprintf(
+			"Web-managed scope revision %d applied: %d network segments, %d authorized addresses, up to %d per scan.",
+			remote.Revision, len(c.Networks), c.totalHosts, c.MaxHosts), ""))
+	}
+	if err := api.reportStatus(ctx, saved, statusFor(c, "idle", "")); err != nil {
+		log.Printf("report effective discovery scope: %v", err)
+	}
+	scope := scanScopeFingerprint(c)
+	cursor := saved.ScanCursor
+	if saved.ScanScope != "" && saved.ScanScope != scope { cursor = 0 }
+	targets, nextCursor := networkWindow(c.ranges, c.totalHosts, cursor, c.MaxHosts)
 	api.reportEventsBestEffort(ctx, saved, newAgentEvent("info", "scan_started", fmt.Sprintf(
 		"Scan cycle started; %d of %d authorized addresses are scheduled for the host sweep.",
 		len(targets), c.totalHosts), ""))
 	// Poll switches first so a slow host sweep cannot delay topology evidence.
 	// The API accepts switch-only observations; later host-only batches leave the
 	// latest switch snapshots intact.
-	remote, configErr := api.fetchConfig(ctx, saved)
-	if configErr != nil {
-		log.Printf("remote discovery config unavailable: %v", configErr)
-	}
-	api.reportEventsBestEffort(ctx, saved, configEvent(remote, configErr))
 	var switches []switchObservation
 	if configErr == nil && remote.SNMP.Enabled && len(remote.SNMP.Targets) > 0 {
 		switches = scanSwitches(ctx, c, remote.SNMP)
@@ -148,7 +162,7 @@ func scanAndReport(ctx context.Context, c config, api *apiClient, saved registra
 			api.reportEventsBestEffort(ctx, saved, newAgentEvent("error", "scan_failed",
 				"Host sweep stopped before observations could be sent.", ""))
 		}
-		return scanResult{switchCount: len(switches), nextSNMPCursor: saved.SNMPCursor, err: err}
+		return scanResult{switchCount: len(switches), nextScope: scope, nextSNMPCursor: saved.SNMPCursor, err: err}
 	}
 	hostErr := api.submit(ctx, saved, hosts, nil)
 	if hostErr != nil {
@@ -159,7 +173,7 @@ func scanAndReport(ctx context.Context, c config, api *apiClient, saved registra
 	}
 	// Automatic SNMP runs after the host upload: unreachable devices and slow
 	// table walks cannot delay basic inventory. Successful explicit LLDP/CDP
-	// neighbors also contribute management addresses inside the local scope.
+	// neighbors also contribute management addresses inside the active scope.
 	auto := scanAutoSNMP(ctx, c, remote.SNMP, hosts, switches, saved.SNMPCursor)
 	if configErr == nil && remote.SNMP.Enabled && remote.SNMP.AutoDiscover {
 		api.reportEventsBestEffort(ctx, saved, autoSNMPEvent(auto))
@@ -172,7 +186,7 @@ func scanAndReport(ctx context.Context, c config, api *apiClient, saved registra
 			}
 		}
 	}
-	return scanResult{hostCount: len(hosts), switchCount: len(switches)+len(auto.observations), nextCursor: nextCursor, nextSNMPCursor: auto.nextCursor, err: hostErr}
+	return scanResult{hostCount: len(hosts), switchCount: len(switches)+len(auto.observations), nextCursor: nextCursor, nextScope: scope, nextSNMPCursor: auto.nextCursor, err: hostErr}
 }
 
 func run(ctx context.Context, c config, once bool) error {
@@ -194,6 +208,7 @@ func run(ctx context.Context, c config, once bool) error {
 		result := scanAndReport(ctx, c, api, saved)
 		if result.err != nil { return result.err }
 		saved.ScanCursor = result.nextCursor
+		saved.ScanScope = result.nextScope
 		saved.SNMPCursor = result.nextSNMPCursor
 		return saveRegistration(c.StateFile, saved)
 	}
@@ -209,13 +224,19 @@ func run(ctx context.Context, c config, once bool) error {
 	var scanCancel context.CancelFunc
 	var scanTimer *time.Timer
 	var scanTimerC <-chan time.Time
-	startScan := func() {
+	active := c
+	startScanWithConfig := func(remote remoteConfig, effective config, configErr error) {
+		active = effective
 		scanCtx, cancel := context.WithCancel(ctx)
 		scanCancel = cancel
 		scanDone = make(chan scanResult, 1)
 		go func(done chan<- scanResult, identity registration) {
-			done <- scanAndReport(scanCtx, c, api, identity)
+			done <- scanAndReportConfigured(scanCtx, effective, remote, configErr, api, identity)
 		}(scanDone, saved)
+	}
+	startScan := func() {
+		remote, effective, configErr := fetchEffectiveConfig(ctx, c, api, saved)
+		startScanWithConfig(remote, effective, configErr)
 	}
 	startScan()
 	defer func() {
@@ -227,10 +248,20 @@ func run(ctx context.Context, c config, once bool) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-updateTicker.C:
-			if err := api.checkManagedUpdate(ctx, saved, c, &updateState); err != nil {
+			if err := api.checkManagedUpdate(ctx, saved, active, &updateState); err != nil {
 				if errors.Is(err, errUpdateRestart) { return err }
 				log.Printf("update check failed: %v", err)
 				api.reportEventsBestEffort(ctx, saved, updateFailureEvent(err))
+			}
+			// A saved web setting can begin a new scan within the regular update
+			// check interval instead of waiting for a long scan interval. Never
+			// interrupt an active scan; its next cycle will fetch the new revision.
+			if scanDone == nil {
+				remote, effective, configErr := fetchEffectiveConfigWithPoll(ctx, c, api, saved, true)
+				if configErr == nil && remote.Revision != active.appliedConfigRevision {
+					if scanTimer != nil { scanTimer.Stop(); scanTimer = nil; scanTimerC = nil }
+					startScanWithConfig(remote, effective, nil)
+				}
 			}
 		case result := <-scanDone:
 			if result.err != nil && !errors.Is(result.err, context.Canceled) {
@@ -238,6 +269,7 @@ func run(ctx context.Context, c config, once bool) error {
 			} else if result.err == nil {
 				next := saved
 				next.ScanCursor = result.nextCursor
+				next.ScanScope = result.nextScope
 				next.SNMPCursor = result.nextSNMPCursor
 				if err := saveRegistration(c.StateFile, next); err != nil {
 					log.Printf("save scan position: %v", err)
@@ -248,7 +280,7 @@ func run(ctx context.Context, c config, once bool) error {
 			}
 			scanDone = nil
 			if scanCancel != nil { scanCancel(); scanCancel = nil }
-			scanTimer = time.NewTimer(c.interval)
+			scanTimer = time.NewTimer(active.interval)
 			scanTimerC = scanTimer.C
 		case <-scanTimerC:
 			scanTimerC = nil
