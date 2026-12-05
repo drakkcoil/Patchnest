@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { backupDevices, renderBackupModal, renderConfigBackups, suggestBackupDriver } from '../config-backups.js';
+import { backupBulkCandidates, backupDevices, backupKeyReview, renderBackupModal,
+  renderConfigBackups, suggestBackupDriver } from '../config-backups.js';
 
 const esc = (value) => String(value ?? '');
 const svg = () => '';
@@ -8,11 +9,38 @@ const pageHeader = (_kicker, title) => `<h1>${title}</h1>`;
 const agents = [{ id: 'agent-east', name: 'East collector', siteId: 'east', version: '0.6.0' }];
 const sites = [{ id: 'east', name: 'East' }];
 
-test('switch OS suggestion does not mistake an Aruba CX or Cisco Nexus for a supported CLI adapter', () => {
-  assert.equal(suggestBackupDriver({ vendor: 'Aruba', model: 'CX 6300' }), '');
+test('switch OS suggestion selects Aruba AOS-CX without mistaking AOS-S or Cisco Nexus', () => {
+  assert.equal(suggestBackupDriver({ vendor: 'Aruba', model: 'CX 6300' }), 'aruba_aoscx');
+  assert.equal(suggestBackupDriver({ vendor: 'Aruba', model: '6300M' }), 'aruba_aoscx');
+  assert.equal(suggestBackupDriver({ vendor: 'Aruba', model: '5420' }), 'aruba_aoscx');
+  assert.equal(suggestBackupDriver({ vendor: 'Aruba', model: '10000' }), 'aruba_aoscx');
   assert.equal(suggestBackupDriver({ vendor: 'Aruba', model: '2930F' }), 'aruba_aoss');
   assert.equal(suggestBackupDriver({ vendor: 'Cisco', model: 'Catalyst 9300' }), 'cisco_ios');
   assert.equal(suggestBackupDriver({ vendor: 'Cisco', model: 'Nexus 9300' }), '');
+});
+
+test('AOS-CX needs the newer agent and backup failures identify the capture stage', () => {
+  const backup = { profiles: [{ id: 'profile-1', siteId: 'east', name: 'Switch account' }],
+    switches: [{ agentId: 'agent-east', siteId: 'east', ip: '10.1.2.4', vendor: 'Aruba',
+      model: 'CX 6300', systemName: 'CORE-CX' }], targets: [], snapshots: {}, previews: {},
+    selectedKey: 'agent-east:10.1.2.4', tab: 'devices', filter: 'all' };
+  const suggested = renderConfigBackups({ backup, agents, sites, siteId: 'east', esc, svg,
+    dateAgo: () => '1 day ago', pageHeader });
+  assert.match(suggested, /Suggested platform <strong>Aruba AOS-CX<\/strong>/);
+  assert.match(suggested, /Update this site agent to v0\.6\.1/);
+  const setup = renderBackupModal({ modal: { kind: 'backup-target', key: 'agent-east:10.1.2.4' },
+    backup, agents, sites, siteId: 'east', esc, svg });
+  assert.match(setup, /Aruba AOS-CX needs agent v0\.6\.1 or later/);
+  assert.match(setup, /selected agent reports v0\.6\.0/);
+  const failed = renderConfigBackups({ backup: { ...backup, targets: [{ id: 'target-cx',
+    agentId: 'agent-east', siteId: 'east', ip: '10.1.2.4', driver: 'aruba_aoscx',
+    profileId: 'profile-1', enabled: true, status: 'failed', lastErrorCode: 'pager_stalled',
+    lastErrorMessage: 'Configuration output stopped at a CLI pager.' }] },
+    agents: [{ ...agents[0], version: '0.6.1' }], sites, siteId: 'east', esc, svg,
+    dateAgo: () => '1 day ago', pageHeader });
+  assert.match(failed, /Backup failed during configuration read/);
+  assert.match(failed, /CLI pager/);
+  assert.doesNotMatch(failed, /Update this site agent to v0\.6\.1/);
 });
 
 test('backup device list joins observed switches and configured targets by agent and IP', () => {
@@ -82,4 +110,68 @@ test('older site agents show an update requirement before backup actions', () =>
     dateAgo: () => '1 day ago', pageHeader,
   });
   assert.match(html, /Update this site agent to v0\.6\.0/);
+});
+
+test('bulk setup lists only unconfigured switches on the selected agent and flags old AOS-CX agents', () => {
+  const scopeAgents = [{ ...agents[0], version: '0.6.0' },
+    { id: 'agent-west', name: 'West collector', siteId: 'west', version: '0.6.1' }];
+  const backup = { profiles: [{ id: 'profile-east', siteId: 'east', name: 'Switch account', username: 'ops' }],
+    switches: [
+      { agentId: 'agent-east', siteId: 'east', ip: '10.1.2.4', vendor: 'Aruba', model: '2930F', systemName: 'AOS-S' },
+      { agentId: 'agent-east', siteId: 'east', ip: '10.1.2.5', vendor: 'Aruba', model: 'CX 6300', systemName: 'AOS-CX' },
+      { agentId: 'agent-east', siteId: 'east', ip: '10.1.2.6', vendor: 'Unknown', systemName: 'Manual OS' },
+      { agentId: 'agent-west', siteId: 'west', ip: '10.2.2.4', vendor: 'Aruba', model: '2930F' },
+    ],
+    targets: [{ id: 'configured', agentId: 'agent-east', siteId: 'east', ip: '10.1.2.4', driver: 'aruba_aoss' }],
+  };
+  assert.deepEqual(backupBulkCandidates(backup, scopeAgents, 'agent-east').map((item) => item.ip),
+    ['10.1.2.5', '10.1.2.6']);
+  const html = renderBackupModal({ modal: { kind: 'backup-bulk-targets', agentId: 'agent-east' },
+    backup, agents: scopeAgents, sites: [...sites, { id: 'west', name: 'West' }], siteId: 'east', esc, svg });
+  assert.match(html, /Set up discovered switches/);
+  assert.match(html, /10\.1\.2\.5/);
+  assert.match(html, /10\.1\.2\.6/);
+  assert.doesNotMatch(html, /data-bulk-row="agent-east:10\.1\.2\.4"/);
+  assert.doesNotMatch(html, /10\.2\.2\.4/);
+  assert.match(html, /AOS-CX needs agent v0\.6\.1/);
+  assert.match(html, /data-bulk-row="agent-east:10\.1\.2\.5"[^>]*>\s*<label[^>]*><input[^>]*disabled/);
+  assert.match(html, /Choose this switch's OS/);
+});
+
+test('bulk fingerprint review shows exact first-seen keys and separates changed identities', () => {
+  const backup = { profiles: [], switches: [
+    { agentId: 'agent-east', siteId: 'east', ip: '10.1.2.4', systemName: 'CORE-NEW' },
+    { agentId: 'agent-east', siteId: 'east', ip: '10.1.2.5', systemName: 'CORE-CHANGED' },
+    { agentId: 'agent-east', siteId: 'east', ip: '10.1.2.6', systemName: 'WAITING' },
+    { agentId: 'agent-east', siteId: 'east', ip: '10.1.2.7', systemName: 'FAILED' },
+    { agentId: 'agent-east', siteId: 'east', ip: '10.1.2.8', systemName: 'NOT CONFIGURED' },
+  ], targets: [
+    { id: 'new', agentId: 'agent-east', siteId: 'east', ip: '10.1.2.4', enabled: true, status: 'pending_host_key',
+      candidateHostKeySha256: 'SHA256:first', hostKeySha256: '', lastErrorCode: 'host_key_untrusted' },
+    { id: 'changed', agentId: 'agent-east', siteId: 'east', ip: '10.1.2.5', enabled: true, status: 'pending_host_key',
+      candidateHostKeySha256: 'SHA256:replacement', hostKeySha256: 'SHA256:old', lastErrorCode: 'host_key_changed' },
+    { id: 'waiting', agentId: 'agent-east', siteId: 'east', ip: '10.1.2.6', enabled: true },
+    { id: 'failed', agentId: 'agent-east', siteId: 'east', ip: '10.1.2.7', enabled: true,
+      lastErrorCode: 'connection_failed' },
+  ], snapshots: {}, previews: {}, selectedKey: 'agent-east:10.1.2.4', tab: 'devices' };
+  const review = backupKeyReview(backup, agents, 'east');
+  assert.deepEqual(review.firstSeen.map((item) => item.ip), ['10.1.2.4']);
+  assert.deepEqual(review.changed.map((item) => item.ip), ['10.1.2.5']);
+  assert.equal(review.waiting, 1);
+  assert.equal(review.failed, 1);
+  const html = renderBackupModal({ modal: { kind: 'backup-key-review' }, backup,
+    agents, sites, siteId: 'east', esc, svg });
+  assert.match(html, /data-fingerprint="SHA256:first"/);
+  assert.match(html, /East collector · 10\.1\.2\.4/);
+  assert.match(html, /Previously trusted<\/small><code>SHA256:old<\/code>/);
+  assert.match(html, /Now reported<\/small><code>SHA256:replacement<\/code>/);
+  assert.match(html, /Review individually/);
+  assert.doesNotMatch(html, /data-fingerprint="SHA256:replacement"/);
+  assert.match(html, /1 awaiting check/);
+  assert.match(html, /1 failed/);
+  const page = renderConfigBackups({ backup, agents, sites, siteId: 'east', esc, svg,
+    dateAgo: () => 'now', pageHeader: (_kicker, _title, _intro, actions) => actions });
+  assert.match(page, /Set up multiple/);
+  assert.match(page, /2 SSH identities ready for review/);
+  assert.match(page, /Review fingerprints/);
 });

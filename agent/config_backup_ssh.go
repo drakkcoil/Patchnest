@@ -17,6 +17,7 @@ import (
 type backupDriverSpec struct {
 	pagingCommand         string
 	configCommand         string
+	configHeader          string
 	needsPrivilegedPrompt bool
 }
 
@@ -25,9 +26,14 @@ type backupDriverSpec struct {
 func backupDriver(name string) (backupDriverSpec, bool) {
 	switch name {
 	case "cisco_ios":
-		return backupDriverSpec{"terminal length 0", "show running-config", true}, true
+		return backupDriverSpec{"terminal length 0", "show running-config", "Current configuration", true}, true
 	case "aruba_aoss":
-		return backupDriverSpec{"no page", "show running-config", true}, true
+		return backupDriverSpec{"no page", "show running-config", "Running configuration:", true}, true
+	case "aruba_aoscx":
+		// AOS-CX permits show running-config from an operator prompt. The
+		// session's no page command may require manager rights, in which case
+		// the bounded pager fallback below still captures the configuration.
+		return backupDriverSpec{"no page", "show running-config", "Current configuration:", false}, true
 	default:
 		return backupDriverSpec{}, false
 	}
@@ -49,7 +55,11 @@ var (
 	errBackupPagination       = errors.New("backup output is paginated")
 	backupPromptPattern       = regexp.MustCompile("^[A-Za-z0-9_@./:()~\\[\\]-]{1,160}[#>]$")
 	backupANSIPattern         = regexp.MustCompile("\\x1b\\[[0-9;?]*[A-Za-z]")
+	backupPagerLinePattern    = regexp.MustCompile(`(?i)^[ \t]*-+[ \t]*more[ \t]*-+(?:,[^\r\n]*)?[ \t]*$`)
+	backupPagerMarkerPattern  = regexp.MustCompile(`(?i)-+[ \t]*more[ \t]*-+`)
 )
+
+const maxBackupPagerAdvances = 4096
 
 func backupAuthMethods(job configBackupJob) ([]ssh.AuthMethod, *backupCollectionError) {
 	if job.Username == "" || len(job.Username) > 120 {
@@ -164,7 +174,7 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 	}
 	conversation := newBackupConversation(stdout, stdin)
 	defer conversation.close()
-	_, prompt, passwordPrompt, err := conversation.readUntil(ctx, "", false, 64*1024)
+	_, prompt, passwordPrompt, err := conversation.readUntil(ctx, "", false, 64*1024, false)
 	if err != nil || passwordPrompt {
 		return nil, observed, backupReadProblem(err)
 	}
@@ -172,7 +182,7 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 		if err := conversation.send("enable"); err != nil {
 			return nil, observed, backupReadProblem(err)
 		}
-		_, prompt, passwordPrompt, err = conversation.readUntil(ctx, "", true, 64*1024)
+		_, prompt, passwordPrompt, err = conversation.readUntil(ctx, "", true, 64*1024, false)
 		if err != nil {
 			return nil, observed, backupReadProblem(err)
 		}
@@ -183,29 +193,29 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 			if err := conversation.send(job.EnablePassword); err != nil {
 				return nil, observed, backupReadProblem(err)
 			}
-			_, prompt, _, err = conversation.readUntil(ctx, "", false, 64*1024)
+			_, prompt, _, err = conversation.readUntil(ctx, "", false, 64*1024, false)
 			if err != nil {
 				return nil, observed, backupReadProblem(err)
 			}
 		}
 		if !strings.HasSuffix(prompt, "#") {
-			return nil, observed, backupProblem("privilege_required", "Switch account cannot enter privileged mode")
+			return nil, observed, backupProblem("insufficient_privilege", "Switch account cannot enter privileged mode")
 		}
 	}
 	if err := conversation.send(driver.pagingCommand); err != nil {
 		return nil, observed, backupReadProblem(err)
 	}
-	pagingOutput, nextPrompt, _, err := conversation.readUntil(ctx, prompt, false, 64*1024)
+	_, nextPrompt, _, err := conversation.readUntil(ctx, prompt, false, 64*1024, false)
 	if err != nil {
 		return nil, observed, backupReadProblem(err)
 	}
-	if backupCommandRejected(stripBackupShell(pagingOutput, driver.pagingCommand, nextPrompt)) {
-		return nil, observed, backupProblem("command_failed", "Switch rejected the paging command")
-	}
+	// Some AOS-CX operator accounts can read the configuration but cannot
+	// change paging. A rejected no page command is safe to ignore because
+	// readUntil advances any subsequent pager with a strict size/time bound.
 	if err := conversation.send(driver.configCommand); err != nil {
 		return nil, observed, backupReadProblem(err)
 	}
-	output, finalPrompt, _, err := conversation.readUntil(ctx, nextPrompt, false, maxConfigBackupBytes+64*1024)
+	output, finalPrompt, _, err := conversation.readUntil(ctx, nextPrompt, false, maxConfigBackupBytes+64*1024, true)
 	if err != nil {
 		return nil, observed, backupReadProblem(err)
 	}
@@ -216,7 +226,16 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 	if len(content) > maxConfigBackupBytes {
 		return nil, observed, backupProblem("output_too_large", "Switch configuration exceeds the backup size limit")
 	}
-	if len(strings.TrimSpace(content)) < 20 || backupCommandRejected(content) || strings.Contains(content, "--More--") {
+	if backupPagerMarkerPattern.MatchString(content) {
+		return nil, observed, backupProblem("pager_stalled", "Switch pagination could not be completed")
+	}
+	if backupHasTerminalControl(content) {
+		return nil, observed, backupProblem("invalid_output", "Switch returned invalid configuration text")
+	}
+	if backupCommandRejected(content) {
+		return nil, observed, backupProblem("command_rejected", "Switch rejected the configuration command")
+	}
+	if len(strings.TrimSpace(content)) < 20 || !backupHasConfigHeader(content, driver.configHeader) {
 		return nil, observed, backupProblem("incomplete_output", "Switch did not return a complete configuration")
 	}
 	return []byte(content), observed, nil
@@ -227,8 +246,16 @@ func backupReadProblem(err error) *backupCollectionError {
 	case errors.Is(err, errBackupOutputLimit):
 		return backupProblem("output_too_large", "Switch configuration exceeds the backup size limit")
 	case errors.Is(err, errBackupPagination):
-		return backupProblem("incomplete_output", "Switch paginated the configuration")
+		return backupProblem("pager_stalled", "Switch pagination could not be completed")
+	case errors.Is(err, context.DeadlineExceeded):
+		return backupProblem("prompt_timeout", "Timed out waiting for the switch CLI prompt")
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return backupProblem("connection_closed", "Switch closed the SSH shell before backup completed")
 	default:
+		var networkError net.Error
+		if errors.As(err, &networkError) && networkError.Timeout() {
+			return backupProblem("prompt_timeout", "Timed out waiting for the switch CLI prompt")
+		}
 		return backupProblem("incomplete_output", "Switch did not return a complete configuration")
 	}
 }
@@ -280,17 +307,37 @@ func (conversation *backupConversation) send(command string) error {
 
 // readUntil only accepts a prompt at the end of a line. The capture stage is
 // bounded independently, so an unexpected command cannot fill agent memory.
-func (conversation *backupConversation) readUntil(ctx context.Context, expectedPrompt string, passwordAllowed bool, limit int) (string, string, bool, error) {
+// Aruba and Cisco pagers can still appear after a session-level no page command
+// (or when that command is unavailable to an operator account). In that case,
+// only a documented Space continuation is sent, with a strict page bound.
+func (conversation *backupConversation) readUntil(ctx context.Context, expectedPrompt string, passwordAllowed bool, limit int, advancePages bool) (string, string, bool, error) {
 	var content strings.Builder
+	lastPagerOffset := -1
+	pagerAdvances := 0
 	for {
 		select {
 		case <-ctx.Done():
+			if pagerAdvances > 0 {
+				return "", "", false, errBackupPagination
+			}
 			return "", "", false, ctx.Err()
 		case chunk, ok := <-conversation.chunks:
 			if !ok {
+				if pagerAdvances > 0 {
+					return "", "", false, errBackupPagination
+				}
+				if ctx.Err() != nil {
+					return "", "", false, ctx.Err()
+				}
 				return "", "", false, io.ErrUnexpectedEOF
 			}
 			if chunk.err != nil {
+				if pagerAdvances > 0 {
+					return "", "", false, errBackupPagination
+				}
+				if ctx.Err() != nil {
+					return "", "", false, ctx.Err()
+				}
 				return "", "", false, chunk.err
 			}
 			if content.Len()+len(chunk.bytes) > limit {
@@ -301,15 +348,23 @@ func (conversation *backupConversation) readUntil(ctx context.Context, expectedP
 			if len(tail) > 2048 {
 				tail = tail[len(tail)-2048:]
 			}
-			tail = backupANSIPattern.ReplaceAllString(tail, "")
-			if strings.Contains(tail, "--More--") || strings.Contains(tail, "---- More ----") {
-				return "", "", false, errBackupPagination
-			}
-			lastLine := tail
-			if index := strings.LastIndexAny(lastLine, "\r\n"); index >= 0 {
-				lastLine = lastLine[index+1:]
-			}
+			lineStart := strings.LastIndexAny(tail, "\r\n") + 1
+			lastLine := backupANSIPattern.ReplaceAllString(tail[lineStart:], "")
 			lastLine = strings.TrimSpace(lastLine)
+			if backupPagerLinePattern.MatchString(lastLine) {
+				pagerOffset := content.Len() - len(tail) + lineStart
+				if pagerOffset != lastPagerOffset {
+					if !advancePages || pagerAdvances >= maxBackupPagerAdvances {
+						return "", "", false, errBackupPagination
+					}
+					if _, err := io.WriteString(conversation.input, " "); err != nil {
+						return "", "", false, err
+					}
+					lastPagerOffset = pagerOffset
+					pagerAdvances++
+				}
+				continue
+			}
 			if passwordAllowed && strings.EqualFold(lastLine, "Password:") {
 				return content.String(), "", true, nil
 			}
@@ -325,6 +380,15 @@ func stripBackupShell(output, command, prompt string) string {
 	clean = strings.ReplaceAll(clean, "\r\n", "\n")
 	clean = strings.ReplaceAll(clean, "\r", "\n")
 	lines := strings.Split(clean, "\n")
+	// Pager prompts are display controls, never part of the configuration.
+	// AOS-S uses "-- MORE --" while AOS-CX appends instructions after it.
+	withoutPager := lines[:0]
+	for _, line := range lines {
+		if !backupPagerLinePattern.MatchString(strings.TrimSpace(line)) {
+			withoutPager = append(withoutPager, line)
+		}
+	}
+	lines = withoutPager
 	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
 		lines = lines[1:]
 	}
@@ -344,12 +408,44 @@ func stripBackupShell(output, command, prompt string) string {
 }
 
 func backupCommandRejected(output string) bool {
+	// Rejection messages occur at the start of a command response. Configs may
+	// legitimately contain a banner or comment with these words later on.
 	for _, line := range strings.Split(output, "\n") {
 		line = strings.ToLower(strings.TrimSpace(line))
-		for _, prefix := range []string{"% invalid", "% error", "invalid input", "unknown command", "unrecognized command", "access denied", "permission denied", "insufficient privilege", "error:"} {
+		if line == "" || line == "building configuration..." {
+			continue
+		}
+		for _, prefix := range []string{"% invalid", "% error", "% unknown", "% ambiguous", "invalid input", "invalid command", "unknown command", "unrecognized command", "access denied", "permission denied", "not authorized", "not permitted", "insufficient privilege", "authorization failed", "error:"} {
 			if strings.HasPrefix(line, prefix) {
 				return true
 			}
+		}
+		return false
+	}
+	return false
+}
+
+func backupHasConfigHeader(output, header string) bool {
+	// Allow a short switch notice before the standard header without scanning
+	// arbitrary configuration text for a coincidental match.
+	if len(output) > 4096 {
+		output = output[:4096]
+	}
+	for index, line := range strings.SplitN(output, "\n", 17) {
+		if index == 16 {
+			break
+		}
+		if strings.HasPrefix(strings.TrimSpace(line), header) {
+			return true
+		}
+	}
+	return false
+}
+
+func backupHasTerminalControl(output string) bool {
+	for _, character := range output {
+		if character < 32 && character != '\n' && character != '\t' || character == 127 {
+			return true
 		}
 	}
 	return false

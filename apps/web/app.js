@@ -5,7 +5,7 @@ import { applyTopologyZoom, beginTopologyDrag, beginTopologyPan, buildTopology, 
   renderTopologyMap, topologyCaption, topologyPositionsPayload } from "./topology-map.js";
 import { configuredTopologyScopes, filterTopologyData } from "./topology-filter.js";
 import { downloadTopologyPdf } from "./topology-pdf.js";
-import { backupDevices, renderBackupModal, renderConfigBackups } from "./config-backups.js";
+import { backupDevices, backupDrivers, renderBackupModal, renderConfigBackups } from "./config-backups.js";
 
 const API_BASE = window.PATCHNEST_API_BASE || "";
 const app = document.getElementById("app");
@@ -2091,9 +2091,20 @@ function rackEquipmentError(message) {
   error.hidden = false;
   document.querySelector('#record-form [name="rackUnit"]')?.focus();
 }
+function updateBackupBatchSelection(kind) {
+  const isKeys = kind === "keys";
+  const form = document.getElementById(isKeys ? "backup-key-review-form" : "backup-bulk-setup-form");
+  if (!form) return;
+  const count = form.querySelectorAll(isKeys ? ".backup-key-check:checked" : ".backup-bulk-check:checked").length;
+  const counter = document.getElementById(isKeys ? "backup-key-count" : "backup-bulk-count");
+  if (counter) counter.textContent = `${count} selected`;
+  const submit = form.querySelector('button[type="submit"]');
+  if (submit) submit.disabled = count === 0 || count > 100 ||
+    (!isKeys && !form.querySelector('[name="profileId"]')?.value);
+}
 function renderModal() {
   const { kind, id, prefill = {} } = state.modal;
-  if (kind === "backup-profile" || kind === "backup-target")
+  if (["backup-profile", "backup-target", "backup-bulk-targets", "backup-key-review"].includes(kind))
     return renderBackupModal({ modal: state.modal, backup: state.backupData,
       agents: state.data.agents, sites: state.tenancy?.sites || [], siteId: state.selectedSiteId, esc, svg });
   if (kind === "rack-equipment") return renderRackEquipmentModal();
@@ -3234,12 +3245,68 @@ document.addEventListener("click", async (event) => {
     return;
   }
   if (action === "backup-refresh") { await loadBackups(); return; }
+  if (action === "backup-bulk-open") {
+    const devices = backupDevices(state.backupData, state.data.agents);
+    const selected = devices.find((device) => device.key === state.backupData.selectedKey);
+    const available = devices.filter((device) => !device.target &&
+      (state.selectedSiteId === "all" || device.siteId === state.selectedSiteId));
+    const agentId = available.some((device) => device.agentId === selected?.agentId)
+      ? selected.agentId : available[0]?.agentId;
+    state.modal = { kind: "backup-bulk-targets", agentId };
+    render();
+    return;
+  }
+  if (action === "backup-review-keys") {
+    state.modal = { kind: "backup-key-review" };
+    render();
+    return;
+  }
+  if (action === "backup-review-refresh") { await loadBackups(); return; }
+  if (action === "backup-bulk-select-suggested") {
+    const form = document.getElementById("backup-bulk-setup-form");
+    if (!form) return;
+    let selected = form.querySelectorAll(".backup-bulk-check:checked").length;
+    for (const row of form.querySelectorAll(".backup-bulk-row:not([hidden])")) {
+      const checkbox = row.querySelector(".backup-bulk-check");
+      const driver = row.querySelector(".backup-bulk-driver select");
+      if (selected >= 100) break;
+      if (checkbox && !checkbox.checked && !checkbox.disabled && driver?.value &&
+          !driver.selectedOptions[0]?.disabled) { checkbox.checked = true; selected++; }
+    }
+    updateBackupBatchSelection("switches");
+    return;
+  }
+  if (action === "backup-select-first-keys") {
+    const form = document.getElementById("backup-key-review-form");
+    if (!form) return;
+    let selected = 0;
+    for (const checkbox of form.querySelectorAll(".backup-key-check")) {
+      checkbox.checked = selected < 100;
+      if (checkbox.checked) selected++;
+    }
+    updateBackupBatchSelection("keys");
+    return;
+  }
+  if (action === "backup-inspect-changed-key") {
+    state.backupData.selectedKey = actionEl.dataset.key;
+    state.backupData.filter = "all";
+    state.backupData.search = "";
+    state.modal = null;
+    const selected = backupDevices(state.backupData, state.data.agents)
+      .find((device) => device.key === state.backupData.selectedKey);
+    render();
+    if (selected?.target) void loadBackupHistory(selected.target.id);
+    return;
+  }
   if (action === "backup-add-profile" || action === "backup-edit-profile") {
     const sourceDevice = state.modal?.kind === "backup-target"
       ? backupDevices(state.backupData, state.data.agents).find((device) => device.key === state.modal.key)
       : null;
+    const sourceBulk = state.modal?.kind === "backup-bulk-targets" ? state.modal.agentId : null;
+    const bulkAgent = sourceBulk ? state.data.agents.find((agent) => agent.id === sourceBulk) : null;
     state.modal = { kind: "backup-profile", id: actionEl.dataset.id || null,
-      fromTarget: Boolean(sourceDevice), siteId: sourceDevice?.siteId };
+      fromTarget: Boolean(sourceDevice), fromBulk: sourceBulk,
+      siteId: sourceDevice?.siteId || bulkAgent?.siteId };
     render();
     return;
   }
@@ -4028,12 +4095,72 @@ document.addEventListener("submit", async (event) => {
       await api(id ? `/api/config-backups/profiles/${encodeURIComponent(id)}` : "/api/config-backups/profiles",
         { method: id ? "PATCH" : "POST", body: JSON.stringify(body) });
       const fromTarget = state.modal?.fromTarget;
+      const fromBulk = state.modal?.fromBulk;
       state.modal = null;
       await loadBackups();
       if (fromTarget && state.backupData.selectedKey)
         state.modal = { kind: "backup-target", key: state.backupData.selectedKey };
+      else if (fromBulk)
+        state.modal = { kind: "backup-bulk-targets", agentId: fromBulk };
       render();
-      notify(id ? "Access profile saved." : "Access profile created. Now assign it to a switch.");
+      notify(id ? "Access profile saved." : fromBulk ? "Access profile created. Select switches to protect." : "Access profile created. Now assign it to a switch.");
+    } catch (err) { showAuthError(err.message, "backup-form-error"); }
+    finally { authBusy(form, false); }
+    return;
+  }
+  if (event.target.id === "backup-bulk-setup-form") {
+    event.preventDefault();
+    const form = event.target;
+    if (state.demo) { showAuthError("Backup changes need a connected Patchnest API.", "backup-form-error"); return; }
+    const values = new FormData(form);
+    const agentId = String(values.get("agentId") || "");
+    const profileId = String(values.get("profileId") || "");
+    const selected = [...form.querySelectorAll(".backup-bulk-check:checked")];
+    if (!selected.length || selected.length > 100) {
+      showAuthError("Select 1 to 100 switches for this batch.", "backup-form-error"); return;
+    }
+    if (!profileId) { showAuthError("Choose an SSH access profile for this site.", "backup-form-error"); return; }
+    const devices = backupDevices(state.backupData, state.data.agents);
+    const targets = [];
+    for (const checkbox of selected) {
+      const device = devices.find((item) => item.key === checkbox.value && item.agentId === agentId && !item.target);
+      const driver = checkbox.closest(".backup-bulk-row")?.querySelector(".backup-bulk-driver select")?.value;
+      if (!device || !backupDrivers.some((item) => item.id === driver)) {
+        showAuthError("Choose a supported switch OS for every selected switch.", "backup-form-error"); return;
+      }
+      targets.push({ ip: device.ip, driver });
+    }
+    authBusy(form, true);
+    try {
+      await api("/api/config-backups/targets/bulk", { method: "POST", body: JSON.stringify({
+        agentId, profileId, intervalMinutes: Number(values.get("intervalMinutes") || 1440), targets,
+      }) });
+      state.modal = null;
+      await loadBackups();
+      notify(`${targets.length} ${targets.length === 1 ? "switch is" : "switches are"} set up. Review SSH fingerprints as the agent checks them.`);
+    } catch (err) { showAuthError(err.message, "backup-form-error"); }
+    finally { authBusy(form, false); }
+    return;
+  }
+  if (event.target.id === "backup-key-review-form") {
+    event.preventDefault();
+    const form = event.target;
+    if (state.demo) { showAuthError("Host-key approval needs a connected Patchnest API.", "backup-form-error"); return; }
+    const selected = [...form.querySelectorAll(".backup-key-check:checked")];
+    if (!selected.length || selected.length > 100) {
+      showAuthError("Select 1 to 100 first-time SSH keys to approve.", "backup-form-error"); return;
+    }
+    const keys = selected.map((checkbox) => ({ targetId: checkbox.value,
+      fingerprint: checkbox.dataset.fingerprint }));
+    if (keys.some((item) => !item.targetId || !item.fingerprint)) {
+      showAuthError("A fingerprint changed while this review was open. Refresh and inspect it again.", "backup-form-error"); return;
+    }
+    authBusy(form, true);
+    try {
+      await api("/api/config-backups/host-keys/approve", { method: "POST", body: JSON.stringify({ keys }) });
+      state.modal = null;
+      await loadBackups();
+      notify(`${keys.length} SSH ${keys.length === 1 ? "key" : "keys"} approved. Configuration reads are queued.`);
     } catch (err) { showAuthError(err.message, "backup-form-error"); }
     finally { authBusy(form, false); }
     return;
@@ -4384,6 +4511,12 @@ document.addEventListener("submit", async (event) => {
   }
 });
 document.addEventListener("input", (event) => {
+  if (event.target.id === "backup-bulk-search") {
+    const query = event.target.value.trim().toLowerCase();
+    for (const row of document.querySelectorAll(".backup-bulk-row"))
+      row.hidden = Boolean(query && !row.dataset.search.includes(query));
+    return;
+  }
   if (event.target.id === "backup-search") {
     const cursor = event.target.selectionStart;
     const scroll = window.scrollY;
@@ -4431,6 +4564,36 @@ document.addEventListener("input", (event) => {
   }
 });
 document.addEventListener("change", async (event) => {
+  if (event.target.id === "backup-bulk-agent") {
+    if (state.modal?.kind === "backup-bulk-targets") {
+      state.modal.agentId = event.target.value;
+      state.modal.profileId = null;
+      render();
+    }
+    return;
+  }
+  if (event.target.matches('#backup-bulk-setup-form [name="profileId"]')) {
+    if (state.modal?.kind === "backup-bulk-targets") state.modal.profileId = event.target.value;
+    updateBackupBatchSelection("switches");
+    return;
+  }
+  if (event.target.matches(".backup-bulk-driver select")) {
+    const checkbox = event.target.closest(".backup-bulk-row")?.querySelector(".backup-bulk-check");
+    if (checkbox && event.target.value && !checkbox.checked &&
+      document.querySelectorAll(".backup-bulk-check:checked").length < 100) checkbox.checked = true;
+    updateBackupBatchSelection("switches");
+    return;
+  }
+  if (event.target.matches(".backup-bulk-check, .backup-key-check")) {
+    const isKeys = event.target.matches(".backup-key-check");
+    const selector = isKeys ? ".backup-key-check:checked" : ".backup-bulk-check:checked";
+    if (document.querySelectorAll(selector).length > 100) {
+      event.target.checked = false;
+      showAuthError("Select at most 100 items per batch.", "backup-form-error");
+    }
+    updateBackupBatchSelection(isKeys ? "keys" : "switches");
+    return;
+  }
   if (event.target.id === "backup-profile-auth") {
     const key = event.target.value === "privateKey";
     document.querySelectorAll(".backup-auth-key").forEach((field) => { field.hidden = !key; });

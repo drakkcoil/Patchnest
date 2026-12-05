@@ -58,16 +58,16 @@ Each explicit target or automatically selected management IP must lie in the act
 
 ## Back up switch running configurations
 
-Version 0.6 adds an opt-in backup worker that is independent of host and SNMP discovery. In **Backups**, a workspace owner creates an SSH access profile for a site, selects a discovered switch, chooses its supported operating system, and assigns the profile to that switch. The agent first reads the SSH host-key fingerprint without sending credentials. Compare that fingerprint with a trusted switch record before approving it in the web app. A changed fingerprint stops later backups until an owner investigates and approves the new key.
+Version 0.6 adds an opt-in backup worker that is independent of host and SNMP discovery. In **Backups**, a workspace owner creates an SSH access profile for a site, selects one or more discovered switches, reviews their supported operating systems, and assigns the profile. The agent first reads each SSH host-key fingerprint without sending credentials. Compare pending fingerprints with trusted switch records before approving selected keys together in the web app. A changed fingerprint stops later backups until an owner investigates and approves the new key. The agent handles SSH jobs sequentially, in batches of four. When a batch fills, it checks for more work after 10 seconds; otherwise it uses the normal update interval.
 
-The first adapters support Cisco IOS/IOS-XE and Aruba AOS-S. Each uses fixed read commands and disables paging; the API cannot send an arbitrary command to the agent. The switch management IPv4 address must be inside the agent's currently effective network scope. A backup job has a timeout and a 2 MiB output limit. Credentials are delivered to the assigned agent for a leased job, used in memory, and never stored in its state file or activity log. The agent sends successful captures over HTTPS to Patchnest, where encrypted, versioned snapshots are stored and differences can be reviewed. Failed captures keep the last good snapshot. This feature does not push or restore configurations to switches.
+The fixed adapters support Cisco IOS/IOS-XE, Aruba AOS-S, and Aruba AOS-CX (v0.6.1 or later). Each uses fixed read commands and disables paging; the API cannot send an arbitrary command to the agent. The switch management IPv4 address must be inside the agent's currently effective network scope. A backup job has a timeout and a 2 MiB output limit. Credentials are delivered to the assigned agent for a leased job, used in memory, and never stored in its state file or activity log. The agent sends successful captures over HTTPS to Patchnest, where encrypted, versioned snapshots are stored and differences can be reviewed. Failed captures keep the last good snapshot. This feature does not push or restore configurations to switches.
 
 The API contract is:
 
 ```text
 POST /api/agents/register
 X-Bootstrap-Key: <site enrollment key>
-{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.6.0"}
+{"name":"Office LAN","platform":"linux","hostname":"agent-host","version":"0.6.1"}
 {"agentId":"...","token":"...","siteId":"...","siteName":"Toronto","tenantId":"..."}
 
 GET /api/agents/<agentId>/config
@@ -84,11 +84,11 @@ Authorization: Bearer <agent token>
 
 POST /api/agents/<agentId>/status
 Authorization: Bearer <agent token>
-{"version":"0.6.0","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","totalAuthorizedHosts":254,"maxHosts":1024,"updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
+{"version":"0.6.1","os":"linux","arch":"amd64","hostname":"agent-host","installType":"systemd","siteId":"...","siteName":"Toronto","tenantId":"...","networks":["192.168.1.0/24"],"scanInterval":"15m0s","totalAuthorizedHosts":254,"maxHosts":1024,"updateCheckInterval":"2m0s","updateEnabled":true,"updateState":"idle"}
 
 GET /api/agents/<agentId>/update
 Authorization: Bearer <agent token>
-{"desiredVersion":"0.6.0"}
+{"desiredVersion":"0.6.1"}
 ```
 
 ## Install on Linux (systemd)
@@ -103,7 +103,7 @@ awk '$2 == "install-linux.sh" { print }' SHA256SUMS | sha256sum -c - && sudo bas
 
 The last command runs the installer only after its checksum matches. The installer then downloads the matching binary and project license, verifies both against `SHA256SUMS`, and installs a license copy under `/usr/share/doc/patchnest-agent/`; this guided path needs `curl` and `sha256sum` on the host. On ARM64, it selects the ARM64 binary automatically.
 
-For a host with `wget` but no `curl`, download the installer, binary, license, and checksums from one pinned release. Change `v0.6.0` to the version shown on **Agents** when a newer release is available:
+For a host with `wget` but no `curl`, download the installer, binary, license, and checksums from one pinned release. Change `v0.6.1` to the version shown on **Agents** when a newer release is available:
 
 ```sh
 patchnest_arch="$(uname -m)"
@@ -112,7 +112,7 @@ case "$patchnest_arch" in
   aarch64|arm64) patchnest_arch=arm64 ;;
   *) echo 'Unsupported Linux architecture' >&2; false ;;
 esac &&
-patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.6.0' &&
+patchnest_base='https://github.com/drakkcoil/Patchnest/releases/download/v0.6.1' &&
 wget -O install-linux.sh "$patchnest_base/install-linux.sh" &&
 wget -O "patchnest-agent-linux-$patchnest_arch" "$patchnest_base/patchnest-agent-linux-$patchnest_arch" &&
 wget -O LICENSE "$patchnest_base/LICENSE" &&
