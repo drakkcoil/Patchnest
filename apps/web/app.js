@@ -1,8 +1,9 @@
-import { renderCableMap } from "./cable-map.js";
+import { filterCableLinks, renderCableMap } from "./cable-map.js";
 import { hideHealthTip, renderHealthMap, showHealthTip } from "./health-map.js";
 import { renderObservedMap } from "./observed-map.js";
 import { applyTopologyZoom, beginTopologyDrag, beginTopologyPan, buildTopology, clampZoom, fitZoom, moveTopologyNode,
   renderTopologyMap, topologyCaption, topologyPositionsPayload } from "./topology-map.js";
+import { configuredTopologyScopes, filterTopologyData } from "./topology-filter.js";
 import { downloadTopologyPdf } from "./topology-pdf.js";
 
 const API_BASE = window.PATCHNEST_API_BASE || "";
@@ -23,9 +24,11 @@ const icons = {
     '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06-1.91 1.91-.06-.06A1.65 1.65 0 0 0 16 18.4a1.65 1.65 0 0 0-1 .6V21H9v-2a1.65 1.65 0 0 0-1-.6 1.65 1.65 0 0 0-1.82.33l-.06.06-1.91-1.91.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-.6-1H2v-4h2a1.65 1.65 0 0 0 .6-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06 1.91-1.91.06.06A1.65 1.65 0 0 0 8 5.6a1.65 1.65 0 0 0 1-.6V3h6v2a1.65 1.65 0 0 0 1 .6 1.65 1.65 0 0 0 1.82-.33l.06-.06 1.91 1.91-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 .6 1h2v4h-2a1.65 1.65 0 0 0-.6 1z"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/>',
+  filter: '<path d="M3 5h18l-7 8v6l-4 2v-8z"/>',
   bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/>',
   down: '<path d="m6 9 6 6 6-6"/>',
   menu: '<path d="M3 6h18M3 12h18M3 18h18"/>',
+  exit: '<path d="M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h5M14 16l4-4-4-4M8 12h10"/>',
   bolt: '<path d="m13 2-9 12h7l-1 8 10-12h-7z"/>',
   activity: '<path d="M3 12h4l3-7 4 14 3-7h4"/>',
   location:
@@ -131,6 +134,7 @@ const demoData = () => {
       name: "core-switch-01",
       hostname: "core-switch-01",
       ip: "192.168.1.2",
+      vlanId: "v1",
       mac: "6C:1A:6F:12:34:01",
       vendor: "Ubiquiti",
       model: "USW Pro 24",
@@ -151,6 +155,7 @@ const demoData = () => {
       name: "compute-node-01",
       hostname: "compute-node-01",
       ip: "192.168.1.10",
+      vlanId: "v1",
       mac: "D8:5E:D3:1A:40:11",
       vendor: "Dell",
       model: "PowerEdge R740",
@@ -171,6 +176,7 @@ const demoData = () => {
       name: "nas-primary",
       hostname: "nas-primary",
       ip: "192.168.1.20",
+      vlanId: "v1",
       mac: "D8:5E:D3:1A:40:22",
       vendor: "Synology",
       model: "RS1221+",
@@ -191,6 +197,7 @@ const demoData = () => {
       name: "gateway-01",
       hostname: "gateway-01",
       ip: "192.168.1.1",
+      vlanId: "v1",
       mac: "74:83:C2:8E:22:50",
       vendor: "Ubiquiti",
       model: "UDM Pro",
@@ -279,6 +286,7 @@ const demoData = () => {
       name: "lab-mini-02",
       hostname: "lab-mini-02",
       ip: "192.168.20.32",
+      vlanId: "v2",
       mac: "98:FA:9B:22:10:02",
       vendor: "Lenovo",
       model: "ThinkCentre Tiny",
@@ -475,12 +483,15 @@ const state = {
   healthRefreshing: false,
   selectedRackId: null,
   selectedCableId: null,
+  cableMapSearch: "",
   rackPlacingDeviceId: null,
   rackDraggingDeviceId: null,
   selectedDeviceId: null,
   selectedAgentId: null,
   selectedSwitchIp: null,
   topologyExpanded: { neighbors: false, interfaces: false, fdb: false },
+  topologyInterfaceSearch: "",
+  topologyInterfaceFilter: "all",
   agentTopologies: {},
   topologyLoading: false,
   observedTopology: null,
@@ -489,6 +500,7 @@ const state = {
   observedPage: 0,
   topologyLayouts: {},
   topologyShowUnconnected: false,
+  topologyFilters: { type: "all", subnet: "all", vlan: "all" },
   topologyCableId: null,
   topologyDeviceId: null,
   topologySaveState: "",
@@ -505,6 +517,7 @@ const state = {
   demoAgentConfigs: {},
   modal: null,
   mobileOpen: false,
+  accountMenuOpen: null,
   toast: null,
 };
 const navPrimary = [
@@ -676,8 +689,8 @@ async function loadAgentStatus() {
 async function loadAgentReleases(force = false) {
   if (state.releasesLoaded && !force) return;
   if (state.demo) {
-    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.5.13/";
-    state.agentReleases = [{ version: "0.5.13", tag: "v0.5.13", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.5.13", assets: {
+    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.5.16/";
+    state.agentReleases = [{ version: "0.5.16", tag: "v0.5.16", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.5.16", assets: {
       "Patchnest-Agent-Setup-amd64.exe": `${base}Patchnest-Agent-Setup-amd64.exe`,
       "Patchnest-Agent-Setup-arm64.exe": `${base}Patchnest-Agent-Setup-arm64.exe`,
       "install-linux.sh": `${base}install-linux.sh`,
@@ -923,8 +936,36 @@ function renderAccountControl(placement = "header") {
   const mobileIdentity = user?.username ? (user.username.includes("@") ? user.username : `@${user.username}`) : (user?.email || name);
   const parts = name.trim().split(/\s+/);
   const initials = parts.length > 1 ? parts.slice(0, 2).map((part) => part[0]).join("") : name.slice(0, 2);
-  const label = user ? `Signed in as ${name}${user.email ? `, ${user.email}` : ""}. Open account settings` : `${name}. Open settings`;
-  return `<button type="button" class="account-control account-control--${placement}" data-page="settings" aria-label="${esc(label)}" title="${esc(label)}"><span class="account-control-avatar" aria-hidden="true">${esc(initials.toUpperCase())}</span><span class="account-control-copy"><strong>${esc(name)}</strong><small>${esc(detail)}</small><span class="account-control-mobile-id">${esc(mobileIdentity)}</span></span><span class="account-control-arrow">${svg("chevron", 14)}</span></button>`;
+  const label = user ? `Signed in as ${name}${user.email ? `, ${user.email}` : ""}. Open account menu` : `${name}. Open account menu`;
+  const open = state.accountMenuOpen === placement;
+  return `<div class="account-menu-wrap account-menu-wrap--${placement}${open ? " is-open" : ""}"><button type="button" class="account-control account-control--${placement}" data-action="account-menu-toggle" data-placement="${placement}" aria-label="${esc(label)}" title="${esc(label)}" aria-haspopup="menu" aria-expanded="${open}" aria-controls="account-menu-${placement}"><span class="account-control-avatar" aria-hidden="true">${esc(initials.toUpperCase())}</span><span class="account-control-copy"><strong>${esc(name)}</strong><small>${esc(detail)}</small><span class="account-control-mobile-id">${esc(mobileIdentity)}</span></span><span class="account-control-arrow">${svg("chevron", 14)}</span></button><div class="account-menu" id="account-menu-${placement}" ${open ? "" : "hidden"}><div class="account-menu-identity" aria-hidden="true"><strong>${esc(name)}</strong><small>${esc(detail)}</small></div><div role="menu" aria-label="Account actions"><button type="button" class="account-menu-item" role="menuitem" data-page="settings">${svg("settings", 17)}<span>Profile settings</span></button>${user ? `<button type="button" class="account-menu-item account-menu-item--signout" role="menuitem" data-action="auth-logout">${svg("exit", 17)}<span>Sign out</span></button>` : ""}</div></div></div>`;
+}
+function closeAccountMenu({ restoreFocus = false } = {}) {
+  const placement = state.accountMenuOpen;
+  if (!placement) return;
+  state.accountMenuOpen = null;
+  const wrap = document.querySelector(`.account-menu-wrap--${placement}`);
+  wrap?.classList.remove("is-open");
+  const toggle = wrap?.querySelector('[data-action="account-menu-toggle"]');
+  toggle?.setAttribute("aria-expanded", "false");
+  const menu = wrap?.querySelector(".account-menu");
+  if (menu) menu.hidden = true;
+  if (restoreFocus) toggle?.focus();
+}
+function toggleAccountMenu(placement) {
+  if (state.accountMenuOpen === placement) {
+    closeAccountMenu({ restoreFocus: true });
+    return;
+  }
+  closeAccountMenu();
+  const wrap = document.querySelector(`.account-menu-wrap--${placement}`);
+  if (!wrap) return;
+  state.accountMenuOpen = placement;
+  wrap.classList.add("is-open");
+  wrap.querySelector('[data-action="account-menu-toggle"]')?.setAttribute("aria-expanded", "true");
+  const menu = wrap.querySelector(".account-menu");
+  if (menu) menu.hidden = false;
+  menu?.querySelector('[role="menuitem"]')?.focus();
 }
 function renderNoWorkspace() {
   const canCreate = Boolean(state.tenancy?.canCreateTenant);
@@ -1189,6 +1230,8 @@ function renderCableKeepingScroll() {
   const mapLeft = map?.scrollLeft;
   const mapTop = map?.scrollTop;
   const linksTop = links?.scrollTop;
+  const focusedSearch = document.activeElement?.id === "cable-map-search";
+  const searchSelection = focusedSearch ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
   const focusedId = document.activeElement?.matches('[data-action="select-cable-map"]')
     ? document.activeElement.dataset.id : null;
   render();
@@ -1198,6 +1241,11 @@ function renderCableKeepingScroll() {
     document.querySelector(".cable-map-links")?.scrollTo(0, linksTop);
   if (focusedId) [...document.querySelectorAll('[data-action="select-cable-map"]')]
     .find((button) => button.dataset.id === focusedId)?.focus({ preventScroll: true });
+  if (focusedSearch) {
+    const input = document.getElementById("cable-map-search");
+    input?.focus({ preventScroll: true });
+    if (input && searchSelection.every(Number.isInteger)) input.setSelectionRange(...searchSelection);
+  }
 }
 async function placeDeviceInRack(deviceId, rackId, unit) {
   const rack = byId(rackId, state.data.racks);
@@ -1278,8 +1326,11 @@ function renderDevices() {
       (state.filter === "all" || d.status === state.filter)
     );
   });
-  const selected = byId(state.selectedDeviceId, devices) || filtered[0];
-  return `${pageHeader("Asset inventory", "Devices", "Keep discovered hosts and physical equipment in one searchable inventory.", `<button class="btn primary" data-action="new-device">${svg("plus")}Add device</button>`)}<div class="toolbar"><div class="toolbar-left"><label class="search">${svg("search")}<input id="device-search" type="search" placeholder="Search devices, IPs, models…" value="${esc(state.search)}" aria-label="Search devices"></label><select id="device-filter" class="filter-select" aria-label="Filter status"><option value="all" ${state.filter === "all" ? "selected" : ""}>All statuses</option><option value="online" ${state.filter === "online" ? "selected" : ""}>Online</option><option value="offline" ${state.filter === "offline" ? "selected" : ""}>Offline</option><option value="unknown" ${state.filter === "unknown" ? "selected" : ""}>Unknown</option></select></div><div class="toolbar-right"><span class="muted" style="font-size:12px">${n(filtered.length)} of ${n(devices.length)} devices</span></div></div><div class="split"><section class="panel">${filtered.length ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>IP address</th><th>Status</th><th>Rack</th><th>Source</th></tr></thead><tbody>${filtered.map((d) => `<tr data-device="${esc(d.id)}"><td>${deviceLabel(d)}</td><td class="mono">${esc(d.ip || "—")}</td><td>${deviceStatus(d)}</td><td>${esc(rackName(d.rackId))}</td><td><span class="tag ${d.source === "agent" ? "green" : ""}">${esc(d.source || "manual")}</span></td></tr>`).join("")}</tbody></table></div>` : empty("No matching devices", devices.length ? "Try another search or status filter." : "Add your first device manually or connect an agent.", `<button class="btn primary" data-action="new-device">Add device</button>`, "devices")}</section>${selected ? renderDeviceDetail(selected) : `<aside class="panel detail-panel">${empty("Select a device", "Its placement, network identity and notes will appear here.", "", "devices")}</aside>`}</div>`;
+  const selected = filtered.find((device) => String(device.id) === String(state.selectedDeviceId)) || filtered[0] || null;
+  const emptyAction = devices.length
+    ? `<button class="btn primary" data-action="devices-clear-filters">Clear search and filters</button>`
+    : `<button class="btn primary" data-action="new-device">Add device</button>`;
+  return `${pageHeader("Asset inventory", "Devices", "Keep discovered hosts and physical equipment in one searchable inventory.", `<button class="btn primary" data-action="new-device">${svg("plus")}Add device</button>`)}<div class="toolbar"><div class="toolbar-left"><label class="search">${svg("search")}<input id="device-search" type="search" placeholder="Search devices, IPs, models…" value="${esc(state.search)}" aria-label="Search devices"></label><select id="device-filter" class="filter-select" aria-label="Filter status"><option value="all" ${state.filter === "all" ? "selected" : ""}>All statuses</option><option value="online" ${state.filter === "online" ? "selected" : ""}>Online</option><option value="offline" ${state.filter === "offline" ? "selected" : ""}>Offline</option><option value="unknown" ${state.filter === "unknown" ? "selected" : ""}>Unknown</option></select></div><div class="toolbar-right"><span class="muted" style="font-size:12px">${n(filtered.length)} of ${n(devices.length)} devices</span></div></div><div class="split"><section class="panel">${filtered.length ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Device</th><th>IP address</th><th>Status</th><th>Rack</th><th>Source</th></tr></thead><tbody>${filtered.map((d) => `<tr data-device="${esc(d.id)}"><td>${deviceLabel(d)}</td><td class="mono">${esc(d.ip || "—")}</td><td>${deviceStatus(d)}</td><td>${esc(rackName(d.rackId))}</td><td><span class="tag ${d.source === "agent" ? "green" : ""}">${esc(d.source || "manual")}</span></td></tr>`).join("")}</tbody></table></div>` : empty(devices.length ? "No matching devices" : "No devices yet", devices.length ? "Try another search or status filter." : "Add your first device manually or connect an agent.", emptyAction, "devices")}</section>${selected ? renderDeviceDetail(selected) : `<aside class="panel detail-panel">${empty("Select a device", "Its placement, network identity and notes will appear here.", "", "devices")}</aside>`}</div>`;
 }
 function renderDeviceDetail(d) {
   const logs = (state.data.serviceLogs || [])
@@ -1304,7 +1355,7 @@ function renderCables() {
     selectedSwitchIp: state.selectedObservedSwitchIp, page: state.observedPage,
     refreshing: state.observedLoading, documentedCables: cables, esc, svg, dateAgo });
   const map = renderCableMap({ devices: state.data.devices, cables,
-    selectedCableId: state.selectedCableId, esc, svg });
+    selectedCableId: state.selectedCableId, search: state.cableMapSearch, esc, svg });
   const rows = cables.map((c) => `<tr><td><span class="tag-row"><span class="tag green">${esc(c.label || "Unlabeled")}</span>${c.source === "agent" ? `<span class="tag blue">Observed</span>` : ""}</span></td><td><strong>${esc(deviceName(byId(c.fromDeviceId, state.data.devices)))}</strong><br><span class="muted">${esc(c.fromPort || "Port not set")}</span></td><td><strong>${esc(deviceName(byId(c.toDeviceId, state.data.devices)))}</strong><br><span class="muted">${esc(c.toPort || "Port not set")}</span></td><td>${esc(c.type || "—")}</td><td>${esc(c.notes || "—")}</td><td class="right"><span class="row-actions"><button class="icon-button" data-action="edit-cable" data-id="${esc(c.id)}" aria-label="Edit cable">${svg("edit")}</button><button class="icon-button" data-action="delete-cable" data-id="${esc(c.id)}" aria-label="Delete cable">${svg("trash")}</button></span></td></tr>`).join("");
   const table = cables.length ? `<section class="panel"><div class="table-scroll"><table class="data-table"><thead><tr><th>Label</th><th>From</th><th>To</th><th>Media</th><th>Notes</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></section>` : "";
   return `${pageHeader("Physical connections", "Cable paths", "Neighbor reports that name both devices and both ports are saved as cables. Delete any connection you do not want to keep.", `<button class="btn primary" data-action="new-cable">${svg("plus")}Add cable</button>`)}${discovered}${map}${table}`;
@@ -1312,17 +1363,44 @@ function renderCables() {
 let topologyView = null;
 let topologySaveTimer = null;
 let topologySaveSequence = 0;
+function renderTopologyFilters({ types, scopes, vlans, active, count, total }) {
+  const selected = state.topologyFilters;
+  const siteLabel = (siteId) => state.selectedSiteId === "all" && siteId ? ` · ${siteName(siteId)}` : "";
+  const options = (items, current) => items.map(([value, label]) =>
+    `<option value="${esc(value)}" ${value === current ? "selected" : ""}>${esc(label)}</option>`).join("");
+  return `<div class="topology-filters" aria-label="Filter topology"><div class="topology-filters-title"><span>${svg("filter", 15)}Filters</span><small>${active ? `${n(count)} of ${n(total)} devices match` : `${n(total)} devices in scope`}</small></div><div class="topology-filter-fields"><label>Device type<select id="topology-filter-type">${options([["all", "All device types"], ...types], selected.type)}</select></label><label>Configured subnet<select id="topology-filter-subnet">${options([["all", "All configured subnets"], ...scopes.map((item) => [item.key, `${item.scope}${siteLabel(item.siteId)}`])], selected.subnet)}</select></label><label>VLAN<select id="topology-filter-vlan">${options([["all", "All VLANs"], ...vlans.map((vlan) => [String(vlan.id), `VLAN ${vlan.number} · ${vlan.name}${siteLabel(vlan.siteId)}`])], selected.vlan)}</select></label><button type="button" class="topology-filter-clear" data-action="topology-clear-filters" ${active ? "" : "disabled"}>Clear filters</button></div>${active ? '<p>Filters combine. Unassigned devices match a VLAN by IP; links need both ends visible.</p>' : ""}</div>`;
+}
 function renderTopology() {
   const layout = state.topologyLayouts[topologyScopeKey()];
-  topologyView = buildTopology({ devices: state.data.devices, cables: state.data.cables,
-    saved: layout?.positions || {}, showUnconnected: state.topologyShowUnconnected, isPassive: isRackEquipment });
+  const devices = state.data.devices;
+  const scopes = configuredTopologyScopes({ vlans: state.data.vlans, agents: state.data.agents });
+  const vlans = state.data.vlans;
+  const types = [...new Map(devices.map((device) => {
+    const label = String(device.type || "Device").trim() || "Device";
+    return [label.toLowerCase(), [label.toLowerCase(), label]];
+  })).values()].sort((a, b) => a[1].localeCompare(b[1]));
+  if (!types.some(([value]) => value === state.topologyFilters.type)) state.topologyFilters.type = "all";
+  if (!scopes.some((item) => item.key === state.topologyFilters.subnet)) state.topologyFilters.subnet = "all";
+  if (!vlans.some((vlan) => String(vlan.id) === state.topologyFilters.vlan)) state.topologyFilters.vlan = "all";
+  const filtered = filterTopologyData({ devices, cables: state.data.cables, vlans,
+    filters: state.topologyFilters, scopes });
+  topologyView = buildTopology({ devices: filtered.devices, cables: filtered.cables,
+    saved: layout?.positions || {}, showUnconnected: filtered.active || state.topologyShowUnconnected,
+    isPassive: filtered.active ? () => false : isRackEquipment });
+  topologyView.filterSummary = filtered.active ? [
+    state.topologyFilters.type !== "all" ? types.find(([value]) => value === state.topologyFilters.type)?.[1] : null,
+    state.topologyFilters.subnet !== "all" ? scopes.find((item) => item.key === state.topologyFilters.subnet)?.scope : null,
+    state.topologyFilters.vlan !== "all" ? `VLAN ${vlans.find((vlan) => String(vlan.id) === state.topologyFilters.vlan)?.number}` : null,
+  ].filter(Boolean).join(" · ") : "";
   const loading = !layout?.loaded;
   const site = activeSite();
+  const filterControls = renderTopologyFilters({ types, scopes, vlans, active: filtered.active,
+    count: filtered.devices.length, total: devices.length });
   const map = renderTopologyMap(topologyView, { selectedCableId: state.topologyCableId,
     selectedDeviceId: state.topologyDeviceId, showUnconnected: state.topologyShowUnconnected,
     loading, saveState: state.topologySaveState, zoom: state.topologyZoom,
-    fullscreen: state.topologyFullscreen, esc, svg });
-  const actions = `<button class="btn quiet" data-action="topology-auto-arrange" ${loading || !topologyView.customized ? "disabled" : ""}>${svg("grid")}Auto-arrange</button><button class="btn primary" data-action="topology-export-pdf" ${loading || !topologyView.nodes.length ? "disabled" : ""}>${svg("download")}Export PDF</button>`;
+    fullscreen: state.topologyFullscreen, filtersActive: filtered.active, filterControls, esc, svg });
+  const actions = `<button class="btn quiet" data-action="topology-auto-arrange" ${loading || filtered.active || !topologyView.customized ? "disabled" : ""} ${filtered.active ? 'title="Clear filters to auto-arrange the full map"' : ""}>${svg("grid")}Auto-arrange</button><button class="btn primary" data-action="topology-export-pdf" ${loading || !topologyView.nodes.length ? "disabled" : ""}>${svg("download")}Export PDF</button>`;
   return `${pageHeader("Network map", "Topology", site ? `Every documented connection at ${site.name}. Drag devices where you want them, then export the map.` : "Every documented connection in one view. Drag devices where you want them, then export the map.", actions)}${map}`;
 }
 function renderTopologyKeepingScroll() {
@@ -1392,7 +1470,7 @@ function queueTopologySave(delay = 0) {
   const caption = document.querySelector(".topology-map .cable-map-caption");
   if (caption) caption.textContent = topologyCaption(true);
   const arrange = document.querySelector('[data-action="topology-auto-arrange"]');
-  if (arrange) arrange.disabled = false;
+  if (arrange && Object.values(state.topologyFilters).every((value) => value === "all")) arrange.disabled = false;
   setTopologySaveState("Saving…");
   clearTimeout(topologySaveTimer);
   topologySaveTimer = setTimeout(() => void saveTopologyLayout(key, positions), delay);
@@ -1420,6 +1498,7 @@ function exportTopologyPdf() {
   downloadTopologyPdf(topologyView, {
     title: site ? `${site.name} topology` : "Network topology",
     subtitle: [state.tenancy?.tenant?.name, site ? site.location || site.name : "All sites",
+      topologyView.filterSummary && `Filtered: ${topologyView.filterSummary}`,
       `Exported ${date.toLocaleString()}`].filter(Boolean).join("  ·  "),
     icons, createdAt: date, filename: `patchnest-topology-${slug}-${date.toISOString().slice(0, 10)}.pdf`,
   });
@@ -1524,7 +1603,12 @@ function renderAgentDownloads() {
 function renderAgents() {
   const agents = state.data.agents;
   const selected = byId(state.selectedAgentId, agents) || agents[0];
-  return `${pageHeader("Local discovery", "Agents & discovery", "See what is connected, then collect device identity and port evidence automatically.", `<button class="btn primary" data-action="show-install">${svg("download")}Download agent</button>`)}${renderAgentDownloads()}<section class="discovery-hero"><div><p class="eyebrow">BEYOND AN IP SCAN</p><h2>Follow the signal<br>to the switch port.</h2><p>SNMP gives Patchnest interface and forwarding data. LLDP and CDP reveal announced neighbors, so you can see both ends of a connection when equipment reports them.</p></div><div class="discovery-hero-art" aria-hidden="true"><span>${svg("switch", 29)}</span><i></i><span>${svg("network", 24)}</span><i></i><span>${svg("devices", 24)}</span></div></section><div class="discovery-capabilities"><div><span class="cap-icon">${svg("activity")}</span><strong>SNMP v1, v2c & v3</strong><small>Credential profiles and per-device overrides</small></div><div><span class="cap-icon">${svg("link")}</span><strong>LLDP & CDP</strong><small>Neighbor and local-port evidence</small></div><div><span class="cap-icon">${svg("switch")}</span><strong>Port & MAC tables</strong><small>Interfaces and forwarding entries</small></div></div>${agents.length ? `<div class="section-intro"><div><p class="eyebrow">COLLECTORS</p><h2>Your agents</h2></div><span>${n(agents.length)} enrolled</span></div><div class="agent-grid">${agents.map((a) => `<section class="panel agent-card agent-card-new ${selected?.id === a.id ? "selected" : ""}"><button type="button" class="agent-pick" data-agent="${esc(a.id)}" aria-label="View ${esc(a.name || a.hostname || "agent")}"><span class="agent-icon">${svg("agent")}</span><span class="agent-identity"><strong>${esc(a.name || a.hostname || "Unnamed agent")}</strong><small>${esc([siteName(a.siteId), a.hostname, a.platform || a.os].filter(Boolean).join(" · "))}</small></span></button><div class="agent-card-side">${status(a.status)}<small>Last seen ${esc(dateAgo(a.lastSeenAt))}</small><button class="btn small quiet" data-action="configure-agent" data-id="${esc(a.id)}">${svg("settings", 15)}Configure</button></div></section>`).join("")}</div>${renderAgentOperations(selected)}${renderAgentTopology(selected)}${renderAgentActivity(selected)}` : ""}<section class="panel onboarding discovery-onboarding"><p class="eyebrow">GET CONNECTED</p><h2>${agents.length ? "Expand your view" : "Bring your network into view"}</h2><p>Install a Patchnest agent at each site on a Windows or Linux machine inside that local network. Set the initial IPv4 scope during installation, then add or change subnet and VLAN ranges here alongside SNMP credentials. The agent probes discovered devices, reads available identity and port data, and rotates through larger scopes. It connects outbound and applies saved settings on its next poll.</p><div class="steps"><div class="step"><span class="step-num">1</span><h3>Install</h3><p>Run the lightweight collector on a local host.</p></div><div class="step"><span class="step-num">2</span><h3>Configure</h3><p>Enable automatic SNMP discovery and add read-only credentials.</p></div><div class="step"><span class="step-num">3</span><h3>Explore</h3><p>Inspect device identities, neighbors, interfaces, and learned MAC addresses.</p></div></div><div class="detail-actions"><button class="btn primary" data-action="show-install">View setup instructions</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Agent source</a></div></section>`;
+  const header = `${pageHeader("Local discovery", "Agents & discovery", "See what is connected, then collect device identity and port evidence automatically.", `<button class="btn primary" data-action="show-install">${svg("download")}Download agent</button>`)}`;
+  const collectors = `${agents.length ? `<div class="section-intro"><div><p class="eyebrow">COLLECTORS</p><h2>Your agents</h2></div><span>${n(agents.length)} enrolled</span></div><div class="agent-grid">${agents.map((a) => `<section class="panel agent-card agent-card-new ${selected?.id === a.id ? "selected" : ""}"><button type="button" class="agent-pick" data-agent="${esc(a.id)}" aria-label="View ${esc(a.name || a.hostname || "agent")}"><span class="agent-icon">${svg("agent")}</span><span class="agent-identity"><strong>${esc(a.name || a.hostname || "Unnamed agent")}</strong><small>${esc([siteName(a.siteId), a.hostname, a.platform || a.os].filter(Boolean).join(" · "))}</small></span></button><div class="agent-card-side">${status(a.status)}<small>Last seen ${esc(dateAgo(a.lastSeenAt))}</small><button class="btn small quiet" data-action="configure-agent" data-id="${esc(a.id)}">${svg("settings", 15)}Configure</button></div></section>`).join("")}</div>${renderAgentOperations(selected)}${renderAgentTopology(selected)}${renderAgentActivity(selected)}` : ""}`;
+  const downloads = renderAgentDownloads();
+  const intro = `<section class="discovery-hero"><div><p class="eyebrow">BEYOND AN IP SCAN</p><h2>Follow the signal<br>to the switch port.</h2><p>SNMP gives Patchnest interface and forwarding data. LLDP and CDP reveal announced neighbors, so you can see both ends of a connection when equipment reports them.</p></div><div class="discovery-hero-art" aria-hidden="true"><span>${svg("switch", 29)}</span><i></i><span>${svg("network", 24)}</span><i></i><span>${svg("devices", 24)}</span></div></section><div class="discovery-capabilities"><div><span class="cap-icon">${svg("activity")}</span><strong>SNMP v1, v2c & v3</strong><small>Credential profiles and per-device overrides</small></div><div><span class="cap-icon">${svg("link")}</span><strong>LLDP & CDP</strong><small>Neighbor and local-port evidence</small></div><div><span class="cap-icon">${svg("switch")}</span><strong>Port & MAC tables</strong><small>Interfaces and forwarding entries</small></div></div>`;
+  const onboarding = `<section class="panel onboarding discovery-onboarding"><p class="eyebrow">GET CONNECTED</p><h2>${agents.length ? "Expand your view" : "Bring your network into view"}</h2><p>Install a Patchnest agent at each site on a Windows or Linux machine inside that local network. Set the initial IPv4 scope during installation, then add or change subnet and VLAN ranges here alongside SNMP credentials. The agent probes discovered devices, reads available identity and port data, and rotates through larger scopes. It connects outbound and applies saved settings on its next poll.</p><div class="steps"><div class="step"><span class="step-num">1</span><h3>Install</h3><p>Run the lightweight collector on a local host.</p></div><div class="step"><span class="step-num">2</span><h3>Configure</h3><p>Enable automatic SNMP discovery and add read-only credentials.</p></div><div class="step"><span class="step-num">3</span><h3>Explore</h3><p>Inspect device identities, neighbors, interfaces, and learned MAC addresses.</p></div></div><div class="detail-actions"><button class="btn primary" data-action="show-install">View setup instructions</button><a class="btn quiet" href="https://github.com/drakkcoil/Patchnest/tree/main/agent" target="_blank" rel="noopener">Agent source</a></div></section>`;
+  return agents.length ? header + collectors + downloads + onboarding : header + downloads + intro + onboarding;
 }
 function agentDurationMs(raw) {
   if (!raw || typeof raw !== "string") return null;
@@ -1653,13 +1737,70 @@ function interfaceDetails(port) {
   const mtu = port.mtu ? `MTU ${port.mtu}` : "";
   return [type, mtu].filter(Boolean).join(" · ");
 }
-function renderPortNeighbor(port, neighbors, fdb) {
-  const matches = neighbors.filter((link) => String(link.localIfIndex) === String(port.ifIndex) ||
-    (link.localPort && [port.name, port.description, port.alias].some((name) => name && name.toLowerCase() === String(link.localPort).toLowerCase())));
-  if (matches.length) return `<div class="port-connected"><strong>${esc(matches.map((link) => link.remoteSystemName || link.remoteMgmtIp || link.remoteChassisId || "Neighbor").join(", "))}</strong><small>${esc(matches.map((link) => `${String(link.protocol || "neighbor").toUpperCase()}${link.remotePortId ? ` · ${link.remotePortId}` : ""}`).join(" · "))}</small></div>`;
-  const learned = fdb.filter((entry) => String(entry.ifIndex) === String(port.ifIndex));
-  if (learned.length) return `<span class="port-learned">${n(learned.length)} learned ${learned.length === 1 ? "MAC" : "MACs"} <small>possible endpoints</small></span>`;
-  return `<span class="topology-muted">No neighbor reported</span>`;
+function topologyPortNeighbors(port, byIndex, byName) {
+  const matches = new Set(port.ifIndex == null ? [] : byIndex.get(String(port.ifIndex)) || []);
+  for (const name of [port.name, port.description, port.alias]) {
+    if (!name) continue;
+    for (const link of byName.get(String(name).toLowerCase()) || []) matches.add(link);
+  }
+  return [...matches];
+}
+function topologyPortState(port) {
+  const status = String(port.operStatus ?? "").toLowerCase();
+  if (status === "up" || status === "1") return "up";
+  if (status === "down" || status === "2") return "down";
+  return "unknown";
+}
+function renderPortNeighbor(matches, learned) {
+  if (matches.length) {
+    return `${matches.map((link) => `<div class="interface-neighbor"><strong>${esc(link.remoteSystemName || link.remoteMgmtIp || link.remoteChassisId || "Unknown neighbor")}</strong><small>${esc([String(link.protocol || "neighbor").toUpperCase(), link.remotePortDescription || link.remotePortId].filter(Boolean).join(" · "))}</small></div>`).join("")}${learned.length ? `<small class="interface-learned-note">${n(learned.length)} MAC${learned.length === 1 ? "" : "s"} learned on this port</small>` : ""}`;
+  }
+  if (learned.length) return `<span class="interface-learned"><strong>${n(learned.length)} learned MAC${learned.length === 1 ? "" : "s"}</strong><small>Possible endpoints; no LLDP/CDP neighbor</small></span>`;
+  return `<span class="interface-no-neighbor">No neighbor announced</span>`;
+}
+function renderInterfaceEvidence(interfaces, neighbors, fdb) {
+  const search = state.topologyInterfaceSearch.trim().toLowerCase();
+  const filter = state.topologyInterfaceFilter;
+  const neighborsByIndex = new Map();
+  const neighborsByName = new Map();
+  const learnedByIndex = new Map();
+  for (const link of neighbors) {
+    if (link.localIfIndex != null) {
+      const key = String(link.localIfIndex);
+      if (!neighborsByIndex.has(key)) neighborsByIndex.set(key, []);
+      neighborsByIndex.get(key).push(link);
+    }
+    if (link.localPort) {
+      const key = String(link.localPort).toLowerCase();
+      if (!neighborsByName.has(key)) neighborsByName.set(key, []);
+      neighborsByName.get(key).push(link);
+    }
+  }
+  for (const entry of fdb) {
+    if (entry.ifIndex == null) continue;
+    const key = String(entry.ifIndex);
+    if (!learnedByIndex.has(key)) learnedByIndex.set(key, []);
+    learnedByIndex.get(key).push(entry);
+  }
+  const ports = interfaces.map((port) => ({
+    port,
+    matches: topologyPortNeighbors(port, neighborsByIndex, neighborsByName),
+    learned: port.ifIndex == null ? [] : learnedByIndex.get(String(port.ifIndex)) || [],
+  }));
+  const linkedCount = ports.filter(({ matches }) => matches.length).length;
+  const upCount = ports.filter(({ port }) => topologyPortState(port) === "up").length;
+  const visible = ports.filter(({ port, matches, learned }) => {
+    if (filter === "neighbors" && !matches.length) return false;
+    if ((filter === "up" || filter === "down") && topologyPortState(port) !== filter) return false;
+    if (!search) return true;
+    const searchable = [port.name, port.alias, port.description, port.ifIndex,
+      ...matches.flatMap((link) => [link.remoteSystemName, link.remoteMgmtIp, link.remotePortId, link.remotePortDescription]),
+      ...learned.map((entry) => entry.mac)].filter(Boolean).join(" ").toLowerCase();
+    return searchable.includes(search);
+  });
+  const shown = state.topologyExpanded.interfaces ? visible : visible.slice(0, 24);
+  const choices = [["all", "All ports"], ["neighbors", "Neighbors"], ["up", "Up"], ["down", "Down"]];
+  return `<section class="switch-data-section interface-evidence-section" aria-label="Interfaces"><div class="switch-data-title"><h4>Interfaces</h4><span>${n(interfaces.length)} reported · ${n(linkedCount)} with neighbors · ${n(upCount)} up</span></div>${interfaces.length ? `<div class="interface-controls"><label class="interface-search">${svg("search", 16)}<input id="topology-interface-search" type="search" aria-label="Search interfaces" placeholder="Search ports, descriptions, neighbors…" value="${esc(state.topologyInterfaceSearch)}"></label><div class="interface-filters" role="group" aria-label="Filter interfaces">${choices.map(([value, label]) => `<button type="button" data-action="filter-topology-interfaces" data-filter="${value}" aria-pressed="${filter === value}" class="${filter === value ? "active" : ""}">${label}</button>`).join("")}</div></div><div class="interface-results" role="status">Showing ${n(shown.length)} of ${n(visible.length)} matching ports</div>${visible.length ? `<div class="interface-list-head" aria-hidden="true"><span>Port & description</span><span>State & speed</span><span>Neighbor evidence</span></div><ol class="interface-list">${shown.map(({ port, matches, learned }) => { const status = topologyPortState(port); const alias = port.alias || port.description || ""; const description = port.alias && port.description && port.alias !== port.description ? port.description : ""; return `<li class="interface-row"><div class="interface-port"><strong title="${esc(port.name || `ifIndex ${port.ifIndex}`)}">${esc(port.name || `ifIndex ${port.ifIndex}`)}</strong>${alias ? `<span>${esc(alias)}</span>` : `<span class="interface-empty-description">No description</span>`}${description ? `<small>${esc(description)}</small>` : ""}${interfaceDetails(port) ? `<small>${esc(interfaceDetails(port))}</small>` : ""}</div><div class="interface-health"><span class="interface-status ${status}"><i aria-hidden="true"></i>${status === "up" ? "Up" : status === "down" ? "Down" : "Unknown"}</span><small>${esc(formatSpeed(port.speedBps))}</small></div><div class="interface-connection">${renderPortNeighbor(matches, learned)}</div></li>`; }).join("")}</ol>${visible.length > 24 ? `<button class="interface-show-more" data-action="toggle-topology-table" data-table="interfaces">${state.topologyExpanded.interfaces ? "Show first 24 ports" : `Show all ${n(visible.length)} matching ports`}${svg("chevron", 16)}</button>` : ""}` : `<div class="interface-empty"><strong>No interfaces match</strong><p>Try another port, neighbor, or status filter.</p><button type="button" data-action="clear-topology-interface-filters">Clear filters</button></div>`}</div>` : `<p class="topology-muted">No interface table reported.</p>`}</section>`;
 }
 function renderAgentTopology(agent) {
   if (!agent) return "";
@@ -1671,7 +1812,7 @@ function renderAgentTopology(agent) {
   const fdb = current?.fdb || [];
   const totalNeighbors = switches.reduce((sum, sw) => sum + (sw.neighbors?.length || 0), 0);
   const totalPorts = switches.reduce((sum, sw) => sum + (sw.interfaces?.length || 0), 0);
-  return `<section class="panel topology-panel"><div class="panel-header"><div><p class="eyebrow">TOPOLOGY EVIDENCE</p><h2 class="panel-title">${esc(agent.name || agent.hostname || "Agent")} discovery</h2><p class="panel-subtitle">Observed SNMP device data from this agent. Neighbor links that name both ports are saved as cables.</p></div><button class="btn small quiet" data-action="refresh-topology" data-id="${esc(agent.id)}">${svg("activity", 15)}Refresh</button></div>${state.topologyLoading && state.selectedAgentId === agent.id ? `<div class="topology-empty">Reading SNMP observations…</div>` : topology?.error ? `<div class="topology-empty">${esc(topology.error)}</div>` : !topology ? `<div class="topology-empty">Loading SNMP observations…</div>` : !switches.length ? renderEmptyTopology(agent) : `<div class="topology-stats"><div><strong>${n(switches.length)}</strong><span>SNMP devices</span></div><div><strong>${n(totalPorts)}</strong><span>interfaces</span></div><div><strong>${n(totalNeighbors)}</strong><span>neighbors</span></div><div><strong>${n(switches.reduce((sum, sw) => sum + (sw.fdb?.length || 0), 0))}</strong><span>learned MACs</span></div></div><div class="topology-workspace"><div class="switch-list">${switches.map((sw) => `<button class="switch-choice ${sw === current ? "selected" : ""}" data-switch-ip="${esc(sw.ip)}"><span class="switch-choice-icon">${svg("switch", 18)}</span><span><strong>${esc(sw.displayName || sw.systemName || sw.ip)}</strong><small>${esc(sw.deviceType === "other" ? "SNMP device" : "Switch")} · ${esc(sw.ip)} · ${esc(dateAgo(sw.observedAt))}</small></span><span class="switch-choice-count">${sw.error ? "Poll failed" : `${n(sw.neighbors?.length || 0)} links`}</span></button>`).join("")}</div><div class="switch-data"><div class="switch-data-head"><div><h3>${esc(current.displayName || current.systemName || current.ip)}</h3>${current.displayName && current.systemName && current.displayName !== current.systemName ? `<p class="switch-observed-name">SNMP hostname: ${esc(current.systemName)}</p>` : ""}<p>${esc(current.systemDescription || current.ip)}</p></div><div class="switch-data-head-actions">${current.deviceId ? `<button class="btn small quiet" data-action="rename-device" data-id="${esc(current.deviceId)}">${svg("edit", 14)}Rename</button>` : ""}${current.error ? `<span class="tag amber">Poll failed</span>` : `<span class="tag green">${current.discoveryMode === "auto" ? "Auto-discovered" : "SNMP observed"}</span>`}</div></div>${renderSwitchIdentity(current)}${current.error ? `<div class="topology-poll-error" role="status"><strong>SNMP poll failed</strong><p>${esc(current.error)}</p><small>Last attempt ${esc(dateAgo(current.observedAt))}. Check the device address, authorized CIDR or range, credentials, and enabled MIBs.</small></div>` : ""}${Array.isArray(current.warnings) && current.warnings.length ? `<div class="topology-poll-warning">${current.warnings.map((warning) => `<p>${esc(warning)}</p>`).join("")}</div>` : ""}<p class="topology-mobile-hint">Swipe tables sideways to see every column.</p><div class="switch-data-section"><div class="switch-data-title"><h4>Announced neighbors</h4><span>${n(neighbors.length)} found</span>${neighbors.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="neighbors">${state.topologyExpanded.neighbors ? "Show first 50" : `Show all ${n(neighbors.length)}`}</button>` : ""}</div>${neighbors.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>Local port</th><th>Remote device</th><th>Remote port</th><th>Protocol</th></tr></thead><tbody>${(state.topologyExpanded.neighbors ? neighbors : neighbors.slice(0, 50)).map((link) => `<tr><td class="mono">${esc(link.localPort || interfaceName(interfaces, link.localIfIndex))}</td><td><strong>${esc(link.remoteSystemName || link.remoteMgmtIp || link.remoteChassisId || "Unknown neighbor")}</strong>${link.remoteMgmtIp ? `<small>${esc(link.remoteMgmtIp)}</small>` : ""}${link.remoteSystemDescription ? `<small>${esc(link.remoteSystemDescription)}</small>` : ""}</td><td class="mono">${esc(link.remotePortDescription || link.remotePortId || "—")}${link.remotePortDescription && link.remotePortId && link.remotePortDescription !== link.remotePortId ? `<small>Port ID: ${esc(link.remotePortId)}</small>` : ""}</td><td><span class="tag ${link.protocol === "lldp" ? "green" : "blue"}">${esc(String(link.protocol || "").toUpperCase())}</span></td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No LLDP or CDP neighbors reported.</p>`}</div><div class="switch-data-section"><div class="switch-data-title"><h4>Interfaces</h4><span>${n(interfaces.length)} reported</span>${interfaces.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="interfaces">${state.topologyExpanded.interfaces ? "Show first 50" : `Show all ${n(interfaces.length)}`}</button>` : ""}</div>${interfaces.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>Port</th><th>Alias / description</th><th>State</th><th>Speed</th><th>Connected to</th></tr></thead><tbody>${(state.topologyExpanded.interfaces ? interfaces : interfaces.slice(0, 50)).map((port) => `<tr><td class="mono">${esc(port.name || `ifIndex ${port.ifIndex}`)}${interfaceDetails(port) ? `<small>${esc(interfaceDetails(port))}</small>` : ""}</td><td>${esc(port.alias || port.description || "—")}</td><td><span class="port-state ${String(port.operStatus).toLowerCase() === "up" || port.operStatus === 1 ? "up" : ""}"></span>${esc(port.operStatus || "Unknown")}</td><td>${esc(formatSpeed(port.speedBps))}</td><td>${renderPortNeighbor(port, neighbors, fdb)}</td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No interface table reported.</p>`}</div><div class="switch-data-section"><div class="switch-data-title"><h4>Forwarding table</h4><span>${n(fdb.length)} learned MACs</span>${fdb.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="fdb">${state.topologyExpanded.fdb ? "Show first 50" : `Show all ${n(fdb.length)}`}</button>` : ""}</div>${fdb.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>MAC address</th><th>Port</th><th>VLAN</th></tr></thead><tbody>${(state.topologyExpanded.fdb ? fdb : fdb.slice(0, 50)).map((entry) => `<tr><td class="mono">${esc(entry.mac)}</td><td class="mono">${esc(interfaceName(interfaces, entry.ifIndex) || `Bridge port ${entry.bridgePort}`)}</td><td>${esc(entry.vlan ?? "—")}</td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No forwarding entries reported.</p>`}</div></div></div>`}</section>`;
+  return `<section class="panel topology-panel"><div class="panel-header"><div><p class="eyebrow">TOPOLOGY EVIDENCE</p><h2 class="panel-title">${esc(agent.name || agent.hostname || "Agent")} discovery</h2><p class="panel-subtitle">Observed SNMP device data from this agent. Neighbor links that name both ports are saved as cables.</p></div><button class="btn small quiet" data-action="refresh-topology" data-id="${esc(agent.id)}">${svg("activity", 15)}Refresh</button></div>${state.topologyLoading && state.selectedAgentId === agent.id ? `<div class="topology-empty">Reading SNMP observations…</div>` : topology?.error ? `<div class="topology-empty">${esc(topology.error)}</div>` : !topology ? `<div class="topology-empty">Loading SNMP observations…</div>` : !switches.length ? renderEmptyTopology(agent) : `<div class="topology-stats"><div><strong>${n(switches.length)}</strong><span>SNMP devices</span></div><div><strong>${n(totalPorts)}</strong><span>interfaces</span></div><div><strong>${n(totalNeighbors)}</strong><span>neighbors</span></div><div><strong>${n(switches.reduce((sum, sw) => sum + (sw.fdb?.length || 0), 0))}</strong><span>learned MACs</span></div></div><div class="topology-workspace"><div class="switch-list">${switches.map((sw) => `<button class="switch-choice ${sw === current ? "selected" : ""}" data-switch-ip="${esc(sw.ip)}"><span class="switch-choice-icon">${svg("switch", 18)}</span><span><strong>${esc(sw.displayName || sw.systemName || sw.ip)}</strong><small>${esc(sw.deviceType === "other" ? "SNMP device" : "Switch")} · ${esc(sw.ip)} · ${esc(dateAgo(sw.observedAt))}</small></span><span class="switch-choice-count">${sw.error ? "Poll failed" : `${n(sw.neighbors?.length || 0)} links`}</span></button>`).join("")}</div><div class="switch-data"><div class="switch-data-head"><div><h3>${esc(current.displayName || current.systemName || current.ip)}</h3>${current.displayName && current.systemName && current.displayName !== current.systemName ? `<p class="switch-observed-name">SNMP hostname: ${esc(current.systemName)}</p>` : ""}<p>${esc(current.systemDescription || current.ip)}</p></div><div class="switch-data-head-actions">${current.deviceId ? `<button class="btn small quiet" data-action="rename-device" data-id="${esc(current.deviceId)}">${svg("edit", 14)}Rename</button>` : ""}${current.error ? `<span class="tag amber">Poll failed</span>` : `<span class="tag green">${current.discoveryMode === "auto" ? "Auto-discovered" : "SNMP observed"}</span>`}</div></div>${renderSwitchIdentity(current)}${current.error ? `<div class="topology-poll-error" role="status"><strong>SNMP poll failed</strong><p>${esc(current.error)}</p><small>Last attempt ${esc(dateAgo(current.observedAt))}. Check the device address, authorized CIDR or range, credentials, and enabled MIBs.</small></div>` : ""}${Array.isArray(current.warnings) && current.warnings.length ? `<div class="topology-poll-warning">${current.warnings.map((warning) => `<p>${esc(warning)}</p>`).join("")}</div>` : ""}<p class="topology-mobile-hint">Swipe tables sideways to see every column.</p><div class="switch-data-section"><div class="switch-data-title"><h4>Announced neighbors</h4><span>${n(neighbors.length)} found</span>${neighbors.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="neighbors">${state.topologyExpanded.neighbors ? "Show first 50" : `Show all ${n(neighbors.length)}`}</button>` : ""}</div>${neighbors.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>Local port</th><th>Remote device</th><th>Remote port</th><th>Protocol</th></tr></thead><tbody>${(state.topologyExpanded.neighbors ? neighbors : neighbors.slice(0, 50)).map((link) => `<tr><td class="mono">${esc(link.localPort || interfaceName(interfaces, link.localIfIndex))}</td><td><strong>${esc(link.remoteSystemName || link.remoteMgmtIp || link.remoteChassisId || "Unknown neighbor")}</strong>${link.remoteMgmtIp ? `<small>${esc(link.remoteMgmtIp)}</small>` : ""}${link.remoteSystemDescription ? `<small>${esc(link.remoteSystemDescription)}</small>` : ""}</td><td class="mono">${esc(link.remotePortDescription || link.remotePortId || "—")}${link.remotePortDescription && link.remotePortId && link.remotePortDescription !== link.remotePortId ? `<small>Port ID: ${esc(link.remotePortId)}</small>` : ""}</td><td><span class="tag ${link.protocol === "lldp" ? "green" : "blue"}">${esc(String(link.protocol || "").toUpperCase())}</span></td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No LLDP or CDP neighbors reported.</p>`}</div>${renderInterfaceEvidence(interfaces, neighbors, fdb)}<div class="switch-data-section"><div class="switch-data-title"><h4>Forwarding table</h4><span>${n(fdb.length)} learned MACs</span>${fdb.length > 50 ? `<button class="panel-link topology-expand" data-action="toggle-topology-table" data-table="fdb">${state.topologyExpanded.fdb ? "Show first 50" : `Show all ${n(fdb.length)}`}</button>` : ""}</div>${fdb.length ? `<div class="table-scroll"><table class="data-table topology-table"><thead><tr><th>MAC address</th><th>Port</th><th>VLAN</th></tr></thead><tbody>${(state.topologyExpanded.fdb ? fdb : fdb.slice(0, 50)).map((entry) => `<tr><td class="mono">${esc(entry.mac)}</td><td class="mono">${esc(interfaceName(interfaces, entry.ifIndex) || `Bridge port ${entry.bridgePort}`)}</td><td>${esc(entry.vlan ?? "—")}</td></tr>`).join("")}</tbody></table></div>` : `<p class="topology-muted">No forwarding entries reported.</p>`}</div></div></div>`}</section>`;
 }
 function interfaceName(interfaces, index) {
   const port = interfaces.find((item) => String(item.ifIndex) === String(index));
@@ -1719,7 +1860,7 @@ function renderSettings() {
   const isLocal = user?.provider === "local";
   const provider = user?.provider === "entra" ? "Microsoft Entra ID" : user?.provider === "ldap" ? "LDAP directory" : "Local account";
   const mfa = Boolean(user?.mfaEnabled || user?.totpEnabled);
-  const security = user ? `<section class="panel security-panel"><div class="security-heading"><div><p class="eyebrow">ACCOUNT SECURITY</p><h2>Sign-in & protection</h2><p>Manage the ways you access this workspace.</p></div><span class="security-shield">${svg("check", 23)}</span></div><div class="security-identity"><span class="security-avatar">${esc(String(user.displayName || user.username || "P").slice(0, 1).toUpperCase())}</span><div><strong>${esc(user.displayName || user.username || "Administrator")}</strong><small>${esc(provider)}${user.email ? ` · ${esc(user.email)}` : ""}</small></div><button class="btn quiet" data-action="auth-logout">Sign out</button></div>${isLocal ? `<div class="security-methods"><div class="security-method"><span class="security-method-icon">${svg("clock", 20)}</span><div><strong>Authenticator app</strong><p>Use a changing six-digit code as a second step.</p></div><span class="security-badge ${mfa ? "enabled" : ""}">${mfa ? "Enabled" : "Off"}</span>${!mfa ? `<button class="btn small" data-action="auth-enable-totp">Set up</button>` : ""}</div><div class="security-method"><span class="security-method-icon">${svg("check", 20)}</span><div><strong>Passkeys</strong><p>Sign in with your device, fingerprint, or security key.</p></div><span class="security-badge ${state.passkeys.length ? "enabled" : ""}">${n(state.passkeys.length)} saved</span><button class="btn small" data-action="auth-add-passkey">Add passkey</button></div></div>${state.passkeys.length ? `<div class="security-passkeys"><h3>Your passkeys</h3>${state.passkeys.map((key) => `<div class="security-passkey"><span>${svg("check", 17)}</span><div><strong>${esc(key.name || "Passkey")}</strong><small>Added ${esc(key.createdAt ? new Date(key.createdAt).toLocaleDateString() : "recently")}</small></div><button class="icon-button" data-action="auth-remove-passkey" data-id="${esc(key.id)}" aria-label="Remove ${esc(key.name || "passkey")}" title="Remove passkey">${svg("trash", 17)}</button></div>`).join("")}</div>` : ""}</section>` : `<div class="security-provider-note">Your organization manages sign-in through ${esc(provider)}. Ask your administrator about MFA and passkeys for this account.</div></section>`} ` : "";
+  const security = user ? `<section class="panel security-panel"><div class="security-heading"><div><p class="eyebrow">ACCOUNT SECURITY</p><h2>Sign-in & protection</h2><p>Manage the ways you access this workspace.</p></div><span class="security-shield">${svg("check", 23)}</span></div><div class="security-identity"><span class="security-avatar">${esc(String(user.displayName || user.username || "P").slice(0, 1).toUpperCase())}</span><div><strong>${esc(user.displayName || user.username || "Administrator")}</strong><small>${esc(provider)}${user.email ? ` · ${esc(user.email)}` : ""}</small></div></div>${isLocal ? `<div class="security-methods"><div class="security-method"><span class="security-method-icon">${svg("clock", 20)}</span><div><strong>Authenticator app</strong><p>Use a changing six-digit code as a second step.</p></div><span class="security-badge ${mfa ? "enabled" : ""}">${mfa ? "Enabled" : "Off"}</span>${!mfa ? `<button class="btn small" data-action="auth-enable-totp">Set up</button>` : ""}</div><div class="security-method"><span class="security-method-icon">${svg("check", 20)}</span><div><strong>Passkeys</strong><p>Sign in with your device, fingerprint, or security key.</p></div><span class="security-badge ${state.passkeys.length ? "enabled" : ""}">${n(state.passkeys.length)} saved</span><button class="btn small" data-action="auth-add-passkey">Add passkey</button></div></div>${state.passkeys.length ? `<div class="security-passkeys"><h3>Your passkeys</h3>${state.passkeys.map((key) => `<div class="security-passkey"><span>${svg("check", 17)}</span><div><strong>${esc(key.name || "Passkey")}</strong><small>Added ${esc(key.createdAt ? new Date(key.createdAt).toLocaleDateString() : "recently")}</small></div><button class="icon-button" data-action="auth-remove-passkey" data-id="${esc(key.id)}" aria-label="Remove ${esc(key.name || "passkey")}" title="Remove passkey">${svg("trash", 17)}</button></div>`).join("")}</div>` : ""}</section>` : `<div class="security-provider-note">Your organization manages sign-in through ${esc(provider)}. Ask your administrator about MFA and passkeys for this account.</div></section>`} ` : "";
   return `${pageHeader("Workspace settings", "Settings", "Your account, security, and workspace data in one place.", `<button class="btn quiet" data-action="refresh">${svg("activity")}Refresh</button>`)}${renderAccountSettings()}${security}${renderTlsSettings()}${renderAgentTrustNotice()}<div class="split"><section class="panel onboarding"><p class="eyebrow">DATA PORTABILITY</p><h2>Your records are yours.</h2><p>Download the visible workspace data as JSON. In preview mode, this exports sample data; with an API connection, it exports your current inventory.</p><button class="btn primary" data-action="export">${svg("download")}Export workspace JSON</button></section><section class="panel onboarding"><p class="eyebrow">CONNECTION</p><h2>${state.demo ? "Preview mode" : "API connected"}</h2><p>${state.demo ? "The API is not currently reachable. Run the API locally and refresh to connect." : "Your inventory is coming from the Patchnest API."}</p><div class="code-block">${esc(API_BASE || location.origin)}</div><div class="detail-actions"><button class="btn" data-action="refresh">Retry connection</button></div></section></div>`;
 }
 const field = (name, label, value = "", opts = {}) => {
@@ -2816,9 +2957,11 @@ async function registerPasskey(form) {
   }
 }
 document.addEventListener("click", async (event) => {
+  if (state.accountMenuOpen && !event.target.closest(`.account-menu-wrap--${state.accountMenuOpen}`)) closeAccountMenu();
   const pageEl = event.target.closest("[data-page]");
   if (pageEl) {
     event.preventDefault();
+    closeAccountMenu();
     if (state.topologyFullscreen) setTopologyFullscreen(false);
     state.page = pageEl.dataset.page;
     state.mobileOpen = false;
@@ -2905,6 +3048,8 @@ document.addEventListener("click", async (event) => {
     state.selectedAgentId = agentEl.dataset.agent;
     state.selectedSwitchIp = null;
     state.topologyExpanded = { neighbors: false, interfaces: false, fdb: false };
+    state.topologyInterfaceSearch = "";
+    state.topologyInterfaceFilter = "all";
     state.activityFilter = "all";
     state.activityExpanded = false;
     render();
@@ -2916,6 +3061,8 @@ document.addEventListener("click", async (event) => {
   if (switchEl) {
     state.selectedSwitchIp = switchEl.dataset.switchIp;
     state.topologyExpanded = { neighbors: false, interfaces: false, fdb: false };
+    state.topologyInterfaceSearch = "";
+    state.topologyInterfaceFilter = "all";
     render();
     return;
   }
@@ -2936,6 +3083,18 @@ document.addEventListener("click", async (event) => {
     event.target !== actionEl
   )
     return;
+  if (action === "account-menu-toggle") {
+    const placement = actionEl.dataset.placement;
+    if (placement === "header" || placement === "sidebar") toggleAccountMenu(placement);
+    return;
+  }
+  if (action === "devices-clear-filters") {
+    state.search = "";
+    state.filter = "all";
+    render();
+    document.getElementById("device-search")?.focus({ preventScroll: true });
+    return;
+  }
   if (action === "observed-map-page") {
     const next = Number(actionEl.dataset.pageNumber);
     if (Number.isInteger(next) && next >= 0) {
@@ -3012,6 +3171,14 @@ document.addEventListener("click", async (event) => {
     state.topologyCableId = actionEl.dataset.id;
     state.topologyDeviceId = null;
     renderTopologyKeepingScroll();
+    return;
+  }
+  if (action === "topology-clear-filters") {
+    state.topologyFilters = { type: "all", subnet: "all", vlan: "all" };
+    state.topologyCableId = null;
+    state.topologyDeviceId = null;
+    renderTopologyKeepingScroll();
+    if (state.topologyZoomAuto) fitTopology(true);
     return;
   }
   if (action === "topology-zoom-in" || action === "topology-zoom-out") {
@@ -3213,6 +3380,7 @@ document.addEventListener("click", async (event) => {
     return;
   }
   if (action === "auth-logout") {
+    closeAccountMenu();
     actionEl.disabled = true;
     try {
       await api("/api/auth/logout", { method: "POST" });
@@ -3454,11 +3622,33 @@ document.addEventListener("click", async (event) => {
     render();
     return;
   }
+  if (action === "filter-topology-interfaces") {
+    state.topologyInterfaceFilter = ["all", "neighbors", "up", "down"].includes(actionEl.dataset.filter) ? actionEl.dataset.filter : "all";
+    state.topologyExpanded.interfaces = false;
+    const scroll = window.scrollY;
+    render();
+    window.scrollTo(0, scroll);
+    document.querySelector(`.interface-filters [data-filter="${state.topologyInterfaceFilter}"]`)?.focus({ preventScroll: true });
+    return;
+  }
+  if (action === "clear-topology-interface-filters") {
+    state.topologyInterfaceSearch = "";
+    state.topologyInterfaceFilter = "all";
+    state.topologyExpanded.interfaces = false;
+    const scroll = window.scrollY;
+    render();
+    window.scrollTo(0, scroll);
+    document.getElementById("topology-interface-search")?.focus({ preventScroll: true });
+    return;
+  }
   if (action === "toggle-topology-table") {
     const table = actionEl.dataset.table;
     if (Object.hasOwn(state.topologyExpanded, table)) {
+      const scroll = window.scrollY;
       state.topologyExpanded[table] = !state.topologyExpanded[table];
       render();
+      window.scrollTo(0, scroll);
+      document.querySelector(`[data-action="toggle-topology-table"][data-table="${table}"]`)?.focus({ preventScroll: true });
     }
     return;
   }
@@ -3922,6 +4112,28 @@ document.addEventListener("submit", async (event) => {
   }
 });
 document.addEventListener("input", (event) => {
+  if (event.target.id === "topology-interface-search") {
+    const cursor = event.target.selectionStart;
+    const scroll = window.scrollY;
+    state.topologyInterfaceSearch = event.target.value;
+    state.topologyExpanded.interfaces = false;
+    render();
+    window.scrollTo(0, scroll);
+    const input = document.getElementById("topology-interface-search");
+    input?.focus({ preventScroll: true });
+    input?.setSelectionRange(cursor, cursor);
+    return;
+  }
+  if (event.target.id === "cable-map-search") {
+    state.cableMapSearch = event.target.value;
+    const matches = filterCableLinks(state.data.cables.filter((cable) => cable.fromDeviceId && cable.toDeviceId),
+      state.data.devices, state.cableMapSearch);
+    if (matches.length && !matches.some((cable) => String(cable.id) === String(state.selectedCableId)))
+      state.selectedCableId = matches[0].id;
+    renderCableKeepingScroll();
+    document.querySelector(".cable-map-links")?.scrollTo(0, 0);
+    return;
+  }
   if (event.target.matches('#device-name-form [name="nameOverride"]')) {
     const clear = document.querySelector('.device-name-clear');
     if (clear) clear.disabled = !event.target.value.trim();
@@ -3936,6 +4148,16 @@ document.addEventListener("input", (event) => {
   }
 });
 document.addEventListener("change", async (event) => {
+  if (["topology-filter-type", "topology-filter-subnet", "topology-filter-vlan"].includes(event.target.id)) {
+    const field = event.target.id.slice("topology-filter-".length);
+    state.topologyFilters[field] = event.target.value;
+    state.topologyCableId = null;
+    state.topologyDeviceId = null;
+    renderTopologyKeepingScroll();
+    if (state.topologyZoomAuto) fitTopology(true);
+    document.getElementById(event.target.id)?.focus({ preventScroll: true });
+    return;
+  }
   if (event.target.id === "web-managed-scope") {
     const managed = event.target.checked;
     const settings = document.getElementById("web-scope-settings");
@@ -3966,14 +4188,18 @@ document.addEventListener("change", async (event) => {
     state.selectedSiteId = "all";
     state.selectedRackId = null;
     state.selectedCableId = null;
+    state.cableMapSearch = "";
     state.rackPlacingDeviceId = null;
     state.selectedDeviceId = null;
     state.selectedAgentId = null;
+    state.topologyInterfaceSearch = "";
+    state.topologyInterfaceFilter = "all";
     state.agentTopologies = {};
     state.observedTopology = null;
     state.selectedObservedSwitchIp = null;
     state.observedPage = 0;
     state.topologyLayouts = {};
+    state.topologyFilters = { type: "all", subnet: "all", vlan: "all" };
     state.topologyCableId = null;
     state.topologyDeviceId = null;
     state.topologySaveState = "";
@@ -3991,14 +4217,18 @@ document.addEventListener("change", async (event) => {
     if (state.selectedTenantId) localStorage.setItem(`patchnest_site_${state.selectedTenantId}`, state.selectedSiteId);
     state.selectedRackId = null;
     state.selectedCableId = null;
+    state.cableMapSearch = "";
     state.rackPlacingDeviceId = null;
     state.selectedDeviceId = null;
     state.selectedAgentId = null;
+    state.topologyInterfaceSearch = "";
+    state.topologyInterfaceFilter = "all";
     state.agentTopologies = {};
     state.observedTopology = null;
     state.selectedObservedSwitchIp = null;
     state.observedPage = 0;
     state.topologyCableId = null;
+    state.topologyFilters = { type: "all", subnet: "all", vlan: "all" };
     state.topologyDeviceId = null;
     state.topologySaveState = "";
     await loadAll();
@@ -4053,6 +4283,25 @@ document.addEventListener("keydown", (event) => {
     state.modal = null;
     render();
     return;
+  }
+  if (state.accountMenuOpen) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeAccountMenu({ restoreFocus: true });
+      return;
+    }
+    const menu = event.target.closest?.(".account-menu");
+    if (menu && ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+      const items = [...menu.querySelectorAll('[role="menuitem"]')];
+      if (items.length) {
+        event.preventDefault();
+        const current = items.indexOf(event.target.closest('[role="menuitem"]'));
+        const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+          : event.key === "ArrowDown" ? (current + 1) % items.length : (current - 1 + items.length) % items.length;
+        items[next].focus();
+        return;
+      }
+    }
   }
   if (event.key === "Escape" && state.topologyFullscreen) {
     setTopologyFullscreen(false);

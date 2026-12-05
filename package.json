@@ -1,6 +1,6 @@
 {
   "name": "patchnest",
-  "version": "0.5.15",
+  "version": "0.5.16",
   "license": "AGPL-3.0-only",
   "private": true,
   "description": "Open source rack documentation and local network discovery",
@@ -11,7 +11,7 @@
     "dev": "npm run build && node --env-file-if-exists=.env apps/api/dist/main.js",
     "build": "npm run build -w apps/api",
     "start": "node --env-file-if-exists=.env apps/api/dist/main.js",
-    "test": "npm test -w apps/api",
+    "test": "npm test -w apps/api && node --test apps/web/test/*.test.mjs",
     "seed:demo": "npm run seed:demo -w apps/api",
     "demo:clear": "npm run demo:clear -w apps/api"
   },

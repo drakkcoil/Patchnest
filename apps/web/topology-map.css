@@ -1,5 +1,18 @@
 .topology-map .cable-map-head { flex-wrap: wrap; }
 .topology-head-side { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 9px; }
+.topology-filters { padding: 14px 20px 15px; border-top: 1px solid #304641; border-bottom: 1px solid #304641; background: linear-gradient(115deg, #1a3030, #172828); }
+.topology-filters-title { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 10px; }
+.topology-filters-title > span { display: inline-flex; align-items: center; gap: 8px; color: #d5f1df; font-size: 12px; font-weight: 800; }
+.topology-filters-title svg { color: #a9ed76; }
+.topology-filters-title small { color: #9fb9ae; font-size: 11px; font-weight: 650; }
+.topology-filter-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) auto; align-items: end; gap: 10px; }
+.topology-filter-fields label { display: grid; min-width: 0; gap: 5px; color: #9fb9ae; font-size: 10px; font-weight: 750; }
+.topology-filter-fields select { width: 100%; min-width: 0; height: 38px; padding: 0 11px; border: 1px solid #41615a; border-radius: 10px; background: #102426; color: #e6f3e9; font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; }
+.topology-filter-fields select:hover, .topology-filter-fields select:focus-visible { border-color: #a9ed76; outline: none; box-shadow: 0 0 0 3px #a9ed7625; }
+.topology-filter-clear { height: 38px; padding: 0 13px; border: 1px solid #557262; border-radius: 10px; background: #25423a; color: #c5f2ad; font: inherit; font-size: 11px; font-weight: 800; white-space: nowrap; cursor: pointer; }
+.topology-filter-clear:hover:not(:disabled), .topology-filter-clear:focus-visible { border-color: #a9ed76; background: #315641; outline: none; }
+.topology-filter-clear:disabled { opacity: .45; cursor: default; }
+.topology-filters p { margin: 9px 0 0; color: #92ada3; font-size: 10px; }
 .topology-toggle {
   display: inline-flex;
   align-items: center;
@@ -121,4 +134,10 @@ body.topology-dragging .cable-map-wire { transition: none; }
 @media (max-width: 800px) {
   .topology-head-side { justify-content: flex-start; }
   .topology-scroll { height: 520px; }
+  .topology-filter-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 520px) {
+  .topology-filters { padding: 13px 15px; }
+  .topology-filter-fields { grid-template-columns: 1fr; }
+  .topology-filter-clear { width: 100%; }
 }
