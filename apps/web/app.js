@@ -4564,6 +4564,11 @@ document.addEventListener("input", (event) => {
   }
 });
 document.addEventListener("change", async (event) => {
+  if (event.target.id === "backup-target-driver") {
+    const hint = document.getElementById("backup-target-cx-access-hint");
+    if (hint) hint.hidden = event.target.value !== "aruba_aoscx";
+    return;
+  }
   if (event.target.id === "backup-bulk-agent") {
     if (state.modal?.kind === "backup-bulk-targets") {
       state.modal.agentId = event.target.value;

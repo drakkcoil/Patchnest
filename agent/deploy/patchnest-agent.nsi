@@ -1,5 +1,5 @@
 ; Build from the repository root:
-; makensis /DARCH=amd64 /DVERSION=0.6.1 agent/deploy/patchnest-agent.nsi
+; makensis /DARCH=amd64 /DVERSION=0.6.2 agent/deploy/patchnest-agent.nsi
 !ifndef ARCH
   !error "Pass /DARCH=amd64 or /DARCH=arm64"
 !endif

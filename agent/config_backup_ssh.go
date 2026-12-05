@@ -174,9 +174,9 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 	}
 	conversation := newBackupConversation(stdout, stdin)
 	defer conversation.close()
-	_, prompt, passwordPrompt, err := conversation.readUntil(ctx, "", false, 64*1024, false)
+	_, prompt, passwordPrompt, err := conversation.readUntilLogin(ctx, job.Driver == "aruba_aoss")
 	if err != nil || passwordPrompt {
-		return nil, observed, backupReadProblem(err)
+		return nil, observed, backupReadProblemAt(err, "login")
 	}
 	if driver.needsPrivilegedPrompt && strings.HasSuffix(prompt, ">") {
 		if err := conversation.send("enable"); err != nil {
@@ -184,7 +184,7 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 		}
 		_, prompt, passwordPrompt, err = conversation.readUntil(ctx, "", true, 64*1024, false)
 		if err != nil {
-			return nil, observed, backupReadProblem(err)
+			return nil, observed, backupReadProblemAt(err, "privilege")
 		}
 		if passwordPrompt {
 			if job.EnablePassword == "" || len(job.EnablePassword) > 1024 {
@@ -195,29 +195,49 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 			}
 			_, prompt, _, err = conversation.readUntil(ctx, "", false, 64*1024, false)
 			if err != nil {
-				return nil, observed, backupReadProblem(err)
+				return nil, observed, backupReadProblemAt(err, "privilege")
 			}
 		}
 		if !strings.HasSuffix(prompt, "#") {
 			return nil, observed, backupProblem("insufficient_privilege", "Switch account cannot enter privileged mode")
 		}
 	}
-	if err := conversation.send(driver.pagingCommand); err != nil {
-		return nil, observed, backupReadProblem(err)
+	if job.Driver == "aruba_aoscx" && strings.HasSuffix(prompt, ">") {
+		// On AOS-CX, enable can enter manager context for an authorized user
+		// without a separate password. Operator sessions may still be allowed to
+		// read the running configuration, so a denied enable is not fatal.
+		if err := conversation.send("enable"); err != nil {
+			return nil, observed, backupReadProblem(err)
+		}
+		_, nextPrompt, passwordPrompt, err := conversation.readUntil(ctx, "", true, 64*1024, false)
+		if err != nil {
+			return nil, observed, backupReadProblemAt(err, "privilege")
+		}
+		if passwordPrompt {
+			return nil, observed, backupProblem("insufficient_privilege", "Switch requires manager context to read its configuration")
+		}
+		prompt = nextPrompt
 	}
-	_, nextPrompt, _, err := conversation.readUntil(ctx, prompt, false, 64*1024, false)
-	if err != nil {
-		return nil, observed, backupReadProblem(err)
+	nextPrompt := prompt
+	// AOS-CX no page is a manager command. In operator context, read the
+	// configuration with the bounded pager continuation instead.
+	if job.Driver != "aruba_aoscx" || strings.HasSuffix(prompt, "#") {
+		if err := conversation.send(driver.pagingCommand); err != nil {
+			return nil, observed, backupReadProblem(err)
+		}
+		_, nextPrompt, _, err = conversation.readUntil(ctx, prompt, false, 64*1024, false)
+		if err != nil {
+			return nil, observed, backupReadProblemAt(err, "paging")
+		}
 	}
-	// Some AOS-CX operator accounts can read the configuration but cannot
-	// change paging. A rejected no page command is safe to ignore because
-	// readUntil advances any subsequent pager with a strict size/time bound.
+	// Some accounts can read the configuration while command authorization
+	// rejects no page. The capture remains bounded and advances known pagers.
 	if err := conversation.send(driver.configCommand); err != nil {
 		return nil, observed, backupReadProblem(err)
 	}
 	output, finalPrompt, _, err := conversation.readUntil(ctx, nextPrompt, false, maxConfigBackupBytes+64*1024, true)
 	if err != nil {
-		return nil, observed, backupReadProblem(err)
+		return nil, observed, backupReadProblemAt(err, "config")
 	}
 	if !utf8.ValidString(output) || strings.ContainsRune(output, 0) {
 		return nil, observed, backupProblem("invalid_output", "Switch returned invalid configuration text")
@@ -235,8 +255,11 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 	if backupCommandRejected(content) {
 		return nil, observed, backupProblem("command_rejected", "Switch rejected the configuration command")
 	}
-	if len(strings.TrimSpace(content)) < 20 || !backupHasConfigHeader(content, driver.configHeader) {
+	if len(strings.TrimSpace(content)) < 20 {
 		return nil, observed, backupProblem("incomplete_output", "Switch did not return a complete configuration")
+	}
+	if !backupHasConfigHeader(content, driver.configHeader) {
+		return nil, observed, backupProblem("config_header_missing", "Switch response did not contain the expected configuration header")
 	}
 	return []byte(content), observed, nil
 }
@@ -257,6 +280,23 @@ func backupReadProblem(err error) *backupCollectionError {
 			return backupProblem("prompt_timeout", "Timed out waiting for the switch CLI prompt")
 		}
 		return backupProblem("incomplete_output", "Switch did not return a complete configuration")
+	}
+}
+
+func backupReadProblemAt(err error, stage string) *backupCollectionError {
+	problem := backupReadProblem(err)
+	if problem.code != "prompt_timeout" {
+		return problem
+	}
+	switch stage {
+	case "login":
+		return backupProblem("login_prompt_timeout", "Timed out waiting for the switch login prompt")
+	case "privilege":
+		return backupProblem("privilege_prompt_timeout", "Timed out waiting for the privileged CLI prompt")
+	case "paging":
+		return backupProblem("paging_prompt_timeout", "Timed out waiting for the switch after the paging command")
+	default:
+		return backupProblem("config_prompt_timeout", "Timed out waiting for the configuration command to finish")
 	}
 }
 
@@ -301,8 +341,14 @@ func newBackupConversation(output io.Reader, input io.Writer) *backupConversatio
 func (conversation *backupConversation) close() { close(conversation.done) }
 
 func (conversation *backupConversation) send(command string) error {
-	_, err := io.WriteString(conversation.input, command+"\r\n")
+	// A PTY interprets CR as Enter. Sending CRLF can execute an additional
+	// empty command on switch CLIs, leaving a stale prompt for the next read.
+	_, err := io.WriteString(conversation.input, command+"\r")
 	return err
+}
+
+func (conversation *backupConversation) readUntilLogin(ctx context.Context, allowAOSSBanner bool) (string, string, bool, error) {
+	return conversation.readUntilOptions(ctx, "", false, 64*1024, false, allowAOSSBanner)
 }
 
 // readUntil only accepts a prompt at the end of a line. The capture stage is
@@ -311,9 +357,14 @@ func (conversation *backupConversation) send(command string) error {
 // (or when that command is unavailable to an operator account). In that case,
 // only a documented Space continuation is sent, with a strict page bound.
 func (conversation *backupConversation) readUntil(ctx context.Context, expectedPrompt string, passwordAllowed bool, limit int, advancePages bool) (string, string, bool, error) {
+	return conversation.readUntilOptions(ctx, expectedPrompt, passwordAllowed, limit, advancePages, false)
+}
+
+func (conversation *backupConversation) readUntilOptions(ctx context.Context, expectedPrompt string, passwordAllowed bool, limit int, advancePages bool, allowAOSSBanner bool) (string, string, bool, error) {
 	var content strings.Builder
 	lastPagerOffset := -1
 	pagerAdvances := 0
+	bannerContinued := false
 	for {
 		select {
 		case <-ctx.Done():
@@ -371,6 +422,24 @@ func (conversation *backupConversation) readUntil(ctx context.Context, expectedP
 			if backupPromptPattern.MatchString(lastLine) && (expectedPrompt == "" || lastLine == expectedPrompt) {
 				return content.String(), lastLine, false, nil
 			}
+			// AOS-S can pause after its SSH login banner until a key is pressed.
+			// Only the exact documented prompt, only at login, and only once is
+			// answered. Never respond to arbitrary terminal text.
+			bannerLine := lastLine
+			if bannerLine == "" {
+				// Some firmware terminates the banner line before pausing.
+				beforeNewline := strings.TrimRight(tail, "\r\n")
+				bannerLine = strings.TrimSpace(backupANSIPattern.ReplaceAllString(beforeNewline[strings.LastIndexAny(beforeNewline, "\r\n")+1:], ""))
+			}
+			if allowAOSSBanner && !bannerContinued && strings.EqualFold(strings.TrimSuffix(bannerLine, "."), "Press any key to continue") {
+				if _, err := io.WriteString(conversation.input, "\r"); err != nil {
+					return "", "", false, err
+				}
+				bannerContinued = true
+				// The login banner can be cleared without a newline. Discard it so
+				// the next prompt is recognized even if it starts on the same line.
+				content.Reset()
+			}
 		}
 	}
 }
@@ -415,7 +484,7 @@ func backupCommandRejected(output string) bool {
 		if line == "" || line == "building configuration..." {
 			continue
 		}
-		for _, prefix := range []string{"% invalid", "% error", "% unknown", "% ambiguous", "invalid input", "invalid command", "unknown command", "unrecognized command", "access denied", "permission denied", "not authorized", "not permitted", "insufficient privilege", "authorization failed", "error:"} {
+		for _, prefix := range []string{"% invalid", "% error", "% unknown", "% ambiguous", "invalid input", "invalid command", "unknown command", "unrecognized command", "command not found", "command authorization failed", "command not authorized", "access denied", "access is denied", "permission denied", "authorization denied", "you are not authorized", "not authorized", "not permitted", "insufficient privilege", "authorization failed", "error:"} {
 			if strings.HasPrefix(line, prefix) {
 				return true
 			}
