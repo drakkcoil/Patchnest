@@ -13,6 +13,7 @@ type BackupSecrets = { password?: string; privateKey?: string; passphrase?: stri
 const drivers = ['cisco_ios', 'aruba_aoss', 'aruba_aoscx'] as const;
 const maxConfigBytes = 2 * 1024 * 1024;
 const fingerprintPattern = /^SHA256:[A-Za-z0-9+/]{32,64}$/;
+const leaseExpiredMessage = 'The agent did not finish the backup before its lease expired.';
 const errorDescriptions: Record<string, string> = {
   host_key_untrusted: 'SSH host key needs approval before credentials can be used.',
   host_key_changed: 'SSH host key differs from the approved fingerprint. Review the device before approving it.',
@@ -24,15 +25,16 @@ const errorDescriptions: Record<string, string> = {
   unsupported_driver: 'This switch operating system is not supported by the installed agent.',
   command_failed: 'The switch did not return a usable running configuration.',
   command_rejected: 'The switch rejected a backup CLI command. Check the selected switch OS and the backup account’s command permissions.',
+  config_confirmation_required: 'The switch requires interactive confirmation before it will show the running configuration. Check whether your switch supports a configuration-read account or export method approved for unattended backups.',
   config_header_missing: 'The switch returned output without a recognizable running-configuration header. Check the selected switch OS and permission to run show running-config.',
   privilege_required: 'The backup account lacks permission to read the complete running configuration.',
   insufficient_privilege: 'The backup account could not enter the privilege level needed to read the running configuration.',
-  pager_stalled: 'Configuration output stopped at a CLI pager that the agent could not advance. Check this switch’s paging settings and selected switch OS.',
+  pager_stalled: 'The switch paused between pages of the running configuration. Using the backup profile’s SSH account, check which paging prompt appears when you run show running-config.',
   prompt_timeout: 'The agent did not receive a recognizable CLI prompt before the capture deadline. Check that SSH opens the switch CLI and the selected switch OS matches this device.',
   login_prompt_timeout: 'SSH connected, but the switch did not present a recognizable CLI prompt. Check whether this account opens a menu or shell before the switch CLI.',
   privilege_prompt_timeout: 'The agent did not receive a privileged CLI prompt. Check the account role and enable password if this switch requires one.',
   paging_prompt_timeout: 'The switch did not return a CLI prompt after the paging command. Check that the selected switch OS and account permissions allow this command.',
-  config_prompt_timeout: 'The agent did not receive a final CLI prompt after reading the running configuration. Output may still be paging or the command may need more time.',
+  config_prompt_timeout: 'The switch did not return to its CLI prompt after show running-config. Using the backup profile’s SSH account, check whether the command pauses before finishing.',
   connection_closed: 'The switch closed the SSH session during capture. Check SSH session limits and CLI access on the switch.',
   incomplete_output: 'The agent could not verify a complete running configuration. Check the selected switch OS, CLI prompt, and paging settings.',
   output_too_large: 'The switch configuration exceeded the 2 MiB capture limit.',
@@ -131,11 +133,23 @@ function mapProfile(row: Row, secret: string | undefined): Row {
     hasEnablePassword: Boolean(stored.enablePassword), createdAt: row.created_at, updatedAt: row.updated_at };
 }
 function mapTarget(row: Row): Row {
+  const jobState = row.active_job_state;
+  const expired = jobState === 'expired';
+  let status = row.status;
+  if (!row.agent_id) status = 'unassigned';
+  else if (jobState === 'queued') status = 'queued';
+  else if (jobState === 'leased') status = 'running';
+  else if (expired) status = 'failed';
+  else if (jobState === null && status === 'running') {
+    // Older targets can retain a running status after an edit revokes their job.
+    status = row.candidate_host_key_sha256 ? 'pending_host_key' :
+      row.last_error_code ? 'failed' : row.last_success_at ? 'healthy' : 'not_started';
+  }
   return { id: row.id, siteId: row.site_id, agentId: row.agent_id, ip: row.ip, driver: row.driver,
     profileId: row.profile_id, enabled: Boolean(row.enabled), intervalMinutes: row.interval_minutes,
     hostKeySha256: row.host_key_sha256, candidateHostKeySha256: row.candidate_host_key_sha256,
-    status: row.agent_id ? row.status : 'unassigned', lastErrorCode: row.last_error_code || null,
-    lastErrorMessage: row.last_error_message || null, lastAttemptAt: row.last_attempt_at,
+    status, lastErrorCode: expired ? 'timeout' : row.last_error_code || null,
+    lastErrorMessage: expired ? leaseExpiredMessage : row.last_error_message || null, lastAttemptAt: row.last_attempt_at,
     lastSuccessAt: row.last_success_at, lastChangedAt: row.last_changed_at, nextDueAt: row.next_due_at,
     snapshotCount: row.snapshot_count ?? 0, createdAt: row.created_at, updatedAt: row.updated_at };
 }
@@ -290,6 +304,24 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
     return { siteId, name, username, port, authType, secrets };
   }
 
+  function targetSummaries(tenantId: string, agentId: string | null = null): Row[] {
+    const params = agentId ? [timestamp(), tenantId, agentId] : [timestamp(), tenantId];
+    const filters = agentId ? 'AND t.agent_id = ? ORDER BY t.ip' : 'ORDER BY t.site_id,t.ip';
+    return all(db, `SELECT t.*,
+      (SELECT COUNT(*) FROM config_backup_snapshots s WHERE s.target_id = t.id) AS snapshot_count,
+      (SELECT CASE WHEN j.state = 'leased' AND (j.lease_until IS NULL OR j.lease_until < ?)
+        THEN 'expired' ELSE j.state END FROM config_backup_jobs j
+        WHERE j.target_id = t.id AND j.agent_id = t.agent_id AND t.enabled = 1
+          AND j.state IN ('queued','leased') ORDER BY j.state LIMIT 1) AS active_job_state
+      FROM config_backup_targets t WHERE t.tenant_id = ? ${filters}`, ...params).map(mapTarget);
+  }
+
+  app.get('/api/config-backups/targets', async (request, reply) => {
+    const { tenantId } = await owner(request);
+    reply.header('Cache-Control', 'no-store');
+    return { targets: targetSummaries(tenantId) };
+  });
+
   app.get('/api/config-backups', async (request, reply) => {
     const { tenantId } = await owner(request);
     const inputAgentId = (request.query as Input).agentId;
@@ -300,13 +332,8 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
         tenantId, String(selectedAgent.site_id)) :
       all(db, 'SELECT * FROM config_backup_profiles WHERE tenant_id = ? ORDER BY site_id,name COLLATE NOCASE', tenantId))
       .map((row) => mapProfile(row, credentialKey));
-    const targets = (agentId ?
-      all(db, 'SELECT t.*, (SELECT COUNT(*) FROM config_backup_snapshots s WHERE s.target_id = t.id) AS snapshot_count FROM config_backup_targets t WHERE t.tenant_id = ? AND t.agent_id = ? ORDER BY t.ip',
-        tenantId, agentId) :
-      all(db, 'SELECT t.*, (SELECT COUNT(*) FROM config_backup_snapshots s WHERE s.target_id = t.id) AS snapshot_count FROM config_backup_targets t WHERE t.tenant_id = ? ORDER BY t.site_id,t.ip',
-        tenantId)).map(mapTarget);
     reply.header('Cache-Control', 'no-store');
-    return { profiles, targets };
+    return { profiles, targets: targetSummaries(tenantId, agentId) };
   });
 
   app.post('/api/config-backups/profiles', async (request, reply) => {
@@ -633,7 +660,7 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
         run(db, "UPDATE config_backup_jobs SET state = 'failed',completed_at = ?,error_code = 'timeout' WHERE id = ?",
           at, String(job.id));
         run(db, "UPDATE config_backup_targets SET status = 'failed',last_error_code = 'timeout',last_error_message = ?,next_due_at = ?,updated_at = ? WHERE id = ?",
-          'The agent did not finish the backup before its lease expired.', new Date(Date.now() + 5 * 60_000).toISOString(), at,
+          leaseExpiredMessage, new Date(Date.now() + 5 * 60_000).toISOString(), at,
           String(job.target_id));
         const expiredTarget = get(db, 'SELECT tenant_id,site_id FROM config_backup_targets WHERE id = ?', String(job.target_id));
         if (expiredTarget) audit(db, String(expiredTarget.tenant_id), String(expiredTarget.site_id), 'lease_expired',
