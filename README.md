@@ -6,6 +6,8 @@ It is an early, self-hosted product for homelabs and small infrastructure teams.
 
 ![License: AGPLv3](https://img.shields.io/badge/license-AGPLv3-A9ED76) ![Status: early release](https://img.shields.io/badge/status-early%20release-7CD5D7)
 
+See screenshots and a feature tour at **[patchnest.io](https://patchnest.io)**.
+
 ## What works today
 
 - **Rack studio:** Create sites, floors, rooms, and racks; place devices and common rack accessories by rack unit in a visual elevation. Accessory presets include cable managers and can be named and sized before placement. See capacity, estimated power draw, and documented cable paths. The API prevents overlapping or out-of-range placements.
