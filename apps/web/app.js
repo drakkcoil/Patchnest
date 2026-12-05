@@ -5,6 +5,7 @@ import { applyTopologyZoom, beginTopologyDrag, beginTopologyPan, buildTopology, 
   renderTopologyMap, topologyCaption, topologyPositionsPayload } from "./topology-map.js";
 import { configuredTopologyScopes, filterTopologyData } from "./topology-filter.js";
 import { downloadTopologyPdf } from "./topology-pdf.js";
+import { backupDevices, renderBackupModal, renderConfigBackups } from "./config-backups.js";
 
 const API_BASE = window.PATCHNEST_API_BASE || "";
 const app = document.getElementById("app");
@@ -55,6 +56,7 @@ const icons = {
   expand: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
   collapse: '<path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/>',
   topology: '<rect x="2" y="3" width="7" height="5" rx="1"/><rect x="15" y="3" width="7" height="5" rx="1"/><rect x="8.5" y="16" width="7" height="5" rx="1"/><path d="M9 5.5h6M5.5 8v3.5h13V8M12 11.5V16"/>',
+  backup: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/><path d="m16 17 2 2 4-4"/>',
 };
 const svg = (name, size = 20) =>
   `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[name] || icons.cube}</svg>`;
@@ -449,6 +451,11 @@ const demoData = () => {
     },
   };
 };
+function emptyBackupData() {
+  return { profiles: [], targets: [], switches: [], snapshots: {}, previews: {}, selectedKey: null,
+    selectedSnapshotId: null, tab: "devices", search: "", filter: "all", loading: false,
+    historyLoading: false, error: null, forbidden: false };
+}
 const state = {
   page: "overview",
   data: demoData(),
@@ -511,6 +518,7 @@ const state = {
   activityFilter: "all",
   activityExpanded: false,
   agentReleases: [],
+  backupData: emptyBackupData(),
   releaseLoading: false,
   releaseError: null,
   releasesLoaded: false,
@@ -528,6 +536,7 @@ const navPrimary = [
   ["cables", "cable", "Cables"],
   ["topology", "topology", "Topology"],
   ["network", "network", "Network"],
+  ["backups", "backup", "Backups"],
   ["agents", "agent", "Agents"],
   ["sites", "location", "Sites"],
 ];
@@ -689,8 +698,8 @@ async function loadAgentStatus() {
 async function loadAgentReleases(force = false) {
   if (state.releasesLoaded && !force) return;
   if (state.demo) {
-    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.5.16/";
-    state.agentReleases = [{ version: "0.5.16", tag: "v0.5.16", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.5.16", assets: {
+    const base = "https://github.com/drakkcoil/Patchnest/releases/download/v0.6.0/";
+    state.agentReleases = [{ version: "0.6.0", tag: "v0.6.0", url: "https://github.com/drakkcoil/Patchnest/releases/tag/v0.6.0", assets: {
       "Patchnest-Agent-Setup-amd64.exe": `${base}Patchnest-Agent-Setup-amd64.exe`,
       "Patchnest-Agent-Setup-arm64.exe": `${base}Patchnest-Agent-Setup-arm64.exe`,
       "install-linux.sh": `${base}install-linux.sh`,
@@ -717,6 +726,103 @@ async function loadAgentReleases(force = false) {
     state.releaseLoading = false;
     render();
   }
+}
+async function loadBackups() {
+  const tenantId = state.selectedTenantId;
+  const siteId = state.selectedSiteId;
+  const backup = state.backupData;
+  if (state.demo) {
+    backup.switches = sampleAgentTopology().switches.map((device) => ({ ...device,
+      agentId: "a1", siteId: "demo-main", displayName: device.systemName }));
+    backup.error = null;
+    backup.loading = false;
+    if (!backup.selectedKey) backup.selectedKey = "a1:192.168.1.2";
+    if (state.page === "backups") render();
+    return;
+  }
+  backup.loading = true;
+  backup.error = null;
+  if (state.page === "backups") render();
+  try {
+    const [summary, observed] = await Promise.all([
+      api("/api/config-backups"),
+      api(`/api/topology/observed${siteQuery()}`),
+    ]);
+    if (tenantId !== state.selectedTenantId || siteId !== state.selectedSiteId) return;
+    backup.profiles = summary.profiles || [];
+    backup.targets = summary.targets || [];
+    backup.switches = observed.switches || [];
+    backup.forbidden = false;
+    const devices = backupDevices(backup, state.data.agents)
+      .filter((device) => siteId === "all" || device.siteId === siteId);
+    if (!devices.some((device) => device.key === backup.selectedKey)) backup.selectedKey = devices[0]?.key || null;
+    const selected = devices.find((device) => device.key === backup.selectedKey);
+    if (selected?.target) void loadBackupHistory(selected.target.id);
+  } catch (err) {
+    if (tenantId !== state.selectedTenantId || siteId !== state.selectedSiteId) return;
+    backup.forbidden = err.status === 403;
+    backup.error = backup.forbidden ? null : err.message;
+  } finally {
+    if (tenantId === state.selectedTenantId && siteId === state.selectedSiteId) {
+      backup.loading = false;
+      if (state.page === "backups") render();
+    }
+  }
+}
+async function loadBackupHistory(targetId) {
+  const tenantId = state.selectedTenantId;
+  const backup = state.backupData;
+  const selectedKey = backup.selectedKey;
+  backup.historyLoading = true;
+  if (state.page === "backups") render();
+  try {
+    const result = await api(`/api/config-backups/targets/${encodeURIComponent(targetId)}/snapshots`);
+    if (tenantId !== state.selectedTenantId || state.backupData !== backup) return;
+    backup.snapshots[targetId] = result.items || [];
+    if (backup.selectedKey !== selectedKey) return;
+    if (!backup.snapshots[targetId].some((snapshot) => snapshot.id === backup.selectedSnapshotId))
+      backup.selectedSnapshotId = backup.snapshots[targetId][0]?.id || null;
+    if (backup.selectedSnapshotId) void loadBackupPreview(backup.selectedSnapshotId);
+  } catch (err) {
+    backup.error = `Backup history: ${err.message}`;
+  } finally {
+    if (tenantId === state.selectedTenantId && state.backupData === backup) {
+      backup.historyLoading = false;
+      if (state.page === "backups") render();
+    }
+  }
+}
+async function loadBackupPreview(snapshotId) {
+  const tenantId = state.selectedTenantId;
+  const backup = state.backupData;
+  if (backup.previews[snapshotId]) return;
+  try {
+    backup.previews[snapshotId] = await api(`/api/config-backups/snapshots/${encodeURIComponent(snapshotId)}`);
+  } catch (err) {
+    if (tenantId === state.selectedTenantId && state.backupData === backup)
+      backup.error = `Configuration preview: ${err.message}`;
+  } finally {
+    if (tenantId === state.selectedTenantId && state.backupData === backup && state.page === "backups") render();
+  }
+}
+async function downloadBackupRaw(snapshotId) {
+  const target = new URL(`${API_BASE}/api/config-backups/snapshots/${encodeURIComponent(snapshotId)}/raw`, location.href);
+  if (target.protocol !== "https:") throw new Error("Open Patchnest over HTTPS before downloading a backup.");
+  const response = await fetch(target, { credentials: API_BASE ? "include" : "same-origin", cache: "no-store",
+    headers: state.selectedTenantId ? { "X-Patchnest-Tenant-ID": state.selectedTenantId } : {} });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new Error(body.error || body.message || `Download failed (${response.status})`);
+  }
+  const content = await response.blob();
+  const url = URL.createObjectURL(content);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `patchnest-switch-config-${snapshotId}.txt`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 function siteQuery() {
   return state.selectedSiteId && state.selectedSiteId !== "all"
@@ -748,6 +854,7 @@ async function loadTenancy() {
   return context;
 }
 async function loadAll(silent = false) {
+  const previousTenantId = state.selectedTenantId;
   if (!silent) {
     state.loading = true;
     render();
@@ -756,6 +863,8 @@ async function loadAll(silent = false) {
     const auth = await api("/api/auth/check");
     state.authUser = auth.user || null;
     const context = await loadTenancy();
+    if (previousTenantId && previousTenantId !== state.selectedTenantId)
+      state.backupData = emptyBackupData();
     if (context.mode === "managed" && !context.tenant) {
       state.demo = false;
       state.apiError = false;
@@ -850,6 +959,7 @@ async function loadAll(silent = false) {
     if (!state.noWorkspaceAccess && state.page === "agents") void loadAgentReleases(true);
     if (!state.noWorkspaceAccess && state.page === "cables") void loadObservedTopology();
     if (!state.noWorkspaceAccess && state.page === "topology") void loadTopologyLayout();
+    if (!state.noWorkspaceAccess && state.page === "backups") void loadBackups();
   }
 }
 function topologyScopeKey() {
@@ -1038,6 +1148,9 @@ function renderPage() {
       return renderNetwork();
     case "agents":
       return renderAgents();
+    case "backups":
+      return renderConfigBackups({ backup: state.backupData, agents: state.data.agents,
+        sites: state.tenancy?.sites || [], siteId: state.selectedSiteId, esc, svg, dateAgo, pageHeader });
     case "sites":
       return renderSites();
     case "settings":
@@ -1980,6 +2093,9 @@ function rackEquipmentError(message) {
 }
 function renderModal() {
   const { kind, id, prefill = {} } = state.modal;
+  if (kind === "backup-profile" || kind === "backup-target")
+    return renderBackupModal({ modal: state.modal, backup: state.backupData,
+      agents: state.data.agents, sites: state.tenancy?.sites || [], siteId: state.selectedSiteId, esc, svg });
   if (kind === "rack-equipment") return renderRackEquipmentModal();
   if (kind === "device-name") {
     const device = byId(id, state.data.devices);
@@ -2810,6 +2926,7 @@ async function signedIn() {
   state.needsAuth = false;
   state.authView = "login";
   state.authMethod = "local";
+  state.backupData = emptyBackupData();
   await loadAll();
 }
 async function loadSecurity() {
@@ -2987,6 +3104,7 @@ document.addEventListener("click", async (event) => {
     }
     if (state.page === "cables") void loadObservedTopology();
     if (state.page === "topology") void loadTopologyLayout();
+    if (state.page === "backups") void loadBackups();
     window.scrollTo({ top: 0, behavior: "smooth" });
     return;
   }
@@ -3073,6 +3191,23 @@ document.addEventListener("click", async (event) => {
     render();
     return;
   }
+  const backupDeviceEl = event.target.closest("[data-backup-device]");
+  if (backupDeviceEl) {
+    state.backupData.selectedKey = backupDeviceEl.dataset.backupDevice;
+    state.backupData.selectedSnapshotId = null;
+    const selected = backupDevices(state.backupData, state.data.agents)
+      .find((device) => device.key === state.backupData.selectedKey);
+    render();
+    if (selected?.target) void loadBackupHistory(selected.target.id);
+    return;
+  }
+  const backupSnapshotEl = event.target.closest("[data-backup-snapshot]");
+  if (backupSnapshotEl) {
+    state.backupData.selectedSnapshotId = backupSnapshotEl.dataset.backupSnapshot;
+    render();
+    void loadBackupPreview(state.backupData.selectedSnapshotId);
+    return;
+  }
   const actionEl = event.target.closest(
     "button[data-action],.mobile-overlay[data-action],.modal-backdrop[data-action]",
   );
@@ -3086,6 +3221,85 @@ document.addEventListener("click", async (event) => {
   if (action === "account-menu-toggle") {
     const placement = actionEl.dataset.placement;
     if (placement === "header" || placement === "sidebar") toggleAccountMenu(placement);
+    return;
+  }
+  if (action === "backup-tab") {
+    state.backupData.tab = actionEl.dataset.tab === "profiles" ? "profiles" : "devices";
+    render();
+    return;
+  }
+  if (action === "backup-filter") {
+    state.backupData.filter = actionEl.dataset.filter || "all";
+    render();
+    return;
+  }
+  if (action === "backup-refresh") { await loadBackups(); return; }
+  if (action === "backup-add-profile" || action === "backup-edit-profile") {
+    const sourceDevice = state.modal?.kind === "backup-target"
+      ? backupDevices(state.backupData, state.data.agents).find((device) => device.key === state.modal.key)
+      : null;
+    state.modal = { kind: "backup-profile", id: actionEl.dataset.id || null,
+      fromTarget: Boolean(sourceDevice), siteId: sourceDevice?.siteId };
+    render();
+    return;
+  }
+  if (action === "backup-configure-device" || action === "backup-edit-device") {
+    state.modal = { kind: "backup-target", key: actionEl.dataset.key };
+    render();
+    return;
+  }
+  if (action === "backup-delete-profile") {
+    const profile = state.backupData.profiles.find((item) => item.id === actionEl.dataset.id);
+    if (!profile || !confirm(`Remove access profile ${profile.name}?`)) return;
+    if (state.demo) { notify("Profile changes need a connected Patchnest API.", true); return; }
+    try {
+      await api(`/api/config-backups/profiles/${encodeURIComponent(profile.id)}`, { method: "DELETE" });
+      await loadBackups();
+      notify("Access profile removed.");
+    } catch (err) { notify(err.message, true); }
+    return;
+  }
+  if (action === "backup-remove-device") {
+    const target = state.backupData.targets.find((item) => item.id === actionEl.dataset.id);
+    if (!target || !confirm(`Remove backup setup for ${target.ip}? This also deletes its saved configuration history.`)) return;
+    if (state.demo) { notify("Backup changes need a connected Patchnest API.", true); return; }
+    try {
+      await api(`/api/config-backups/targets/${encodeURIComponent(target.id)}`, { method: "DELETE" });
+      state.modal = null;
+      await loadBackups();
+      notify("Backup setup removed.");
+    } catch (err) { notify(err.message, true); }
+    return;
+  }
+  if (action === "backup-run") {
+    if (state.demo) { notify("Connect Patchnest to collect a live switch configuration.", true); return; }
+    actionEl.disabled = true;
+    try {
+      await api(`/api/config-backups/targets/${encodeURIComponent(actionEl.dataset.id)}/run`, { method: "POST" });
+      notify("Backup job queued for the site agent.");
+      await loadBackups();
+    } catch (err) { notify(err.message, true); actionEl.disabled = false; }
+    return;
+  }
+  if (action === "backup-approve-key") {
+    const target = state.backupData.targets.find((item) => item.id === actionEl.dataset.id);
+    if (!target?.candidateHostKeySha256) return;
+    if (state.demo) { notify("Host-key approval needs a connected Patchnest API.", true); return; }
+    actionEl.disabled = true;
+    try {
+      await api(`/api/config-backups/targets/${encodeURIComponent(target.id)}`, { method: "PATCH",
+        body: JSON.stringify({ hostKeySha256: target.candidateHostKeySha256 }) });
+      await api(`/api/config-backups/targets/${encodeURIComponent(target.id)}/run`, { method: "POST" });
+      await loadBackups();
+      notify("SSH identity approved. The first backup is queued.");
+    } catch (err) { notify(err.message, true); actionEl.disabled = false; }
+    return;
+  }
+  if (action === "backup-download-raw") {
+    actionEl.disabled = true;
+    try { await downloadBackupRaw(actionEl.dataset.id); notify("Original configuration downloaded."); }
+    catch (err) { notify(err.message, true); }
+    finally { actionEl.disabled = false; }
     return;
   }
   if (action === "devices-clear-filters") {
@@ -3790,6 +4004,64 @@ document.addEventListener("dragend", () => {
     .forEach((item) => item.classList.remove("drag-target", "dragging"));
 });
 document.addEventListener("submit", async (event) => {
+  if (event.target.id === "backup-profile-form") {
+    event.preventDefault();
+    const form = event.target;
+    if (state.demo) { showAuthError("Profile changes need a connected Patchnest API.", "backup-form-error"); return; }
+    const values = new FormData(form);
+    const id = form.dataset.id;
+    const body = { name: String(values.get("name") || "").trim(),
+      username: String(values.get("username") || "").trim(),
+      port: Number(values.get("port") || 22),
+      authType: String(values.get("authType") || "password") };
+    if (!id) body.siteId = String(values.get("siteId") || "");
+    for (const name of body.authType === "privateKey" ? ["privateKey", "passphrase", "enablePassword"] : ["password", "enablePassword"]) {
+      const secret = String(values.get(name) || "");
+      if (secret) body[name] = secret;
+    }
+    if (!id && !(body.authType === "privateKey" ? body.privateKey : body.password)) {
+      showAuthError("Enter the SSH password or private key before saving.", "backup-form-error");
+      return;
+    }
+    authBusy(form, true);
+    try {
+      await api(id ? `/api/config-backups/profiles/${encodeURIComponent(id)}` : "/api/config-backups/profiles",
+        { method: id ? "PATCH" : "POST", body: JSON.stringify(body) });
+      const fromTarget = state.modal?.fromTarget;
+      state.modal = null;
+      await loadBackups();
+      if (fromTarget && state.backupData.selectedKey)
+        state.modal = { kind: "backup-target", key: state.backupData.selectedKey };
+      render();
+      notify(id ? "Access profile saved." : "Access profile created. Now assign it to a switch.");
+    } catch (err) { showAuthError(err.message, "backup-form-error"); }
+    finally { authBusy(form, false); }
+    return;
+  }
+  if (event.target.id === "backup-target-form") {
+    event.preventDefault();
+    const form = event.target;
+    if (state.demo) { showAuthError("Backup changes need a connected Patchnest API.", "backup-form-error"); return; }
+    const values = new FormData(form);
+    const id = form.dataset.id;
+    const body = { agentId: String(values.get("agentId") || ""),
+      driver: String(values.get("driver") || ""),
+      profileId: String(values.get("profileId") || ""),
+      enabled: values.get("enabled") === "on",
+      intervalMinutes: Number(values.get("intervalMinutes") || 1440) };
+    if (!id) body.ip = form.dataset.ip;
+    authBusy(form, true);
+    try {
+      await api(id ? `/api/config-backups/targets/${encodeURIComponent(id)}` : "/api/config-backups/targets",
+        { method: id ? "PATCH" : "POST", body: JSON.stringify(body) });
+      state.backupData.selectedKey = `${body.agentId}:${form.dataset.ip}`;
+      state.modal = null;
+      await loadBackups();
+      notify(id ? "Backup settings saved." : "Backup enabled. Check the SSH identity to continue.");
+    } catch (err) { showAuthError(err.message, "backup-form-error"); }
+    finally { authBusy(form, false); }
+    return;
+  }
   if (event.target.id === "account-profile-form") {
     event.preventDefault();
     const form = event.target;
@@ -4112,6 +4384,17 @@ document.addEventListener("submit", async (event) => {
   }
 });
 document.addEventListener("input", (event) => {
+  if (event.target.id === "backup-search") {
+    const cursor = event.target.selectionStart;
+    const scroll = window.scrollY;
+    state.backupData.search = event.target.value;
+    render();
+    window.scrollTo(0, scroll);
+    const input = document.getElementById("backup-search");
+    input?.focus({ preventScroll: true });
+    input?.setSelectionRange(cursor, cursor);
+    return;
+  }
   if (event.target.id === "topology-interface-search") {
     const cursor = event.target.selectionStart;
     const scroll = window.scrollY;
@@ -4148,6 +4431,12 @@ document.addEventListener("input", (event) => {
   }
 });
 document.addEventListener("change", async (event) => {
+  if (event.target.id === "backup-profile-auth") {
+    const key = event.target.value === "privateKey";
+    document.querySelectorAll(".backup-auth-key").forEach((field) => { field.hidden = !key; });
+    document.querySelectorAll(".backup-auth-password").forEach((field) => { field.hidden = key; });
+    return;
+  }
   if (["topology-filter-type", "topology-filter-subnet", "topology-filter-vlan"].includes(event.target.id)) {
     const field = event.target.id.slice("topology-filter-".length);
     state.topologyFilters[field] = event.target.value;
@@ -4203,6 +4492,7 @@ document.addEventListener("change", async (event) => {
     state.topologyCableId = null;
     state.topologyDeviceId = null;
     state.topologySaveState = "";
+    state.backupData = emptyBackupData();
     await loadAll();
     return;
   }
@@ -4231,6 +4521,7 @@ document.addEventListener("change", async (event) => {
     state.topologyFilters = { type: "all", subnet: "all", vlan: "all" };
     state.topologyDeviceId = null;
     state.topologySaveState = "";
+    state.backupData = emptyBackupData();
     await loadAll();
     return;
   }

@@ -20,6 +20,7 @@ import { registerTenancyRoutes, type TenantSelection, type TenancyMode, type Ten
 import { TlsManager } from './tls.js';
 import { agentEventCategories, listAgentEvents, recordAgentEvents, type AgentEventInput,
   type AgentEventLevel } from './agent-events.js';
+import { registerConfigBackupRoutes } from './config-backups.js';
 
 type Row = Record<string, unknown>;
 type JsonObject = Record<string, unknown>;
@@ -799,10 +800,13 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     if (!path.startsWith('/api/') || path === '/api/health' || path.startsWith('/api/auth/') || path === '/api/agents/register' ||
       /^\/api\/agents\/[^/]+\/observations$/.test(path) ||
       (request.method === 'GET' && /^\/api\/agents\/[^/]+\/(?:config|update)$/.test(path)) ||
+      (request.method === 'GET' && /^\/api\/agents\/[^/]+\/config-backup\/jobs$/.test(path)) ||
+      (request.method === 'POST' && /^\/api\/agents\/[^/]+\/config-backup\/jobs\/[^/]+\/result$/.test(path)) ||
       (request.method === 'POST' && /^\/api\/agents\/[^/]+\/(?:status|events)$/.test(path))) return;
     await auth.authorizeAdmin(request);
   });
   app.get('/api/health', async () => ({ status: 'ok', time: now() }));
+  registerConfigBackupRoutes(app, { db, auth, tenancy, tenancyMode, credentialKey });
   app.get('/api/summary', async (request) => {
     const tenant = await tenancy.select(request);
     const query = request.query as JsonObject;

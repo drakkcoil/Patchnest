@@ -1,0 +1,356 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"regexp"
+	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/crypto/ssh"
+)
+
+type backupDriverSpec struct {
+	pagingCommand         string
+	configCommand         string
+	needsPrivilegedPrompt bool
+}
+
+// Keep device commands in reviewed adapters. A server-delivered job cannot
+// turn the agent into an arbitrary SSH command runner.
+func backupDriver(name string) (backupDriverSpec, bool) {
+	switch name {
+	case "cisco_ios":
+		return backupDriverSpec{"terminal length 0", "show running-config", true}, true
+	case "aruba_aoss":
+		return backupDriverSpec{"no page", "show running-config", true}, true
+	default:
+		return backupDriverSpec{}, false
+	}
+}
+
+type backupCollectionError struct {
+	code    string
+	message string
+}
+
+func backupProblem(code, message string) *backupCollectionError {
+	return &backupCollectionError{code: code, message: message}
+}
+
+var (
+	errUntrustedBackupHostKey = errors.New("untrusted backup SSH host key")
+	errChangedBackupHostKey   = errors.New("changed backup SSH host key")
+	errBackupOutputLimit      = errors.New("backup output exceeded limit")
+	errBackupPagination       = errors.New("backup output is paginated")
+	backupPromptPattern       = regexp.MustCompile("^[A-Za-z0-9_@./:()~\\[\\]-]{1,160}[#>]$")
+	backupANSIPattern         = regexp.MustCompile("\\x1b\\[[0-9;?]*[A-Za-z]")
+)
+
+func backupAuthMethods(job configBackupJob) ([]ssh.AuthMethod, *backupCollectionError) {
+	if job.Username == "" || len(job.Username) > 120 {
+		return nil, backupProblem("invalid_job", "Backup login is incomplete")
+	}
+	switch job.AuthType {
+	case "password":
+		if job.Password == "" || len(job.Password) > 1024 {
+			return nil, backupProblem("invalid_job", "Backup login is incomplete")
+		}
+		return []ssh.AuthMethod{ssh.Password(job.Password)}, nil
+	case "privateKey":
+		if len(job.PrivateKey) == 0 || len(job.PrivateKey) > 16384 || len(job.Passphrase) > 1024 {
+			return nil, backupProblem("invalid_job", "Backup key is invalid")
+		}
+		var signer ssh.Signer
+		var err error
+		if job.Passphrase == "" {
+			signer, err = ssh.ParsePrivateKey([]byte(job.PrivateKey))
+		} else {
+			signer, err = ssh.ParsePrivateKeyWithPassphrase([]byte(job.PrivateKey), []byte(job.Passphrase))
+		}
+		if err != nil {
+			return nil, backupProblem("invalid_job", "Backup key is invalid")
+		}
+		return []ssh.AuthMethod{ssh.PublicKeys(signer)}, nil
+	default:
+		return nil, backupProblem("invalid_job", "Backup login method is unsupported")
+	}
+}
+
+func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, string, *backupCollectionError) {
+	driver, ok := backupDriver(job.Driver)
+	if !ok {
+		return nil, "", backupProblem("unsupported_driver", "This switch OS is not supported by the installed agent")
+	}
+	if job.HostKeySHA256 != "" && (!strings.HasPrefix(job.HostKeySHA256, "SHA256:") || len(job.HostKeySHA256) > 90) {
+		return nil, "", backupProblem("invalid_job", "Approved SSH host key is invalid")
+	}
+	auth := []ssh.AuthMethod(nil)
+	if job.HostKeySHA256 != "" {
+		var failure *backupCollectionError
+		auth, failure = backupAuthMethods(job)
+		if failure != nil {
+			return nil, "", failure
+		}
+	}
+	var observed string
+	sshConfig := &ssh.ClientConfig{
+		User:          job.Username,
+		Auth:          auth,
+		ClientVersion: "SSH-2.0-PatchnestAgent",
+		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			observed = ssh.FingerprintSHA256(key)
+			if job.HostKeySHA256 == "" {
+				return errUntrustedBackupHostKey
+			}
+			if subtle.ConstantTimeCompare([]byte(job.HostKeySHA256), []byte(observed)) != 1 {
+				return errChangedBackupHostKey
+			}
+			return nil
+		},
+	}
+	address := net.JoinHostPort(job.TargetIP, fmt.Sprint(job.Port))
+	var dialer net.Dialer
+	connection, err := dialer.DialContext(ctx, "tcp", address)
+	if err != nil {
+		return nil, observed, backupProblem("connection_failed", "Switch SSH connection failed")
+	}
+	defer connection.Close()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = connection.SetDeadline(deadline)
+	}
+	stopClose := context.AfterFunc(ctx, func() { _ = connection.Close() })
+	defer stopClose()
+	sshConnection, channels, requests, err := ssh.NewClientConn(connection, address, sshConfig)
+	if err != nil {
+		switch {
+		case errors.Is(err, errUntrustedBackupHostKey):
+			return nil, observed, backupProblem("host_key_untrusted", "Approve the switch SSH host key before backup")
+		case errors.Is(err, errChangedBackupHostKey):
+			return nil, observed, backupProblem("host_key_changed", "Switch SSH host key changed; review before backup")
+		case ctx.Err() != nil:
+			return nil, observed, backupProblem("connection_failed", "Switch SSH connection timed out")
+		case observed != "":
+			return nil, observed, backupProblem("auth_failed", "Switch rejected backup login")
+		default:
+			return nil, observed, backupProblem("connection_failed", "Switch SSH handshake failed")
+		}
+	}
+	client := ssh.NewClient(sshConnection, channels, requests)
+	defer client.Close()
+	session, err := client.NewSession()
+	if err != nil {
+		return nil, observed, backupProblem("command_failed", "Switch SSH shell could not start")
+	}
+	defer session.Close()
+	stdin, err := session.StdinPipe()
+	if err != nil {
+		return nil, observed, backupProblem("command_failed", "Switch SSH shell could not start")
+	}
+	stdout, err := session.StdoutPipe()
+	if err != nil {
+		return nil, observed, backupProblem("command_failed", "Switch SSH shell could not start")
+	}
+	session.Stderr = io.Discard
+	if err := session.RequestPty("vt100", 80, 40, ssh.TerminalModes{ssh.ECHO: 0}); err != nil {
+		return nil, observed, backupProblem("command_failed", "Switch does not allow an SSH terminal")
+	}
+	if err := session.Shell(); err != nil {
+		return nil, observed, backupProblem("command_failed", "Switch SSH shell could not start")
+	}
+	conversation := newBackupConversation(stdout, stdin)
+	defer conversation.close()
+	_, prompt, passwordPrompt, err := conversation.readUntil(ctx, "", false, 64*1024)
+	if err != nil || passwordPrompt {
+		return nil, observed, backupReadProblem(err)
+	}
+	if driver.needsPrivilegedPrompt && strings.HasSuffix(prompt, ">") {
+		if err := conversation.send("enable"); err != nil {
+			return nil, observed, backupReadProblem(err)
+		}
+		_, prompt, passwordPrompt, err = conversation.readUntil(ctx, "", true, 64*1024)
+		if err != nil {
+			return nil, observed, backupReadProblem(err)
+		}
+		if passwordPrompt {
+			if job.EnablePassword == "" || len(job.EnablePassword) > 1024 {
+				return nil, observed, backupProblem("privilege_required", "Switch requires an enable password")
+			}
+			if err := conversation.send(job.EnablePassword); err != nil {
+				return nil, observed, backupReadProblem(err)
+			}
+			_, prompt, _, err = conversation.readUntil(ctx, "", false, 64*1024)
+			if err != nil {
+				return nil, observed, backupReadProblem(err)
+			}
+		}
+		if !strings.HasSuffix(prompt, "#") {
+			return nil, observed, backupProblem("privilege_required", "Switch account cannot enter privileged mode")
+		}
+	}
+	if err := conversation.send(driver.pagingCommand); err != nil {
+		return nil, observed, backupReadProblem(err)
+	}
+	pagingOutput, nextPrompt, _, err := conversation.readUntil(ctx, prompt, false, 64*1024)
+	if err != nil {
+		return nil, observed, backupReadProblem(err)
+	}
+	if backupCommandRejected(stripBackupShell(pagingOutput, driver.pagingCommand, nextPrompt)) {
+		return nil, observed, backupProblem("command_failed", "Switch rejected the paging command")
+	}
+	if err := conversation.send(driver.configCommand); err != nil {
+		return nil, observed, backupReadProblem(err)
+	}
+	output, finalPrompt, _, err := conversation.readUntil(ctx, nextPrompt, false, maxConfigBackupBytes+64*1024)
+	if err != nil {
+		return nil, observed, backupReadProblem(err)
+	}
+	if !utf8.ValidString(output) || strings.ContainsRune(output, 0) {
+		return nil, observed, backupProblem("invalid_output", "Switch returned invalid configuration text")
+	}
+	content := stripBackupShell(output, driver.configCommand, finalPrompt)
+	if len(content) > maxConfigBackupBytes {
+		return nil, observed, backupProblem("output_too_large", "Switch configuration exceeds the backup size limit")
+	}
+	if len(strings.TrimSpace(content)) < 20 || backupCommandRejected(content) || strings.Contains(content, "--More--") {
+		return nil, observed, backupProblem("incomplete_output", "Switch did not return a complete configuration")
+	}
+	return []byte(content), observed, nil
+}
+
+func backupReadProblem(err error) *backupCollectionError {
+	switch {
+	case errors.Is(err, errBackupOutputLimit):
+		return backupProblem("output_too_large", "Switch configuration exceeds the backup size limit")
+	case errors.Is(err, errBackupPagination):
+		return backupProblem("incomplete_output", "Switch paginated the configuration")
+	default:
+		return backupProblem("incomplete_output", "Switch did not return a complete configuration")
+	}
+}
+
+type backupReadChunk struct {
+	bytes []byte
+	err   error
+}
+
+type backupConversation struct {
+	input  io.Writer
+	chunks chan backupReadChunk
+	done   chan struct{}
+}
+
+func newBackupConversation(output io.Reader, input io.Writer) *backupConversation {
+	conversation := &backupConversation{input: input, chunks: make(chan backupReadChunk, 4), done: make(chan struct{})}
+	go func() {
+		defer close(conversation.chunks)
+		buffer := make([]byte, 4096)
+		for {
+			count, err := output.Read(buffer)
+			if count > 0 {
+				chunk := append([]byte(nil), buffer[:count]...)
+				select {
+				case conversation.chunks <- backupReadChunk{bytes: chunk}:
+				case <-conversation.done:
+					return
+				}
+			}
+			if err != nil {
+				select {
+				case conversation.chunks <- backupReadChunk{err: err}:
+				case <-conversation.done:
+				}
+				return
+			}
+		}
+	}()
+	return conversation
+}
+
+func (conversation *backupConversation) close() { close(conversation.done) }
+
+func (conversation *backupConversation) send(command string) error {
+	_, err := io.WriteString(conversation.input, command+"\r\n")
+	return err
+}
+
+// readUntil only accepts a prompt at the end of a line. The capture stage is
+// bounded independently, so an unexpected command cannot fill agent memory.
+func (conversation *backupConversation) readUntil(ctx context.Context, expectedPrompt string, passwordAllowed bool, limit int) (string, string, bool, error) {
+	var content strings.Builder
+	for {
+		select {
+		case <-ctx.Done():
+			return "", "", false, ctx.Err()
+		case chunk, ok := <-conversation.chunks:
+			if !ok {
+				return "", "", false, io.ErrUnexpectedEOF
+			}
+			if chunk.err != nil {
+				return "", "", false, chunk.err
+			}
+			if content.Len()+len(chunk.bytes) > limit {
+				return "", "", false, errBackupOutputLimit
+			}
+			content.Write(chunk.bytes)
+			tail := content.String()
+			if len(tail) > 2048 {
+				tail = tail[len(tail)-2048:]
+			}
+			tail = backupANSIPattern.ReplaceAllString(tail, "")
+			if strings.Contains(tail, "--More--") || strings.Contains(tail, "---- More ----") {
+				return "", "", false, errBackupPagination
+			}
+			lastLine := tail
+			if index := strings.LastIndexAny(lastLine, "\r\n"); index >= 0 {
+				lastLine = lastLine[index+1:]
+			}
+			lastLine = strings.TrimSpace(lastLine)
+			if passwordAllowed && strings.EqualFold(lastLine, "Password:") {
+				return content.String(), "", true, nil
+			}
+			if backupPromptPattern.MatchString(lastLine) && (expectedPrompt == "" || lastLine == expectedPrompt) {
+				return content.String(), lastLine, false, nil
+			}
+		}
+	}
+}
+
+func stripBackupShell(output, command, prompt string) string {
+	clean := backupANSIPattern.ReplaceAllString(output, "")
+	clean = strings.ReplaceAll(clean, "\r\n", "\n")
+	clean = strings.ReplaceAll(clean, "\r", "\n")
+	lines := strings.Split(clean, "\n")
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	if len(lines) > 0 && strings.TrimSpace(lines[0]) == command {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == prompt {
+		lines = lines[:len(lines)-1]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func backupCommandRejected(output string) bool {
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.ToLower(strings.TrimSpace(line))
+		for _, prefix := range []string{"% invalid", "% error", "invalid input", "unknown command", "unrecognized command", "access denied", "permission denied", "insufficient privilege", "error:"} {
+			if strings.HasPrefix(line, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}

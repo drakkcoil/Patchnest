@@ -1,0 +1,376 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { afterEach, test } from 'node:test';
+import type { FastifyInstance } from 'fastify';
+import { DEFAULT_SITE_ID, DEFAULT_TENANT_ID, openDatabase, type PatchnestDatabase } from '../dist/db.js';
+import { buildServer } from '../dist/server.js';
+
+const resources: Array<{ app: FastifyInstance; db: PatchnestDatabase }> = [];
+afterEach(async () => {
+  while (resources.length) {
+    const { app, db } = resources.pop()!;
+    await app.close();
+    db.close();
+  }
+});
+
+function cookie(response: { headers: Record<string, unknown> }): string {
+  const values = response.headers['set-cookie'];
+  const all = Array.isArray(values) ? values : [values];
+  const value = all.find((item) => typeof item === 'string' && item.startsWith('patchnest_session='));
+  assert.equal(typeof value, 'string');
+  return value.split(';', 1)[0];
+}
+function addAgent(db: PatchnestDatabase, id: string, token: string, tenantId: string, siteId: string, scope: string): void {
+  db.prepare('INSERT INTO agents (id,name,hostname,platform,token_hash,configured_networks_json,created_at,tenant_id,site_id) VALUES (?,?,?,?,?,?,?,?,?)')
+    .run(id, id, id, 'linux', createHash('sha256').update(token).digest('hex'),
+      JSON.stringify([scope]), new Date().toISOString(), tenantId, siteId);
+}
+async function privateFixture() {
+  const db = openDatabase(':memory:');
+  const app = await buildServer({ db, serveWeb: false, publicOrigin: 'https://localhost:4100',
+    adminToken: 'test-admin', allowLegacyBearer: true, credentialKey: 'k'.repeat(64), authEnv: {} });
+  resources.push({ app, db });
+  const setup = await app.inject({ method: 'POST', url: '/api/auth/local/setup',
+    headers: { origin: 'https://localhost:4100', host: 'localhost:4100', authorization: 'Bearer test-admin' },
+    payload: { username: 'owner', password: 'an-adequately-long-password' } });
+  assert.equal(setup.statusCode, 201, setup.body);
+  const browserHeaders = { cookie: cookie(setup), origin: 'https://localhost:4100', host: 'localhost:4100' };
+  addAgent(db, 'agent-one', 'token-one', DEFAULT_TENANT_ID, DEFAULT_SITE_ID, '10.1.2.0/24');
+  return { app, db, browserHeaders };
+}
+async function configure(app: FastifyInstance, headers: Record<string, string>, agentId = 'agent-one') {
+  const profile = await app.inject({ method: 'POST', url: '/api/config-backups/profiles', headers,
+    payload: { siteId: DEFAULT_SITE_ID, name: 'Switch backup', username: 'backup', port: 22,
+      authType: 'password', password: ' ssh-password-value ', enablePassword: ' enable-secret-value ' } });
+  assert.equal(profile.statusCode, 201, profile.body);
+  assert.equal(profile.body.includes('ssh-password-value'), false);
+  const target = await app.inject({ method: 'POST', url: '/api/config-backups/targets', headers,
+    payload: { agentId, ip: '10.1.2.4', driver: 'aruba_aoss', profileId: profile.json().id,
+      intervalMinutes: 60 } });
+  assert.equal(target.statusCode, 201, target.body);
+  return { profileId: profile.json().id as string, targetId: target.json().id as string };
+}
+
+test('untrusted SSH host is probed without secrets, then approved before encrypted backup upload', async () => {
+  const { app, db, browserHeaders } = await privateFixture();
+  const { targetId } = await configure(app, browserHeaders);
+  const global = await app.inject({ method: 'GET', url: '/api/config-backups', headers: browserHeaders });
+  assert.equal(global.statusCode, 200, global.body);
+  assert.equal(global.json().profiles.length, 1);
+  assert.equal(global.json().targets.length, 1);
+  const jobUrl = '/api/agents/agent-one/config-backup/jobs?limit=1';
+  const resultUrl = '/api/agents/agent-one/config-backup/jobs/';
+  const agentHeaders = { authorization: 'Bearer token-one' };
+  const first = await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders });
+  assert.equal(first.statusCode, 200, first.body);
+  const probe = first.json().jobs[0];
+  assert.equal(probe.targetIp, '10.1.2.4');
+  assert.equal(probe.hostKeySha256, '');
+  assert.equal(probe.password, undefined);
+  assert.equal(probe.enablePassword, undefined);
+  assert.equal((await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs.length, 0);
+  const fingerprint = 'SHA256:' + Buffer.alloc(32, 1).toString('base64').replace(/=+$/, '');
+  const observed = await app.inject({ method: 'POST', url: resultUrl + probe.id + '/result',
+    headers: agentHeaders, payload: { status: 'failed', errorCode: 'host_key_untrusted',
+      observedHostKeySha256: fingerprint } });
+  assert.equal(observed.statusCode, 200, observed.body);
+  const pending = (await app.inject({ method: 'GET', url: '/api/config-backups?agentId=agent-one',
+    headers: browserHeaders })).json().targets[0];
+  assert.equal(pending.status, 'pending_host_key');
+  assert.equal(pending.candidateHostKeySha256, fingerprint);
+  assert.equal((await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs.length, 0);
+  const wrongPin = await app.inject({ method: 'PATCH', url: '/api/config-backups/targets/' + targetId,
+    headers: browserHeaders, payload: { hostKeySha256: 'SHA256:' + 'A'.repeat(43) } });
+  assert.equal(wrongPin.statusCode, 409);
+  const approved = await app.inject({ method: 'PATCH', url: '/api/config-backups/targets/' + targetId,
+    headers: browserHeaders, payload: { hostKeySha256: fingerprint } });
+  assert.equal(approved.statusCode, 200, approved.body);
+  const claim = await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders });
+  const job = claim.json().jobs[0];
+  assert.equal(job.password, ' ssh-password-value ');
+  assert.equal(job.enablePassword, ' enable-secret-value ');
+  assert.equal(job.hostKeySha256, fingerprint);
+  const raw = 'hostname sw1\ninterface 1\npassword my-router-secret\n-----BEGIN CERTIFICATE-----\nQUJDREVGR0g=\n-----END CERTIFICATE-----\ninterface 2\n';
+  const uploaded = await app.inject({ method: 'POST', url: resultUrl + job.id + '/result',
+    headers: agentHeaders, payload: { status: 'success', observedHostKeySha256: fingerprint,
+      contentBase64: Buffer.from(raw).toString('base64') } });
+  assert.equal(uploaded.statusCode, 200, uploaded.body);
+  assert.equal(uploaded.json().changed, true);
+  assert.equal((await app.inject({ method: 'POST', url: resultUrl + job.id + '/result',
+    headers: agentHeaders, payload: { status: 'success', observedHostKeySha256: fingerprint,
+      contentBase64: Buffer.from(raw).toString('base64') } })).json().alreadyCompleted, true);
+  const stored = db.prepare('SELECT content_ciphertext FROM config_backup_snapshots').get() as { content_ciphertext: string };
+  assert.ok(stored.content_ciphertext.startsWith('v1.'));
+  assert.equal(stored.content_ciphertext.includes('my-router-secret'), false);
+  const snapshots = (await app.inject({ method: 'GET',
+    url: '/api/config-backups/targets/' + targetId + '/snapshots', headers: browserHeaders })).json().items;
+  assert.equal(snapshots.length, 1);
+  const preview = await app.inject({ method: 'GET', url: '/api/config-backups/snapshots/' + snapshots[0].id,
+    headers: browserHeaders });
+  assert.equal(preview.statusCode, 200);
+  assert.equal(preview.body.includes('my-router-secret'), false);
+  assert.equal(preview.body.includes('QUJDREVGR0g='), false);
+  assert.match(preview.json().redactedContent, /redacted sensitive configuration line/);
+  assert.match(preview.json().redactedContent, /redacted sensitive configuration block/);
+  assert.match(preview.json().redactedContent, /interface 2/);
+  const rawDownload = await app.inject({ method: 'GET',
+    url: '/api/config-backups/snapshots/' + snapshots[0].id + '/raw', headers: browserHeaders });
+  assert.equal(rawDownload.statusCode, 200);
+  assert.equal(rawDownload.body, raw);
+  assert.equal((await app.inject({ method: 'GET',
+    url: '/api/config-backups/snapshots/' + snapshots[0].id + '/raw',
+    headers: { authorization: 'Bearer test-admin' } })).statusCode, 401);
+  const audit = (await app.inject({ method: 'GET', url: '/api/config-backups/audit',
+    headers: browserHeaders })).json().items;
+  assert.ok(audit.some((entry: { action: string }) => entry.action === 'snapshot_raw_downloaded'));
+  await app.inject({ method: 'POST', url: '/api/config-backups/targets/' + targetId + '/run',
+    headers: browserHeaders });
+  const changedKeyJob = (await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs[0];
+  const newFingerprint = 'SHA256:' + Buffer.alloc(32, 4).toString('base64').replace(/=+$/, '');
+  const changedKey = await app.inject({ method: 'POST', url: resultUrl + changedKeyJob.id + '/result',
+    headers: agentHeaders, payload: { status: 'failed', errorCode: 'host_key_changed',
+      observedHostKeySha256: newFingerprint } });
+  assert.equal(changedKey.statusCode, 200);
+  const awaitingReview = (await app.inject({ method: 'GET', url: '/api/config-backups?agentId=agent-one',
+    headers: browserHeaders })).json().targets[0];
+  assert.equal(awaitingReview.hostKeySha256, fingerprint);
+  assert.equal(awaitingReview.candidateHostKeySha256, newFingerprint);
+  assert.equal(awaitingReview.status, 'pending_host_key');
+  assert.equal(awaitingReview.snapshotCount, 1);
+  const removedAgent = await app.inject({ method: 'DELETE', url: '/api/agents/agent-one',
+    headers: browserHeaders });
+  assert.equal(removedAgent.statusCode, 204, removedAgent.body);
+  const preserved = (await app.inject({ method: 'GET', url: '/api/config-backups',
+    headers: browserHeaders })).json().targets[0];
+  assert.equal(preserved.status, 'unassigned');
+  assert.equal(preserved.snapshotCount, 1);
+  assert.equal((await app.inject({ method: 'GET',
+    url: '/api/config-backups/snapshots/' + snapshots[0].id + '/raw',
+    headers: browserHeaders })).body, raw);
+});
+
+test('unchanged captures deduplicate, failures preserve last good version, and oversize content is refused', async () => {
+  const { app, db, browserHeaders } = await privateFixture();
+  const { targetId } = await configure(app, browserHeaders);
+  const agentHeaders = { authorization: 'Bearer token-one' };
+  const jobUrl = '/api/agents/agent-one/config-backup/jobs?limit=1';
+  const resultUrl = '/api/agents/agent-one/config-backup/jobs/';
+  const fingerprint = 'SHA256:' + Buffer.alloc(32, 2).toString('base64').replace(/=+$/, '');
+  const probe = (await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs[0];
+  await app.inject({ method: 'POST', url: resultUrl + probe.id + '/result', headers: agentHeaders,
+    payload: { status: 'failed', errorCode: 'host_key_untrusted', observedHostKeySha256: fingerprint } });
+  await app.inject({ method: 'PATCH', url: '/api/config-backups/targets/' + targetId,
+    headers: browserHeaders, payload: { hostKeySha256: fingerprint } });
+  const first = (await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs[0];
+  const content = Buffer.from('hostname sw1\ninterface 1\n');
+  const success = { status: 'success', observedHostKeySha256: fingerprint,
+    contentBase64: content.toString('base64') };
+  assert.equal((await app.inject({ method: 'POST', url: resultUrl + first.id + '/result',
+    headers: agentHeaders, payload: success })).statusCode, 200);
+  await app.inject({ method: 'POST', url: '/api/config-backups/targets/' + targetId + '/run',
+    headers: browserHeaders });
+  const duplicate = (await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs[0];
+  const same = await app.inject({ method: 'POST', url: resultUrl + duplicate.id + '/result',
+    headers: agentHeaders, payload: success });
+  assert.equal(same.json().changed, false);
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM config_backup_snapshots').get() as { n: number }).n, 1);
+  await app.inject({ method: 'POST', url: '/api/config-backups/targets/' + targetId + '/run',
+    headers: browserHeaders });
+  const third = (await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs[0];
+  const oversized = await app.inject({ method: 'POST', url: resultUrl + third.id + '/result',
+    headers: agentHeaders, payload: { status: 'success', observedHostKeySha256: fingerprint,
+      contentBase64: Buffer.alloc(2 * 1024 * 1024 + 1, 'a').toString('base64') } });
+  assert.equal(oversized.statusCode, 413, oversized.body);
+  const failed = await app.inject({ method: 'POST', url: resultUrl + third.id + '/result',
+    headers: agentHeaders, payload: { status: 'failed', errorCode: 'output_too_large' } });
+  assert.equal(failed.statusCode, 200, failed.body);
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM config_backup_snapshots').get() as { n: number }).n, 1);
+  const state = (await app.inject({ method: 'GET', url: '/api/config-backups?agentId=agent-one',
+    headers: browserHeaders })).json().targets[0];
+  assert.equal(state.status, 'failed');
+  assert.ok(state.lastSuccessAt);
+  assert.equal(state.snapshotCount, 1);
+});
+
+test('backup admin routes require a named owner and agent jobs stay bound to their own site', async () => {
+  const { app, db, browserHeaders } = await privateFixture();
+  const { targetId } = await configure(app, browserHeaders);
+  const at = new Date().toISOString();
+  db.prepare('INSERT INTO sites (id,tenant_id,name,created_at,updated_at) VALUES (?,?,?,?,?)')
+    .run('site-two', DEFAULT_TENANT_ID, 'Site Two', at, at);
+  addAgent(db, 'agent-two', 'token-two', DEFAULT_TENANT_ID, 'site-two', '10.1.2.0/24');
+  assert.equal((await app.inject({ method: 'GET', url: '/api/config-backups?agentId=agent-one',
+    headers: { authorization: 'Bearer test-admin' } })).statusCode, 401);
+  assert.equal((await app.inject({ method: 'GET',
+    url: '/api/agents/agent-one/config-backup/jobs',
+    headers: { authorization: 'Bearer token-two' } })).statusCode, 401);
+  const outOfScope = await app.inject({ method: 'POST', url: '/api/config-backups/targets',
+    headers: browserHeaders, payload: { agentId: 'agent-one', ip: '10.2.2.4', driver: 'aruba_aoss',
+      profileId: (await app.inject({ method: 'GET', url: '/api/config-backups?agentId=agent-one',
+        headers: browserHeaders })).json().profiles[0].id } });
+  assert.equal(outOfScope.statusCode, 400);
+  const crossSite = await app.inject({ method: 'POST', url: '/api/config-backups/targets',
+    headers: browserHeaders, payload: { agentId: 'agent-two', ip: '10.1.2.4', driver: 'aruba_aoss',
+      profileId: (await app.inject({ method: 'GET', url: '/api/config-backups?agentId=agent-one',
+        headers: browserHeaders })).json().profiles[0].id } });
+  assert.equal(crossSite.statusCode, 400);
+  assert.ok(targetId);
+});
+
+test('managed tenant members and ungranted platform admins cannot access config backups', async () => {
+  const db = openDatabase(':memory:');
+  const app = await buildServer({ db, serveWeb: false, publicOrigin: 'https://localhost:4100',
+    adminToken: 'test-admin', credentialKey: 'k'.repeat(64), authEnv: {}, tenancyMode: 'managed' });
+  resources.push({ app, db });
+  const setup = await app.inject({ method: 'POST', url: '/api/auth/local/setup',
+    headers: { origin: 'https://localhost:4100', host: 'localhost:4100', authorization: 'Bearer test-admin' },
+    payload: { username: 'platform', password: 'an-adequately-long-password' } });
+  assert.equal(setup.statusCode, 201, setup.body);
+  const platformCookie = cookie(setup);
+  const platformId = String(setup.json().user.id);
+  const tenantId = '11111111-1111-1111-1111-111111111111';
+  const siteId = '22222222-2222-2222-2222-222222222222';
+  const at = new Date().toISOString();
+  db.prepare('INSERT INTO tenants (id,slug,name,created_at) VALUES (?,?,?,?)')
+    .run(tenantId, 'customer', 'Customer', at);
+  db.prepare('INSERT INTO sites (id,tenant_id,name,created_at,updated_at) VALUES (?,?,?,?,?)')
+    .run(siteId, tenantId, 'Customer Site', at, at);
+  addAgent(db, 'customer-agent', 'customer-token', tenantId, siteId, '10.10.0.0/24');
+  const headers = { cookie: platformCookie, origin: 'https://localhost:4100',
+    host: 'localhost:4100', 'x-patchnest-tenant-id': tenantId };
+  const noGrant = await app.inject({ method: 'GET', url: '/api/config-backups?agentId=customer-agent', headers });
+  assert.equal(noGrant.statusCode, 403, noGrant.body);
+  db.prepare('INSERT INTO tenant_memberships (tenant_id,user_id,role,created_at) VALUES (?,?,?,?)')
+    .run(tenantId, platformId, 'owner', at);
+  const allowed = await app.inject({ method: 'GET', url: '/api/config-backups?agentId=customer-agent', headers });
+  assert.equal(allowed.statusCode, 200, allowed.body);
+  const inviteCode = 'pninv_' + 'm'.repeat(43);
+  db.prepare('INSERT INTO tenant_invites (id,tenant_id,code_hash,role,created_at,expires_at) VALUES (?,?,?,?,?,?)')
+    .run('member-invite', tenantId, createHash('sha256').update(inviteCode).digest('hex'), 'member',
+      at, new Date(Date.now() + 60_000).toISOString());
+  const join = await app.inject({ method: 'POST', url: '/api/auth/local/join',
+    headers: { origin: 'https://localhost:4100', host: 'localhost:4100' },
+    payload: { code: inviteCode, username: 'member', password: 'another-long-password' } });
+  assert.equal(join.statusCode, 201, join.body);
+  const memberHeaders = { cookie: cookie(join), origin: 'https://localhost:4100',
+    host: 'localhost:4100', 'x-patchnest-tenant-id': tenantId };
+  assert.equal((await app.inject({ method: 'GET', url: '/api/config-backups?agentId=customer-agent',
+    headers: memberHeaders })).statusCode, 403);
+  assert.equal((await app.inject({ method: 'POST', url: '/api/config-backups/profiles',
+    headers: memberHeaders, payload: { siteId, name: 'Illegal', username: 'admin', authType: 'password',
+      password: 'not-for-members' } })).statusCode, 403);
+});
+
+test('expired agent leases are audited and cannot overwrite a later capture', async () => {
+  const { app, db, browserHeaders } = await privateFixture();
+  const { targetId } = await configure(app, browserHeaders);
+  const agentHeaders = { authorization: 'Bearer token-one' };
+  const jobUrl = '/api/agents/agent-one/config-backup/jobs?limit=1';
+  const first = (await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs[0];
+  db.prepare('UPDATE config_backup_jobs SET lease_until = ? WHERE id = ?')
+    .run('2000-01-01T00:00:00.000Z', first.id);
+  assert.equal((await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs.length, 0);
+  const expired = db.prepare('SELECT state,error_code FROM config_backup_jobs WHERE id = ?').get(first.id) as
+    { state: string; error_code: string };
+  assert.equal(expired.state, 'failed');
+  assert.equal(expired.error_code, 'timeout');
+  const fingerprint = 'SHA256:' + Buffer.alloc(32, 3).toString('base64').replace(/=+$/, '');
+  const late = await app.inject({ method: 'POST',
+    url: '/api/agents/agent-one/config-backup/jobs/' + first.id + '/result',
+    headers: agentHeaders, payload: { status: 'failed', errorCode: 'host_key_untrusted',
+      observedHostKeySha256: fingerprint } });
+  assert.equal(late.statusCode, 409);
+  const audit = (await app.inject({ method: 'GET', url: '/api/config-backups/audit',
+    headers: browserHeaders })).json().items;
+  assert.ok(audit.some((entry: { action: string }) => entry.action === 'lease_expired'));
+  assert.equal((await app.inject({ method: 'GET', url: '/api/config-backups?agentId=agent-one',
+    headers: browserHeaders })).json().targets[0].snapshotCount, 0);
+  const rerun = await app.inject({ method: 'POST',
+    url: '/api/config-backups/targets/' + targetId + '/run', headers: browserHeaders });
+  assert.equal(rerun.statusCode, 202);
+  const replacement = (await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs[0];
+  assert.notEqual(replacement.id, first.id);
+});
+
+test('target connection, host key, assignment, and pause edits revoke leased jobs', async () => {
+  const fingerprint = 'SHA256:' + Buffer.alloc(32, 8).toString('base64').replace(/=+$/, '');
+  for (const change of ['driver', 'profile', 'hostKey', 'agent', 'disabled'] as const) {
+    const { app, db, browserHeaders } = await privateFixture();
+    const { targetId } = await configure(app, browserHeaders);
+    const agentHeaders = { authorization: 'Bearer token-one' };
+    const jobs = '/api/agents/agent-one/config-backup/jobs?limit=1';
+    const resultUrl = '/api/agents/agent-one/config-backup/jobs/';
+    const probe = (await app.inject({ method: 'GET', url: jobs, headers: agentHeaders })).json().jobs[0];
+    assert.equal((await app.inject({ method: 'POST', url: resultUrl + probe.id + '/result',
+      headers: agentHeaders, payload: { status: 'failed', errorCode: 'host_key_untrusted',
+        observedHostKeySha256: fingerprint } })).statusCode, 200);
+    assert.equal((await app.inject({ method: 'PATCH', url: '/api/config-backups/targets/' + targetId,
+      headers: browserHeaders, payload: { hostKeySha256: fingerprint } })).statusCode, 200);
+    const active = (await app.inject({ method: 'GET', url: jobs, headers: agentHeaders })).json().jobs[0];
+    assert.ok(active.password, change);
+    let update: Record<string, unknown>;
+    if (change === 'driver') update = { driver: 'cisco_ios' };
+    else if (change === 'profile') {
+      const replacement = await app.inject({ method: 'POST', url: '/api/config-backups/profiles',
+        headers: browserHeaders, payload: { siteId: DEFAULT_SITE_ID, name: 'Replacement', username: 'backup',
+          authType: 'password', password: 'replacement-secret' } });
+      assert.equal(replacement.statusCode, 201, replacement.body);
+      update = { profileId: replacement.json().id };
+    } else if (change === 'hostKey') update = { hostKeySha256: '' };
+    else if (change === 'agent') {
+      addAgent(db, 'agent-two', 'token-two', DEFAULT_TENANT_ID, DEFAULT_SITE_ID, '10.1.2.0/24');
+      update = { agentId: 'agent-two' };
+    } else update = { enabled: false };
+    const edited = await app.inject({ method: 'PATCH', url: '/api/config-backups/targets/' + targetId,
+      headers: browserHeaders, payload: update });
+    assert.equal(edited.statusCode, 200, `${change}: ${edited.body}`);
+    assert.equal(db.prepare('SELECT id FROM config_backup_jobs WHERE id = ?').get(active.id), undefined, change);
+    const late = await app.inject({ method: 'POST', url: resultUrl + active.id + '/result',
+      headers: agentHeaders, payload: { status: 'success', observedHostKeySha256: fingerprint,
+        contentBase64: Buffer.from('hostname stale\ninterface 1\n').toString('base64') } });
+    assert.equal(late.statusCode, 404, `${change}: ${late.body}`);
+    assert.equal((db.prepare('SELECT COUNT(*) AS n FROM config_backup_snapshots WHERE target_id = ?')
+      .get(targetId) as { n: number }).n, 0, change);
+  }
+});
+
+test('credential rotation revokes leases and dispatches the new password', async () => {
+  const { app, db, browserHeaders } = await privateFixture();
+  const { profileId, targetId } = await configure(app, browserHeaders);
+  const agentHeaders = { authorization: 'Bearer token-one' };
+  const jobs = '/api/agents/agent-one/config-backup/jobs?limit=1';
+  const resultUrl = '/api/agents/agent-one/config-backup/jobs/';
+  const fingerprint = 'SHA256:' + Buffer.alloc(32, 9).toString('base64').replace(/=+$/, '');
+  const probe = (await app.inject({ method: 'GET', url: jobs, headers: agentHeaders })).json().jobs[0];
+  await app.inject({ method: 'POST', url: resultUrl + probe.id + '/result', headers: agentHeaders,
+    payload: { status: 'failed', errorCode: 'host_key_untrusted', observedHostKeySha256: fingerprint } });
+  await app.inject({ method: 'PATCH', url: '/api/config-backups/targets/' + targetId,
+    headers: browserHeaders, payload: { hostKeySha256: fingerprint } });
+  const old = (await app.inject({ method: 'GET', url: jobs, headers: agentHeaders })).json().jobs[0];
+  assert.equal(old.password, ' ssh-password-value ');
+  const rotated = await app.inject({ method: 'PATCH', url: '/api/config-backups/profiles/' + profileId,
+    headers: browserHeaders, payload: { password: 'rotated-password' } });
+  assert.equal(rotated.statusCode, 200, rotated.body);
+  assert.equal(db.prepare('SELECT id FROM config_backup_jobs WHERE id = ?').get(old.id), undefined);
+  assert.equal((await app.inject({ method: 'POST', url: resultUrl + old.id + '/result',
+    headers: agentHeaders, payload: { status: 'success', observedHostKeySha256: fingerprint,
+      contentBase64: Buffer.from('hostname stale\ninterface 1\n').toString('base64') } })).statusCode, 404);
+  const fresh = (await app.inject({ method: 'GET', url: jobs, headers: agentHeaders })).json().jobs[0];
+  assert.equal(fresh.password, 'rotated-password');
+  assert.notEqual(fresh.id, old.id);
+});
+
+test('changing a backup interval recalculates its next due time from the last attempt', async () => {
+  const { app, db, browserHeaders } = await privateFixture();
+  const { targetId } = await configure(app, browserHeaders);
+  const attempted = new Date(Date.now() - 30 * 60_000).toISOString();
+  db.prepare('UPDATE config_backup_targets SET last_attempt_at = ?,next_due_at = ? WHERE id = ?')
+    .run(attempted, new Date(Date.now() + 23 * 60 * 60_000).toISOString(), targetId);
+  const changed = await app.inject({ method: 'PATCH', url: '/api/config-backups/targets/' + targetId,
+    headers: browserHeaders, payload: { intervalMinutes: 120 } });
+  assert.equal(changed.statusCode, 200, changed.body);
+  const nextDue = Date.parse(changed.json().nextDueAt);
+  const expected = Date.parse(attempted) + 120 * 60_000;
+  assert.ok(Math.abs(nextDue - expected) < 1000, `${nextDue} should be near ${expected}`);
+});
