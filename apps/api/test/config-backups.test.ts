@@ -89,6 +89,31 @@ test('AOS-CX targets wait for a v0.6.1 agent and expose only fixed capture diagn
   assert.doesNotMatch(current.lastErrorMessage, /secret running-config/);
 });
 
+test('an AOS-S confirmation prompt reports a fixed diagnostic without saving a configuration', async () => {
+  const { app, db, browserHeaders } = await privateFixture();
+  const { targetId } = await configure(app, browserHeaders);
+  const fingerprint = 'SHA256:' + Buffer.alloc(32, 1).toString('base64').replace(/=+$/, '');
+  db.prepare('UPDATE config_backup_targets SET host_key_sha256 = ? WHERE id = ?')
+    .run(fingerprint, targetId);
+  const agentHeaders = { authorization: 'Bearer token-one' };
+  const jobs = await app.inject({ method: 'GET', url: '/api/agents/agent-one/config-backup/jobs',
+    headers: agentHeaders });
+  assert.equal(jobs.statusCode, 200, jobs.body);
+  const [job] = jobs.json().jobs;
+  assert.equal(job.hostKeySha256, fingerprint);
+  const failed = await app.inject({ method: 'POST',
+    url: `/api/agents/agent-one/config-backup/jobs/${job.id}/result`, headers: agentHeaders,
+    payload: { status: 'failed', errorCode: 'config_confirmation_required',
+      errorMessage: 'raw switch output containing secret values' } });
+  assert.equal(failed.statusCode, 200, failed.body);
+  const current = (await app.inject({ method: 'GET', url: '/api/config-backups',
+    headers: browserHeaders })).json().targets[0];
+  assert.equal(current.lastErrorCode, 'config_confirmation_required');
+  assert.match(current.lastErrorMessage, /interactive confirmation/);
+  assert.doesNotMatch(current.lastErrorMessage, /raw switch output/);
+  assert.equal(current.snapshotCount, 0);
+});
+
 test('bulk setup validates every switch before creating any backup target', async () => {
   const { app, db, browserHeaders } = await privateFixture();
   const { profileId } = await configure(app, browserHeaders);

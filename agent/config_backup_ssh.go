@@ -9,6 +9,7 @@ import (
 	"net"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/ssh"
@@ -28,7 +29,9 @@ func backupDriver(name string) (backupDriverSpec, bool) {
 	case "cisco_ios":
 		return backupDriverSpec{"terminal length 0", "show running-config", "Current configuration", true}, true
 	case "aruba_aoss":
-		return backupDriverSpec{"no page", "show running-config", "Running configuration:", true}, true
+		// Read through the built-in pager. An optional no page command can
+		// leave the session waiting for a prompt before the backup even starts.
+		return backupDriverSpec{"", "show running-config", "Running configuration:", true}, true
 	case "aruba_aoscx":
 		// AOS-CX permits show running-config from an operator prompt. The
 		// session's no page command may require manager rights, in which case
@@ -53,13 +56,21 @@ var (
 	errChangedBackupHostKey   = errors.New("changed backup SSH host key")
 	errBackupOutputLimit      = errors.New("backup output exceeded limit")
 	errBackupPagination       = errors.New("backup output is paginated")
+	errBackupConfirmation     = errors.New("switch requires confirmation before showing configuration")
 	backupPromptPattern       = regexp.MustCompile("^[A-Za-z0-9_@./:()~\\[\\]-]{1,160}[#>]$")
 	backupANSIPattern         = regexp.MustCompile("\\x1b\\[[0-9;?]*[A-Za-z]")
+	backupAOSSLineBreak       = regexp.MustCompile(`\x1bE|\x1b\[1M\x1b\[[0-9;?]*[A-Za-z]\x1b\[1L`)
+	backupAOSSKeypadModes     = strings.NewReplacer("\x1b=", "", "\x1b>", "")
+	backupNewlines            = strings.NewReplacer("\r\n", "\n", "\r", "\n")
 	backupPagerLinePattern    = regexp.MustCompile(`(?i)^[ \t]*-+[ \t]*more[ \t]*-+(?:,[^\r\n]*)?[ \t]*$`)
 	backupPagerMarkerPattern  = regexp.MustCompile(`(?i)-+[ \t]*more[ \t]*-+`)
 )
 
-const maxBackupPagerAdvances = 4096
+const (
+	maxBackupPagerAdvances = 4096
+	// AOS-S can print a CLI prompt before drawing the login banner.
+	aossLoginPromptSettle = 500 * time.Millisecond
+)
 
 func backupAuthMethods(job configBackupJob) ([]ssh.AuthMethod, *backupCollectionError) {
 	if job.Username == "" || len(job.Username) > 120 {
@@ -96,6 +107,7 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 	if !ok {
 		return nil, "", backupProblem("unsupported_driver", "This switch OS is not supported by the installed agent")
 	}
+	aosSwitch := job.Driver == "aruba_aoss"
 	if job.HostKeySHA256 != "" && (!strings.HasPrefix(job.HostKeySHA256, "SHA256:") || len(job.HostKeySHA256) > 90) {
 		return nil, "", backupProblem("invalid_job", "Approved SSH host key is invalid")
 	}
@@ -166,7 +178,12 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 		return nil, observed, backupProblem("command_failed", "Switch SSH shell could not start")
 	}
 	session.Stderr = io.Discard
-	if err := session.RequestPty("vt100", 80, 40, ssh.TerminalModes{ssh.ECHO: 0}); err != nil {
+	rows, columns := 80, 40
+	if aosSwitch {
+		// A narrow terminal can wrap configuration lines and pager text.
+		columns = 160
+	}
+	if err := session.RequestPty("vt100", rows, columns, ssh.TerminalModes{ssh.ECHO: 0}); err != nil {
 		return nil, observed, backupProblem("command_failed", "Switch does not allow an SSH terminal")
 	}
 	if err := session.Shell(); err != nil {
@@ -174,15 +191,22 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 	}
 	conversation := newBackupConversation(stdout, stdin)
 	defer conversation.close()
-	_, prompt, passwordPrompt, err := conversation.readUntilLogin(ctx, job.Driver == "aruba_aoss")
-	if err != nil || passwordPrompt {
+	if aosSwitch {
+		// ProCurve SSH clients use a single LF for interactive commands.
+		conversation.enter = "\n"
+	}
+	_, prompt, _, err := conversation.readUntilLogin(ctx, aosSwitch)
+	if err != nil {
 		return nil, observed, backupReadProblemAt(err, "login")
 	}
 	if driver.needsPrivilegedPrompt && strings.HasSuffix(prompt, ">") {
 		if err := conversation.send("enable"); err != nil {
 			return nil, observed, backupReadProblem(err)
 		}
-		_, prompt, passwordPrompt, err = conversation.readUntil(ctx, "", true, 64*1024, false)
+		var passwordPrompt bool
+		_, prompt, passwordPrompt, err = conversation.readUntilOptions(ctx, backupReadOptions{
+			passwordAllowed: true, limit: 64 * 1024, aosSwitch: aosSwitch,
+		})
 		if err != nil {
 			return nil, observed, backupReadProblemAt(err, "privilege")
 		}
@@ -193,7 +217,7 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 			if err := conversation.send(job.EnablePassword); err != nil {
 				return nil, observed, backupReadProblem(err)
 			}
-			_, prompt, _, err = conversation.readUntil(ctx, "", false, 64*1024, false)
+			_, prompt, _, err = conversation.readUntilOptions(ctx, backupReadOptions{limit: 64 * 1024, aosSwitch: aosSwitch})
 			if err != nil {
 				return nil, observed, backupReadProblemAt(err, "privilege")
 			}
@@ -221,7 +245,7 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 	nextPrompt := prompt
 	// AOS-CX no page is a manager command. In operator context, read the
 	// configuration with the bounded pager continuation instead.
-	if job.Driver != "aruba_aoscx" || strings.HasSuffix(prompt, "#") {
+	if driver.pagingCommand != "" && (job.Driver != "aruba_aoscx" || strings.HasSuffix(prompt, "#")) {
 		if err := conversation.send(driver.pagingCommand); err != nil {
 			return nil, observed, backupReadProblem(err)
 		}
@@ -235,12 +259,17 @@ func collectConfigBackup(ctx context.Context, job configBackupJob) ([]byte, stri
 	if err := conversation.send(driver.configCommand); err != nil {
 		return nil, observed, backupReadProblem(err)
 	}
-	output, finalPrompt, _, err := conversation.readUntil(ctx, nextPrompt, false, maxConfigBackupBytes+64*1024, true)
+	output, finalPrompt, _, err := conversation.readUntilOptions(ctx, backupReadOptions{
+		expectedPrompt: nextPrompt, limit: maxConfigBackupBytes + 64*1024, advancePages: true, aosSwitch: aosSwitch,
+	})
 	if err != nil {
 		return nil, observed, backupReadProblemAt(err, "config")
 	}
 	if !utf8.ValidString(output) || strings.ContainsRune(output, 0) {
 		return nil, observed, backupProblem("invalid_output", "Switch returned invalid configuration text")
+	}
+	if aosSwitch {
+		output = normalizeAOSSTerminal(output)
 	}
 	content := stripBackupShell(output, driver.configCommand, finalPrompt)
 	if len(content) > maxConfigBackupBytes {
@@ -270,6 +299,8 @@ func backupReadProblem(err error) *backupCollectionError {
 		return backupProblem("output_too_large", "Switch configuration exceeds the backup size limit")
 	case errors.Is(err, errBackupPagination):
 		return backupProblem("pager_stalled", "Switch pagination could not be completed")
+	case errors.Is(err, errBackupConfirmation):
+		return backupProblem("config_confirmation_required", "The switch requires confirmation before showing sensitive configuration")
 	case errors.Is(err, context.DeadlineExceeded):
 		return backupProblem("prompt_timeout", "Timed out waiting for the switch CLI prompt")
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
@@ -309,6 +340,7 @@ type backupConversation struct {
 	input  io.Writer
 	chunks chan backupReadChunk
 	done   chan struct{}
+	enter  string
 }
 
 func newBackupConversation(output io.Reader, input io.Writer) *backupConversation {
@@ -341,14 +373,18 @@ func newBackupConversation(output io.Reader, input io.Writer) *backupConversatio
 func (conversation *backupConversation) close() { close(conversation.done) }
 
 func (conversation *backupConversation) send(command string) error {
-	// A PTY interprets CR as Enter. Sending CRLF can execute an additional
-	// empty command on switch CLIs, leaving a stale prompt for the next read.
-	_, err := io.WriteString(conversation.input, command+"\r")
+	// Send a single Enter. CRLF can execute an extra empty command and
+	// leave a stale prompt for the next read.
+	enter := conversation.enter
+	if enter == "" {
+		enter = "\r"
+	}
+	_, err := io.WriteString(conversation.input, command+enter)
 	return err
 }
 
-func (conversation *backupConversation) readUntilLogin(ctx context.Context, allowAOSSBanner bool) (string, string, bool, error) {
-	return conversation.readUntilOptions(ctx, "", false, 64*1024, false, allowAOSSBanner)
+func (conversation *backupConversation) readUntilLogin(ctx context.Context, aosSwitch bool) (string, string, bool, error) {
+	return conversation.readUntilOptions(ctx, backupReadOptions{limit: 64 * 1024, aosSwitch: aosSwitch, login: true})
 }
 
 // readUntil only accepts a prompt at the end of a line. The capture stage is
@@ -357,11 +393,46 @@ func (conversation *backupConversation) readUntilLogin(ctx context.Context, allo
 // (or when that command is unavailable to an operator account). In that case,
 // only a documented Space continuation is sent, with a strict page bound.
 func (conversation *backupConversation) readUntil(ctx context.Context, expectedPrompt string, passwordAllowed bool, limit int, advancePages bool) (string, string, bool, error) {
-	return conversation.readUntilOptions(ctx, expectedPrompt, passwordAllowed, limit, advancePages, false)
+	return conversation.readUntilOptions(ctx, backupReadOptions{
+		expectedPrompt: expectedPrompt, passwordAllowed: passwordAllowed, limit: limit, advancePages: advancePages,
+	})
 }
 
-func (conversation *backupConversation) readUntilOptions(ctx context.Context, expectedPrompt string, passwordAllowed bool, limit int, advancePages bool, allowAOSSBanner bool) (string, string, bool, error) {
+type backupReadOptions struct {
+	expectedPrompt  string
+	passwordAllowed bool
+	limit           int
+	advancePages    bool
+	aosSwitch       bool
+	login           bool
+}
+
+func backupTerminalLineStart(tail string, aosSwitch bool) int {
+	start := strings.LastIndexAny(tail, "\r\n") + 1
+	if aosSwitch && strings.ContainsRune(tail, '\x1b') {
+		matches := backupAOSSLineBreak.FindAllStringIndex(tail[start:], -1)
+		if len(matches) > 0 {
+			start += matches[len(matches)-1][1]
+		}
+	}
+	return start
+}
+
+func normalizeAOSSTerminal(output string) string {
+	output = backupAOSSLineBreak.ReplaceAllString(output, "\n")
+	return backupAOSSKeypadModes.Replace(output)
+}
+
+func (conversation *backupConversation) readUntilOptions(ctx context.Context, options backupReadOptions) (string, string, bool, error) {
 	var content strings.Builder
+	var promptTimer *time.Timer
+	var promptReady <-chan time.Time
+	var pendingPrompt string
+	defer func() {
+		if promptTimer != nil {
+			promptTimer.Stop()
+		}
+	}()
 	lastPagerOffset := -1
 	pagerAdvances := 0
 	bannerContinued := false
@@ -372,7 +443,16 @@ func (conversation *backupConversation) readUntilOptions(ctx context.Context, ex
 				return "", "", false, errBackupPagination
 			}
 			return "", "", false, ctx.Err()
+		case <-promptReady:
+			if err := ctx.Err(); err != nil {
+				return "", "", false, err
+			}
+			return content.String(), pendingPrompt, false, nil
 		case chunk, ok := <-conversation.chunks:
+			if promptReady != nil {
+				promptTimer.Stop()
+				promptReady = nil
+			}
 			if !ok {
 				if pagerAdvances > 0 {
 					return "", "", false, errBackupPagination
@@ -391,7 +471,7 @@ func (conversation *backupConversation) readUntilOptions(ctx context.Context, ex
 				}
 				return "", "", false, chunk.err
 			}
-			if content.Len()+len(chunk.bytes) > limit {
+			if content.Len()+len(chunk.bytes) > options.limit {
 				return "", "", false, errBackupOutputLimit
 			}
 			content.Write(chunk.bytes)
@@ -399,13 +479,23 @@ func (conversation *backupConversation) readUntilOptions(ctx context.Context, ex
 			if len(tail) > 2048 {
 				tail = tail[len(tail)-2048:]
 			}
-			lineStart := strings.LastIndexAny(tail, "\r\n") + 1
-			lastLine := backupANSIPattern.ReplaceAllString(tail[lineStart:], "")
-			lastLine = strings.TrimSpace(lastLine)
+			lineStart := backupTerminalLineStart(tail, options.aosSwitch)
+			lastLine := tail[lineStart:]
+			if options.aosSwitch {
+				lastLine = backupAOSSKeypadModes.Replace(lastLine)
+			}
+			lastLine = strings.TrimSpace(backupANSIPattern.ReplaceAllString(lastLine, ""))
+			interaction := lastLine
+			if options.aosSwitch && (options.login || options.advancePages) && interaction == "" {
+				// AOS-S can finish drawing a login or confirmation line before pausing.
+				joined := normalizeAOSSTerminal(tail)
+				beforeNewline := strings.TrimRight(backupANSIPattern.ReplaceAllString(joined, ""), " \t\r\n")
+				interaction = strings.TrimSpace(beforeNewline[strings.LastIndexAny(beforeNewline, "\r\n")+1:])
+			}
 			if backupPagerLinePattern.MatchString(lastLine) {
 				pagerOffset := content.Len() - len(tail) + lineStart
 				if pagerOffset != lastPagerOffset {
-					if !advancePages || pagerAdvances >= maxBackupPagerAdvances {
+					if !options.advancePages || pagerAdvances >= maxBackupPagerAdvances {
 						return "", "", false, errBackupPagination
 					}
 					if _, err := io.WriteString(conversation.input, " "); err != nil {
@@ -416,23 +506,39 @@ func (conversation *backupConversation) readUntilOptions(ctx context.Context, ex
 				}
 				continue
 			}
-			if passwordAllowed && strings.EqualFold(lastLine, "Password:") {
+			if options.passwordAllowed && strings.EqualFold(lastLine, "Password:") {
 				return content.String(), "", true, nil
 			}
-			if backupPromptPattern.MatchString(lastLine) && (expectedPrompt == "" || lastLine == expectedPrompt) {
+			if options.aosSwitch && options.login {
+				lastLine = interaction
+			}
+			if backupPromptPattern.MatchString(lastLine) && (options.expectedPrompt == "" || lastLine == options.expectedPrompt) {
+				if options.aosSwitch && options.login && !bannerContinued {
+					pendingPrompt = lastLine
+					if promptTimer == nil {
+						promptTimer = time.NewTimer(aossLoginPromptSettle)
+					} else {
+						promptTimer.Reset(aossLoginPromptSettle)
+					}
+					promptReady = promptTimer.C
+					continue
+				}
 				return content.String(), lastLine, false, nil
 			}
-			// AOS-S can pause after its SSH login banner until a key is pressed.
-			// Only the exact documented prompt, only at login, and only once is
-			// answered. Never respond to arbitrary terminal text.
-			bannerLine := lastLine
-			if bannerLine == "" {
-				// Some firmware terminates the banner line before pausing.
-				beforeNewline := strings.TrimRight(tail, "\r\n")
-				bannerLine = strings.TrimSpace(backupANSIPattern.ReplaceAllString(beforeNewline[strings.LastIndexAny(beforeNewline, "\r\n")+1:], ""))
+			if !options.aosSwitch || (!options.login && !options.advancePages) {
+				continue
 			}
-			if allowAOSSBanner && !bannerContinued && strings.EqualFold(strings.TrimSuffix(bannerLine, "."), "Press any key to continue") {
-				if _, err := io.WriteString(conversation.input, "\r"); err != nil {
+			if options.advancePages && strings.EqualFold(interaction, "Do you want to show sensitive information (y/n)?") {
+				start := content.String()[:min(content.Len(), 4096)]
+				start = normalizeAOSSTerminal(start)
+				start = backupANSIPattern.ReplaceAllString(backupNewlines.Replace(start), "")
+				if !backupHasConfigHeader(start, "Running configuration:") {
+					return "", "", false, errBackupConfirmation
+				}
+			}
+			// Only answer the exact documented login interstitial, once.
+			if options.login && !bannerContinued && strings.EqualFold(strings.TrimSuffix(interaction, "."), "Press any key to continue") {
+				if err := conversation.send(""); err != nil {
 					return "", "", false, err
 				}
 				bannerContinued = true
@@ -446,8 +552,7 @@ func (conversation *backupConversation) readUntilOptions(ctx context.Context, ex
 
 func stripBackupShell(output, command, prompt string) string {
 	clean := backupANSIPattern.ReplaceAllString(output, "")
-	clean = strings.ReplaceAll(clean, "\r\n", "\n")
-	clean = strings.ReplaceAll(clean, "\r", "\n")
+	clean = backupNewlines.Replace(clean)
 	lines := strings.Split(clean, "\n")
 	// Pager prompts are display controls, never part of the configuration.
 	// AOS-S uses "-- MORE --" while AOS-CX appends instructions after it.

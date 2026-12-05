@@ -113,8 +113,9 @@ function failureStage(code) {
   if (["auth_failed", "ssh_auth_failed"].includes(code)) return "SSH sign-in";
   if (code === "login_prompt_timeout") return "switch CLI login";
   if (["privilege_required", "insufficient_privilege", "privilege_prompt_timeout"].includes(code)) return "CLI privileges";
-  if (["command_failed", "command_rejected", "config_header_missing"].includes(code)) return "running-config command";
-  if (["pager_stalled", "paging_prompt_timeout", "config_prompt_timeout", "prompt_timeout", "connection_closed", "incomplete_output", "invalid_output", "output_too_large"].includes(code)) return "configuration read";
+  if (["command_failed", "command_rejected", "config_confirmation_required", "config_header_missing"].includes(code)) return "running-config command";
+  if (code === "paging_prompt_timeout") return "paging setup";
+  if (["pager_stalled", "config_prompt_timeout", "prompt_timeout", "connection_closed", "incomplete_output", "invalid_output", "output_too_large"].includes(code)) return "configuration read";
   if (["connection_failed", "ssh_connect_failed", "timeout"].includes(code)) return "SSH connection";
   if (["scope_denied", "out_of_scope", "policy_unavailable"].includes(code)) return "agent network scope";
   return "backup capture";
@@ -198,7 +199,16 @@ function renderSelected({ backup, device, agents, sites, esc, svg, dateAgo }) {
   const unsupportedNotice = unsupportedAdapter ? `<div class="backup-notice backup-notice--key"><span>${svg("info", 19)}</span><div><strong>Adapter not available in this release</strong><p>This target uses ${esc(target.driver)}. Select a supported switch OS in Settings, or wait for a compatible agent release.</p></div></div>` : "";
   const candidate = target.candidateHostKeySha256;
   const keyNotice = candidate && candidate !== target.hostKeySha256 ? `<div class="backup-notice backup-notice--key"><span>${svg("lock", 21)}</span><div><strong>${target.hostKeySha256 ? "SSH host key changed" : "Verify this switch's SSH identity"}</strong><p>${target.hostKeySha256 ? "Collection stopped because this fingerprint differs from the one you approved. Investigate the change before approving the replacement." : "Compare the SHA-256 fingerprint with the switch or a trusted record. The agent has not sent credentials yet."}</p>${target.hostKeySha256 ? `<small>Previously trusted: ${esc(target.hostKeySha256)}</small>` : ""}<code>${esc(candidate)}</code></div><button class="btn small primary" data-action="backup-approve-key" data-id="${esc(target.id)}">${target.hostKeySha256 ? "Trust replacement" : "Approve key"}</button></div>` : "";
-  const error = target.lastErrorMessage && target.status === "failed" ? `<div class="backup-notice backup-notice--error"><span>${svg("info", 19)}</span><div><strong>Backup failed during ${esc(failureStage(target.lastErrorCode))}</strong><p>${esc(target.lastErrorMessage)}</p>${target.lastAttemptAt ? `<small>Attempted ${esc(new Date(target.lastAttemptAt).toLocaleString())}</small>` : ""}</div></div>` : "";
+  const aosPagingTimeout = target.driver === "aruba_aoss" && target.lastErrorCode === "paging_prompt_timeout";
+  const pagingFixVersion = "0.6.3";
+  const needsPagingFix = aosPagingTimeout && agent?.version && !agentAtLeast(agent, pagingFixVersion);
+  let errorMessage = target.lastErrorMessage;
+  if (needsPagingFix) {
+    errorMessage = `The agent reached the switch CLI, but the optional paging command timed out. Update the site agent to v${pagingFixVersion} or later, then retry.`;
+  } else if (aosPagingTimeout && agentAtLeast(agent, pagingFixVersion)) {
+    errorMessage = "This attempt timed out during paging setup. Retry with the updated site agent to see the new result.";
+  }
+  const error = errorMessage && target.status === "failed" ? `<div class="backup-notice backup-notice--error"><span>${svg("info", 19)}</span><div><strong>Backup failed during ${esc(failureStage(target.lastErrorCode))}</strong><p>${esc(errorMessage)}</p>${target.lastAttemptAt ? `<small>Attempted ${esc(new Date(target.lastAttemptAt).toLocaleString())}</small>` : ""}</div>${needsPagingFix ? `<button type="button" class="btn small quiet" data-page="agents">Open Agents</button>` : ""}</div>` : "";
   const snapshots = backup.snapshots?.[target.id] || [];
   const selected = snapshots.find((snapshot) => snapshot.id === backup.selectedSnapshotId) || snapshots[0];
   const preview = selected ? backup.previews?.[selected.id] : null;

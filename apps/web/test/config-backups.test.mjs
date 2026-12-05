@@ -48,6 +48,22 @@ test('AOS-CX needs the newer agent and backup failures identify the capture stag
   assert.doesNotMatch(failed, /Update this site agent to v0\.6\.1/);
 });
 
+test('saved AOS-S paging errors offer an agent update only until the site agent is updated', () => {
+  const backup = { targets: [{ id: 'target-aoss', agentId: 'agent-east', siteId: 'east',
+    ip: '10.1.2.4', driver: 'aruba_aoss', enabled: true, status: 'failed',
+    lastErrorCode: 'paging_prompt_timeout', lastErrorMessage: 'The switch did not return a CLI prompt.' }],
+    selectedKey: 'agent-east:10.1.2.4', tab: 'devices', filter: 'all' };
+  const render = (version) => renderConfigBackups({ backup, agents: [{ ...agents[0], version }],
+    sites, siteId: 'east', esc, svg, dateAgo: () => '1 day ago', pageHeader });
+  const oldAgent = render('0.6.2');
+  assert.match(oldAgent, /Backup failed during paging setup/);
+  assert.match(oldAgent, /Update the site agent to v0\.6\.3 or later/);
+  assert.match(oldAgent, /data-page="agents">Open Agents/);
+  const updatedAgent = render('0.6.3');
+  assert.match(updatedAgent, /Retry with the updated site agent/);
+  assert.doesNotMatch(updatedAgent, /data-page="agents">Open Agents/);
+});
+
 test('backup device list joins observed switches and configured targets by agent and IP', () => {
   const result = backupDevices({
     switches: [{ agentId: 'agent-east', siteId: 'east', ip: '10.1.2.4', systemName: 'CORE-1' }],
