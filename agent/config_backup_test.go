@@ -545,13 +545,49 @@ func TestBackupConversationHandlesSplitPagerAndTerminalErase(t *testing.T) {
 
 const comwareTestPrompt = "<LAB-COMWARE>"
 const comwareTestVersion = " version 7.1.070, Release 3507P10"
+const comwareTestFramedPrompt = "\x00" + comwareTestPrompt + "\a\r\n"
+
+func TestBackupConversationRecognizesComwareLoginPrompt(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		chunks []string
+		prompt string
+		code   string
+	}{
+		{"combined terminal output", []string{"Authorized administrators only\r\n" + comwareTestFramedPrompt}, comwareTestPrompt, ""},
+		{"split terminal output", []string{"Authorized administrators only\r\n\x00<LAB-", "COMWARE>", "\a\r", "\n"}, comwareTestPrompt, ""},
+		{"legal confirmation", []string{"Authorized administrators only\r\nPress Y or ENTER to continue, N to exit.\r\n"}, "", "login_confirmation_required"},
+		{"unknown menu after earlier prompt", []string{comwareTestFramedPrompt, "Choose an option [Y/N]:"}, "", "login_prompt_timeout"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var input bytes.Buffer
+			conversation := backupConversation{input: &input, chunks: make(chan backupReadChunk, len(test.chunks))}
+			for _, chunk := range test.chunks {
+				conversation.chunks <- backupReadChunk{bytes: []byte(chunk)}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			_, prompt, _, err := conversation.readUntilLogin(ctx, false, true)
+			code := ""
+			if err != nil {
+				code = backupReadProblemAt(err, "login").code
+			}
+			if prompt != test.prompt || code != test.code {
+				t.Fatalf("got prompt %q and code %q, want prompt %q and code %q", prompt, code, test.prompt, test.code)
+			}
+			if input.Len() != 0 {
+				t.Fatalf("agent sent input while waiting for a login prompt: %q", input.String())
+			}
+		})
+	}
+}
 
 func startComwareBackupTestSwitch(t *testing.T, sendConfiguration func(io.Writer, *bufio.Reader) error) (configBackupJob, <-chan error) {
 	t.Helper()
 	finished := make(chan error, 1)
 	port, fingerprint, _, _ := startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{
 		shell: func(stream ssh.Channel) {
-			if _, err := io.WriteString(stream, "Comware switch\r\nAuthorized administrators only\r\n"+comwareTestPrompt); err != nil {
+			if _, err := io.WriteString(stream, "Comware switch\r\nAuthorized administrators only\r\n"+comwareTestFramedPrompt); err != nil {
 				finished <- err
 				return
 			}
@@ -617,7 +653,7 @@ func TestConfigBackupCollectsPagedComware7Configuration(t *testing.T) {
 				return err
 			}
 		}
-		_, err := io.WriteString(output, comwareTestPrompt)
+		_, err := io.WriteString(output, comwareTestFramedPrompt)
 		return err
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -647,7 +683,8 @@ func TestConfigBackupRejectsIncompleteOrWrongComwareConfiguration(t *testing.T) 
 		{"missing configuration end", prefix + body + comwareTestPrompt, "incomplete_output"},
 		{"missing configuration body", prefix + "return\r\n" + comwareTestPrompt, "incomplete_output"},
 		{"wrong OS version", "#\r\n version 5.20, Release 2220P02\r\n#\r\n" + body + "return\r\n" + comwareTestPrompt, "config_header_missing"},
-		{"wrong final prompt", prefix + body + "return\r\n<OTHER-SWITCH>", "connection_closed"},
+		{"wrong decorated final prompt", prefix + body + "return\r\n\x00<OTHER-SWITCH>\a\r\n", "connection_closed"},
+		{"terminal control in configuration", prefix + body + " description LAB\aNETWORK\r\nreturn\r\n" + comwareTestFramedPrompt, "invalid_output"},
 		{"command rejection", "                             ^\r\n% Unrecognized command found at '^' position.\r\n" + comwareTestPrompt, "command_rejected"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -171,6 +171,28 @@ test('an AOS-S confirmation prompt reports a fixed diagnostic without saving a c
   assert.equal(current.snapshotCount, 0);
 });
 
+test('Comware interactive login confirmation reports a fixed diagnostic', async () => {
+  const { app, db, browserHeaders } = await privateFixture();
+  db.prepare('UPDATE agents SET version = ? WHERE id = ?').run('v0.6.5', 'agent-one');
+  const { targetId } = await configure(app, browserHeaders, 'hpe_comware7');
+  const fingerprint = 'SHA256:' + Buffer.alloc(32, 8).toString('base64').replace(/=+$/, '');
+  db.prepare('UPDATE config_backup_targets SET host_key_sha256 = ? WHERE id = ?').run(fingerprint, targetId);
+  const headers = { authorization: 'Bearer token-one' };
+  const jobsUrl = '/api/agents/agent-one/config-backup/jobs';
+  const jobs = await app.inject({ method: 'GET', url: jobsUrl, headers });
+  assert.equal(jobs.statusCode, 200, jobs.body);
+  const [job] = jobs.json().jobs;
+  const failed = await app.inject({ method: 'POST', url: `${jobsUrl}/${job.id}/result`, headers,
+    payload: { status: 'failed', errorCode: 'login_confirmation_required', errorMessage: 'sensitive banner text' } });
+  assert.equal(failed.statusCode, 200, failed.body);
+  const current = (await app.inject({ method: 'GET', url: '/api/config-backups',
+    headers: browserHeaders })).json().targets[0];
+  assert.equal(current.lastErrorCode, 'login_confirmation_required');
+  assert.match(current.lastErrorMessage, /interactive confirmation before opening its CLI/);
+  assert.doesNotMatch(current.lastErrorMessage, /sensitive banner text/);
+  assert.equal(current.snapshotCount, 0);
+});
+
 test('bulk setup validates every switch before creating any backup target', async () => {
   const { app, db, browserHeaders } = await privateFixture();
   const { profileId } = await configure(app, browserHeaders);

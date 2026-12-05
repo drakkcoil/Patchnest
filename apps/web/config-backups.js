@@ -132,7 +132,7 @@ function agentAtLeast(agent, required) {
 }
 function failureStage(code) {
   if (["auth_failed", "ssh_auth_failed"].includes(code)) return "SSH sign-in";
-  if (code === "login_prompt_timeout") return "switch CLI login";
+  if (["login_prompt_timeout", "login_confirmation_required"].includes(code)) return "switch CLI login";
   if (["privilege_required", "insufficient_privilege", "privilege_prompt_timeout"].includes(code)) return "CLI privileges";
   if (["command_failed", "command_rejected", "config_confirmation_required", "config_header_missing"].includes(code)) return "running-config command";
   if (code === "paging_prompt_timeout") return "paging setup";
@@ -227,13 +227,18 @@ function renderSelected({ backup, device, agents, sites, esc, svg, dateAgo }) {
   const aosPagingTimeout = target.driver === "aruba_aoss" && target.lastErrorCode === "paging_prompt_timeout";
   const pagingFixVersion = "0.6.3";
   const needsPagingFix = aosPagingTimeout && agent?.version && !agentAtLeast(agent, pagingFixVersion);
+  const comwareLoginFixVersion = "0.6.5";
+  const needsComwareLoginFix = target.driver === "hpe_comware7" && target.lastErrorCode === "login_prompt_timeout" &&
+    !needsUpdate && !agentMissing && !agentAtLeast(agent, comwareLoginFixVersion);
   let errorMessage = target.lastErrorMessage;
   if (needsPagingFix) {
     errorMessage = `The agent reached the switch CLI, but the optional paging command timed out. Update the site agent to v${pagingFixVersion} or later, then retry.`;
   } else if (aosPagingTimeout && agentAtLeast(agent, pagingFixVersion)) {
     errorMessage = "This attempt timed out during paging setup. Retry with the updated site agent to see the new result.";
+  } else if (needsComwareLoginFix) {
+    errorMessage = `The switch did not present a recognizable CLI prompt. Update the site agent to v${comwareLoginFixVersion} or later for improved Comware login compatibility, then retry.`;
   }
-  const error = errorMessage && target.status === "failed" ? `<div class="backup-notice backup-notice--error"><span>${svg("info", 19)}</span><div><strong>Backup failed during ${esc(failureStage(target.lastErrorCode))}</strong><p>${esc(errorMessage)}</p>${target.lastAttemptAt ? `<small>Attempted ${esc(new Date(target.lastAttemptAt).toLocaleString())}</small>` : ""}</div>${needsPagingFix ? `<button type="button" class="btn small quiet" data-page="agents">Open Agents</button>` : ""}</div>` : "";
+  const error = errorMessage && target.status === "failed" ? `<div class="backup-notice backup-notice--error"><span>${svg("info", 19)}</span><div><strong>Backup failed during ${esc(failureStage(target.lastErrorCode))}</strong><p>${esc(errorMessage)}</p>${target.lastAttemptAt ? `<small>Attempted ${esc(new Date(target.lastAttemptAt).toLocaleString())}</small>` : ""}</div>${needsPagingFix || needsComwareLoginFix ? `<button type="button" class="btn small quiet" data-page="agents">Open Agents</button>` : ""}</div>` : "";
   const snapshots = backup.snapshots?.[target.id] || [];
   // History can arrive before the next status response after a successful run.
   const lastSuccess = target.lastSuccessAt || snapshots[0]?.capturedAt;

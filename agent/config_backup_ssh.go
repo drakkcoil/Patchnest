@@ -60,6 +60,7 @@ var (
 	errBackupOutputLimit      = errors.New("backup output exceeded limit")
 	errBackupPagination       = errors.New("backup output is paginated")
 	errBackupConfirmation     = errors.New("switch requires confirmation before showing configuration")
+	errBackupLoginConfirm     = errors.New("switch requires interactive login confirmation")
 	backupPromptPattern       = regexp.MustCompile("^[A-Za-z0-9_@./:()~\\[\\]-]{1,160}[#>]$")
 	backupComwarePrompt       = regexp.MustCompile(`^<[A-Za-z0-9_.-]{1,160}>$`)
 	backupComwareVersion      = regexp.MustCompile(`^version[ \t]+7(?:\.[0-9]+)+[ \t]*,[ \t]*Release[ \t]+[A-Za-z0-9._-]+$`)
@@ -73,8 +74,11 @@ var (
 )
 
 const (
-	maxBackupPagerAdvances = 4096
-	comwarePagerPrompt     = "---- More ----"
+	maxBackupPagerAdvances   = 4096
+	comwarePagerPrompt       = "---- More ----"
+	comwareLoginConfirmation = "Press Y or ENTER to continue, N to exit."
+	// An SSH read can split the Comware prompt from its trailing bell or newline.
+	comwareLoginPromptSettle = 150 * time.Millisecond
 	// AOS-S can print a CLI prompt before drawing the login banner.
 	aossLoginPromptSettle = 500 * time.Millisecond
 )
@@ -314,6 +318,8 @@ func backupReadProblem(err error) *backupCollectionError {
 		return backupProblem("pager_stalled", "Switch pagination could not be completed")
 	case errors.Is(err, errBackupConfirmation):
 		return backupProblem("config_confirmation_required", "The switch requires confirmation before showing sensitive configuration")
+	case errors.Is(err, errBackupLoginConfirm):
+		return backupProblem("login_confirmation_required", "The switch requires interactive confirmation before opening the CLI")
 	case errors.Is(err, context.DeadlineExceeded):
 		return backupProblem("prompt_timeout", "Timed out waiting for the switch CLI prompt")
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
@@ -499,8 +505,13 @@ func (conversation *backupConversation) readUntilOptions(ctx context.Context, op
 			if len(tail) > 2048 {
 				tail = tail[len(tail)-2048:]
 			}
+			tailOffset := content.Len() - len(tail)
+			if options.comware {
+				// A prompt can be terminated by CR/LF in the same SSH read.
+				tail = strings.TrimRight(tail, " \t\r\n")
+			}
 			lineStart := backupTerminalLineStart(tail, options.aosSwitch)
-			lineOffset := content.Len() - len(tail) + lineStart
+			lineOffset := tailOffset + lineStart
 			if options.comware && lineStart == 0 && lineOffset > 0 {
 				// A clipped line cannot establish a new prompt or pager frame.
 				previous := content.String()[lineOffset-1]
@@ -545,19 +556,33 @@ func (conversation *backupConversation) readUntilOptions(ctx context.Context, op
 			promptPattern := backupPromptPattern
 			if options.comware {
 				promptPattern = backupComwarePrompt
+				// Some Comware firmware surrounds its prompt with NULs and a bell.
+				lastLine = strings.TrimSpace(strings.TrimRight(strings.TrimLeft(lastLine, "\x00"), "\a"))
+				if options.login && strings.EqualFold(lastLine, comwareLoginConfirmation) {
+					return "", "", false, errBackupLoginConfirm
+				}
 			}
 			if promptPattern.MatchString(lastLine) && (options.expectedPrompt == "" || lastLine == options.expectedPrompt) {
-				if options.aosSwitch && options.login && !bannerContinued {
+				if options.login && (options.comware || (options.aosSwitch && !bannerContinued)) {
+					settle := aossLoginPromptSettle
+					if options.comware {
+						settle = comwareLoginPromptSettle
+					}
 					pendingPrompt = lastLine
 					if promptTimer == nil {
-						promptTimer = time.NewTimer(aossLoginPromptSettle)
+						promptTimer = time.NewTimer(settle)
 					} else {
-						promptTimer.Reset(aossLoginPromptSettle)
+						promptTimer.Reset(settle)
 					}
 					promptReady = promptTimer.C
 					continue
 				}
 				output := content.String()
+				if options.comware {
+					// Normalize only the verified prompt line. Control bytes elsewhere
+					// remain subject to the existing configuration validation.
+					output = output[:lineOffset] + lastLine
+				}
 				if len(comwarePages) > 0 {
 					output = stripComwarePages(output, comwarePages)
 				}
