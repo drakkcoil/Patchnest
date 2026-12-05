@@ -52,6 +52,151 @@ async function configure(app: FastifyInstance, headers: Record<string, string>, 
   return { profileId: profile.json().id as string, targetId: target.json().id as string };
 }
 
+test('AOS-CX targets wait for a v0.6.1 agent and expose only fixed capture diagnostics', async () => {
+  const { app, db, browserHeaders } = await privateFixture();
+  const { profileId, targetId } = await configure(app, browserHeaders);
+  assert.equal((await app.inject({ method: 'DELETE', url: '/api/config-backups/targets/' + targetId,
+    headers: browserHeaders })).statusCode, 204);
+  db.prepare('UPDATE agents SET version = ? WHERE id = ?').run('0.6.0', 'agent-one');
+  const payload = { agentId: 'agent-one', ip: '10.1.2.5', driver: 'aruba_aoscx', profileId,
+    intervalMinutes: 60 };
+  const tooOld = await app.inject({ method: 'POST', url: '/api/config-backups/targets',
+    headers: browserHeaders, payload });
+  assert.equal(tooOld.statusCode, 409, tooOld.body);
+  assert.match(tooOld.body, /v0\.6\.1/);
+  db.prepare('UPDATE agents SET version = ? WHERE id = ?').run('0.6.1', 'agent-one');
+  const created = await app.inject({ method: 'POST', url: '/api/config-backups/targets',
+    headers: browserHeaders, payload });
+  assert.equal(created.statusCode, 201, created.body);
+  db.prepare('UPDATE agents SET version = ? WHERE id = ?').run('0.6.0', 'agent-one');
+  const jobUrl = '/api/agents/agent-one/config-backup/jobs?limit=1';
+  const agentHeaders = { authorization: 'Bearer token-one' };
+  const held = await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders });
+  assert.deepEqual(held.json().jobs, []);
+  db.prepare('UPDATE agents SET version = ? WHERE id = ?').run('0.6.1', 'agent-one');
+  const job = (await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs[0];
+  assert.equal(job.driver, 'aruba_aoscx');
+  assert.equal(job.password, undefined);
+  const failed = await app.inject({ method: 'POST',
+    url: `/api/agents/agent-one/config-backup/jobs/${job.id}/result`, headers: agentHeaders,
+    payload: { status: 'failed', errorCode: 'prompt_timeout',
+      errorMessage: 'secret running-config output that must never reach the UI' } });
+  assert.equal(failed.statusCode, 200, failed.body);
+  const current = (await app.inject({ method: 'GET', url: '/api/config-backups',
+    headers: browserHeaders })).json().targets[0];
+  assert.equal(current.lastErrorCode, 'prompt_timeout');
+  assert.match(current.lastErrorMessage, /CLI prompt/);
+  assert.doesNotMatch(current.lastErrorMessage, /secret running-config/);
+});
+
+test('bulk setup validates every switch before creating any backup target', async () => {
+  const { app, db, browserHeaders } = await privateFixture();
+  const { profileId } = await configure(app, browserHeaders);
+  db.prepare('UPDATE agents SET version = ? WHERE id = ?').run('0.6.1', 'agent-one');
+  const route = '/api/config-backups/targets/bulk';
+  const base = { agentId: 'agent-one', profileId, intervalMinutes: 360 };
+  const created = await app.inject({ method: 'POST', url: route, headers: browserHeaders,
+    payload: { ...base, targets: [
+      { ip: '10.1.2.5', driver: 'aruba_aoss' },
+      { ip: '10.1.2.6', driver: 'aruba_aoscx' },
+    ] } });
+  assert.equal(created.statusCode, 201, created.body);
+  assert.deepEqual(created.json().created.map((item: { ip: string }) => item.ip),
+    ['10.1.2.5', '10.1.2.6']);
+  assert.ok(created.json().created.every((item: { nextDueAt: string }) => item.nextDueAt));
+  const duplicate = await app.inject({ method: 'POST', url: route, headers: browserHeaders,
+    payload: { ...base, targets: [
+      { ip: '10.1.2.7', driver: 'aruba_aoss' },
+      { ip: '10.1.2.4', driver: 'aruba_aoss' },
+    ] } });
+  assert.equal(duplicate.statusCode, 409, duplicate.body);
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM config_backup_targets WHERE ip = ?')
+    .get('10.1.2.7') as { n: number }).n, 0);
+  const outOfScope = await app.inject({ method: 'POST', url: route, headers: browserHeaders,
+    payload: { ...base, targets: [
+      { ip: '10.1.2.8', driver: 'aruba_aoss' },
+      { ip: '10.2.2.9', driver: 'aruba_aoss' },
+    ] } });
+  assert.equal(outOfScope.statusCode, 400, outOfScope.body);
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM config_backup_targets WHERE ip = ?')
+    .get('10.1.2.8') as { n: number }).n, 0);
+  db.prepare('UPDATE agents SET version = ? WHERE id = ?').run('0.6.0', 'agent-one');
+  const oldAgent = await app.inject({ method: 'POST', url: route, headers: browserHeaders,
+    payload: { ...base, targets: [{ ip: '10.1.2.8', driver: 'aruba_aoscx' }] } });
+  assert.equal(oldAgent.statusCode, 409, oldAgent.body);
+  const at = new Date().toISOString();
+  db.prepare('INSERT INTO sites (id,tenant_id,name,created_at,updated_at) VALUES (?,?,?,?,?)')
+    .run('site-two', DEFAULT_TENANT_ID, 'Site Two', at, at);
+  addAgent(db, 'agent-two', 'token-two', DEFAULT_TENANT_ID, 'site-two', '10.1.2.0/24');
+  db.prepare('UPDATE agents SET version = ? WHERE id = ?').run('0.6.1', 'agent-two');
+  const crossSite = await app.inject({ method: 'POST', url: route, headers: browserHeaders,
+    payload: { ...base, agentId: 'agent-two',
+      targets: [{ ip: '10.1.2.8', driver: 'aruba_aoss' }] } });
+  assert.equal(crossSite.statusCode, 400, crossSite.body);
+  const noOwner = await app.inject({ method: 'POST', url: route,
+    headers: { authorization: 'Bearer test-admin' },
+    payload: { ...base, targets: [{ ip: '10.1.2.8', driver: 'aruba_aoss' }] } });
+  assert.equal(noOwner.statusCode, 401, noOwner.body);
+});
+
+test('bulk SSH approval matches every first-seen fingerprint and rolls back stale or changed keys', async () => {
+  const { app, db, browserHeaders } = await privateFixture();
+  const { profileId, targetId } = await configure(app, browserHeaders);
+  db.prepare('UPDATE agents SET version = ? WHERE id = ?').run('0.6.1', 'agent-one');
+  const created = await app.inject({ method: 'POST', url: '/api/config-backups/targets/bulk',
+    headers: browserHeaders, payload: { agentId: 'agent-one', profileId,
+      targets: [{ ip: '10.1.2.5', driver: 'aruba_aoss' },
+        { ip: '10.1.2.6', driver: 'aruba_aoss' }] } });
+  assert.equal(created.statusCode, 201, created.body);
+  const [second, changed] = created.json().created as Array<{ id: string }>;
+  const fingerprint = (value: number) => 'SHA256:' + Buffer.alloc(32, value)
+    .toString('base64').replace(/=+$/, '');
+  const firstKey = fingerprint(1), secondKey = fingerprint(2), changedKey = fingerprint(3);
+  for (const [id, key] of [[targetId, firstKey], [second.id, secondKey], [changed.id, changedKey]]) {
+    db.prepare("UPDATE config_backup_targets SET status = 'pending_host_key',candidate_host_key_sha256 = ?,last_error_code = 'host_key_untrusted' WHERE id = ?")
+      .run(key, id);
+  }
+  const route = '/api/config-backups/host-keys/approve';
+  const stale = await app.inject({ method: 'POST', url: route, headers: browserHeaders,
+    payload: { keys: [{ targetId, fingerprint: firstKey },
+      { targetId: second.id, fingerprint: fingerprint(9) }] } });
+  assert.equal(stale.statusCode, 409, stale.body);
+  assert.equal((db.prepare('SELECT host_key_sha256 FROM config_backup_targets WHERE id = ?')
+    .get(targetId) as { host_key_sha256: string }).host_key_sha256, '');
+  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM config_backup_audit WHERE action = 'host_key_approved'")
+    .get() as { n: number }).n, 0);
+  db.prepare("UPDATE config_backup_targets SET host_key_sha256 = ?,last_error_code = 'host_key_changed' WHERE id = ?")
+    .run(fingerprint(8), changed.id);
+  const replacement = await app.inject({ method: 'POST', url: route, headers: browserHeaders,
+    payload: { keys: [{ targetId, fingerprint: firstKey },
+      { targetId: changed.id, fingerprint: changedKey }] } });
+  assert.equal(replacement.statusCode, 409, replacement.body);
+  assert.equal((db.prepare('SELECT host_key_sha256 FROM config_backup_targets WHERE id = ?')
+    .get(targetId) as { host_key_sha256: string }).host_key_sha256, '');
+  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM config_backup_audit WHERE action = 'host_key_approved'")
+    .get() as { n: number }).n, 0);
+  db.prepare("UPDATE config_backup_targets SET host_key_sha256 = '' WHERE id = ?").run(changed.id);
+  const clearedPin = await app.inject({ method: 'POST', url: route, headers: browserHeaders,
+    payload: { keys: [{ targetId, fingerprint: firstKey },
+      { targetId: changed.id, fingerprint: changedKey }] } });
+  assert.equal(clearedPin.statusCode, 409, clearedPin.body);
+  assert.equal((db.prepare('SELECT host_key_sha256 FROM config_backup_targets WHERE id = ?')
+    .get(targetId) as { host_key_sha256: string }).host_key_sha256, '');
+  const valid = await app.inject({ method: 'POST', url: route, headers: browserHeaders,
+    payload: { keys: [{ targetId, fingerprint: firstKey },
+      { targetId: second.id, fingerprint: secondKey }] } });
+  assert.equal(valid.statusCode, 200, valid.body);
+  assert.equal(valid.json().approved.length, 2);
+  assert.ok(valid.json().approved.every((item: { status: string; nextDueAt: string }) =>
+    item.status === 'not_started' && item.nextDueAt));
+  assert.equal((db.prepare("SELECT COUNT(*) AS n FROM config_backup_audit WHERE action = 'host_key_approved'")
+    .get() as { n: number }).n, 2);
+  const noOwner = await app.inject({ method: 'POST', url: route,
+    headers: { authorization: 'Bearer test-admin' },
+    payload: { keys: [{ targetId: changed.id, fingerprint: changedKey }] } });
+  assert.equal(noOwner.statusCode, 401, noOwner.body);
+});
+
 test('untrusted SSH host is probed without secrets, then approved before encrypted backup upload', async () => {
   const { app, db, browserHeaders } = await privateFixture();
   const { targetId } = await configure(app, browserHeaders);
@@ -148,6 +293,55 @@ test('untrusted SSH host is probed without secrets, then approved before encrypt
   assert.equal((await app.inject({ method: 'GET',
     url: '/api/config-backups/snapshots/' + snapshots[0].id + '/raw',
     headers: browserHeaders })).body, raw);
+});
+
+test('Aruba SNMPv3 and AAA keys are absent from previews and diffs but preserved in audited raw downloads', async () => {
+  const { app, db, browserHeaders } = await privateFixture();
+  const { targetId } = await configure(app, browserHeaders);
+  const agentHeaders = { authorization: 'Bearer token-one' };
+  const jobUrl = '/api/agents/agent-one/config-backup/jobs?limit=1';
+  const resultUrl = '/api/agents/agent-one/config-backup/jobs/';
+  const fingerprint = 'SHA256:' + Buffer.alloc(32, 5).toString('base64').replace(/=+$/, '');
+  const probe = (await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs[0];
+  await app.inject({ method: 'POST', url: resultUrl + probe.id + '/result', headers: agentHeaders,
+    payload: { status: 'failed', errorCode: 'host_key_untrusted', observedHostKeySha256: fingerprint } });
+  assert.equal((await app.inject({ method: 'PATCH', url: '/api/config-backups/targets/' + targetId,
+    headers: browserHeaders, payload: { hostKeySha256: fingerprint } })).statusCode, 200);
+  const first = (await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs[0];
+  const original = 'hostname sw1\nsnmpv3 group operatorauth user sbfoods sec-model ver3\n' +
+    'snmpv3 user sbfoods auth sha auth-one priv aes priv-one\n' +
+    'radius-server key plaintext radius-one\ntacacs-server key ciphertext tacacs-one\n' +
+    'interface 1/1/1\n description original\n';
+  assert.equal((await app.inject({ method: 'POST', url: resultUrl + first.id + '/result',
+    headers: agentHeaders, payload: { status: 'success', observedHostKeySha256: fingerprint,
+      contentBase64: Buffer.from(original).toString('base64') } })).statusCode, 200);
+  db.prepare('UPDATE config_backup_snapshots SET captured_at = ? WHERE job_id = ?')
+    .run('2026-01-01T00:00:00.000Z', first.id);
+  await app.inject({ method: 'POST', url: '/api/config-backups/targets/' + targetId + '/run',
+    headers: browserHeaders });
+  const second = (await app.inject({ method: 'GET', url: jobUrl, headers: agentHeaders })).json().jobs[0];
+  const changed = original.replace('auth-one', 'auth-two').replace('priv-one', 'priv-two')
+    .replace('radius-one', 'radius-two').replace('tacacs-one', 'tacacs-two')
+    .replace('description original', 'description updated');
+  assert.equal((await app.inject({ method: 'POST', url: resultUrl + second.id + '/result',
+    headers: agentHeaders, payload: { status: 'success', observedHostKeySha256: fingerprint,
+      contentBase64: Buffer.from(changed).toString('base64') } })).statusCode, 200);
+  const snapshotId = (db.prepare('SELECT id FROM config_backup_snapshots WHERE job_id = ?')
+    .get(second.id) as { id: string }).id;
+  const preview = await app.inject({ method: 'GET',
+    url: '/api/config-backups/snapshots/' + snapshotId, headers: browserHeaders });
+  assert.equal(preview.statusCode, 200);
+  for (const secret of ['auth-one', 'auth-two', 'priv-one', 'priv-two', 'radius-one',
+    'radius-two', 'tacacs-one', 'tacacs-two']) assert.equal(preview.body.includes(secret), false);
+  assert.match(preview.json().redactedContent, /snmpv3 group operatorauth/);
+  assert.match(preview.json().diff, /description updated/);
+  const raw = await app.inject({ method: 'GET',
+    url: '/api/config-backups/snapshots/' + snapshotId + '/raw', headers: browserHeaders });
+  assert.equal(raw.body, changed);
+  const audit = (await app.inject({ method: 'GET', url: '/api/config-backups/audit',
+    headers: browserHeaders })).json().items;
+  assert.ok(audit.some((entry: { action: string; targetId: string }) =>
+    entry.action === 'snapshot_raw_downloaded' && entry.targetId === targetId));
 });
 
 test('unchanged captures deduplicate, failures preserve last good version, and oversize content is refused', async () => {

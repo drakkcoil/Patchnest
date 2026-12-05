@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"sync/atomic"
@@ -16,7 +17,34 @@ import (
 )
 
 func startBackupTestSwitch(t *testing.T) (int, string, *atomic.Int32, *atomic.Int32) {
+	return startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{})
+}
+
+type backupTestSwitchOptions struct {
+	prompt            string
+	configuration     string
+	pagerMarker       string
+	pagerFirstPage    string
+	pagerSecondPage   string
+	rejectPaging      bool
+	rejectConfig      bool
+	closeDuringConfig bool
+}
+
+func startBackupTestSwitchWithOptions(t *testing.T, options backupTestSwitchOptions) (int, string, *atomic.Int32, *atomic.Int32) {
 	t.Helper()
+	if options.prompt == "" {
+		options.prompt = "SB-CORE-SW1#"
+	}
+	if options.configuration == "" {
+		options.configuration = "Building configuration...\r\nCurrent configuration : 128 bytes\r\nhostname SB-CORE-SW1\r\ninterface GigabitEthernet1/0/1\r\n description Uplink\r\n!"
+	}
+	if options.pagerFirstPage == "" {
+		options.pagerFirstPage = "Running configuration:\r\n; JL075A Configuration Editor;"
+	}
+	if options.pagerSecondPage == "" {
+		options.pagerSecondPage = "hostname SB-CORE-SW1\r\nvlan 1\r\n   name DEFAULT_VLAN"
+	}
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -47,13 +75,13 @@ func startBackupTestSwitch(t *testing.T) (int, string, *atomic.Int32, *atomic.In
 			if err != nil {
 				return
 			}
-			go serveBackupTestSwitch(connection, config, &noPageCommands)
+			go serveBackupTestSwitch(connection, config, &noPageCommands, options)
 		}
 	}()
 	return listener.Addr().(*net.TCPAddr).Port, ssh.FingerprintSHA256(signer.PublicKey()), &authenticationAttempts, &noPageCommands
 }
 
-func serveBackupTestSwitch(connection net.Conn, config *ssh.ServerConfig, noPageCommands *atomic.Int32) {
+func serveBackupTestSwitch(connection net.Conn, config *ssh.ServerConfig, noPageCommands *atomic.Int32, options backupTestSwitchOptions) {
 	defer connection.Close()
 	_, channels, requests, err := ssh.NewServerConn(connection, config)
 	if err != nil {
@@ -81,7 +109,7 @@ func serveBackupTestSwitch(connection net.Conn, config *ssh.ServerConfig, noPage
 					continue
 				}
 				_ = request.Reply(true, nil)
-				_, _ = stream.Write([]byte("SB-CORE-SW1#"))
+				_, _ = stream.Write([]byte(options.prompt))
 				reader := bufio.NewReader(stream)
 				for {
 					line, err := reader.ReadString('\n')
@@ -90,14 +118,35 @@ func serveBackupTestSwitch(connection net.Conn, config *ssh.ServerConfig, noPage
 					}
 					switch strings.TrimSpace(line) {
 					case "terminal length 0":
-						_, _ = stream.Write([]byte("terminal length 0\r\nSB-CORE-SW1#"))
+						_, _ = stream.Write([]byte("terminal length 0\r\n" + options.prompt))
 					case "no page":
 						noPageCommands.Add(1)
-						_, _ = stream.Write([]byte("no page\r\nSB-CORE-SW1#"))
+						if options.rejectPaging {
+							_, _ = stream.Write([]byte("no page\r\n% Invalid input\r\n" + options.prompt))
+						} else {
+							_, _ = stream.Write([]byte("no page\r\n" + options.prompt))
+						}
 					case "show running-config":
-						_, _ = stream.Write([]byte("show running-config\r\nBuilding configuration...\r\nCurrent configuration : 128 bytes\r\nhostname SB-CORE-SW1\r\ninterface GigabitEthernet1/0/1\r\n description Uplink\r\n!\r\nSB-CORE-SW1#"))
+						if options.closeDuringConfig {
+							_, _ = stream.Write([]byte("show running-config\r\nRunning configuration:\r\n"))
+							return
+						}
+						if options.rejectConfig {
+							_, _ = stream.Write([]byte("show running-config\r\n% Invalid input\r\n" + options.prompt))
+							continue
+						}
+						if options.pagerMarker != "" {
+							_, _ = stream.Write([]byte("show running-config\r\n" + options.pagerFirstPage + "\r\n" + options.pagerMarker))
+							continuation, err := reader.ReadByte()
+							if err != nil || continuation != ' ' {
+								return
+							}
+							_, _ = stream.Write([]byte("\r\n" + options.pagerSecondPage + "\r\n" + options.prompt))
+							continue
+						}
+						_, _ = stream.Write([]byte("show running-config\r\n" + options.configuration + "\r\n" + options.prompt))
 					default:
-						_, _ = stream.Write([]byte("% Invalid input\r\nSB-CORE-SW1#"))
+						_, _ = stream.Write([]byte("% Invalid input\r\n" + options.prompt))
 					}
 				}
 			}
@@ -153,7 +202,9 @@ func TestConfigBackupCollectsPinnedCiscoConfiguration(t *testing.T) {
 }
 
 func TestConfigBackupCollectsPinnedArubaAOSSConfiguration(t *testing.T) {
-	port, fingerprint, _, noPageCommands := startBackupTestSwitch(t)
+	port, fingerprint, _, noPageCommands := startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{
+		configuration: "Running configuration:\r\n; JL075A Configuration Editor;\r\nhostname SB-CORE-SW1\r\nvlan 1\r\n   name DEFAULT_VLAN",
+	})
 	job := configBackupJob{TargetIP: "127.0.0.1", Port: port, Driver: "aruba_aoss", Username: "backup", AuthType: "password", Password: "example-password", HostKeySHA256: fingerprint}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -169,6 +220,212 @@ func TestConfigBackupCollectsPinnedArubaAOSSConfiguration(t *testing.T) {
 	}
 }
 
+func TestConfigBackupAdvancesAOSSPagerWhenNoPageIsRejected(t *testing.T) {
+	port, fingerprint, _, noPageCommands := startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{
+		pagerMarker:  "-- MORE --",
+		rejectPaging: true,
+	})
+	job := configBackupJob{TargetIP: "127.0.0.1", Port: port, Driver: "aruba_aoss", Username: "backup", AuthType: "password", Password: "example-password", HostKeySHA256: fingerprint}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	content, _, failure := collectConfigBackup(ctx, job)
+	if failure != nil {
+		t.Fatalf("paged Aruba AOS-S backup failed: %+v", failure)
+	}
+	if noPageCommands.Load() != 1 || !strings.Contains(string(content), "hostname SB-CORE-SW1") || strings.Contains(strings.ToLower(string(content)), "more") {
+		t.Fatalf("AOS-S pager was not handled cleanly: command count=%d content=%q", noPageCommands.Load(), content)
+	}
+}
+
+func TestConfigBackupCollectsAOSCXOperatorConfiguration(t *testing.T) {
+	port, fingerprint, _, noPageCommands := startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{
+		prompt:        "switch>",
+		configuration: "Current configuration:\r\n!Version AOS-CX 10.16.1000\r\nhostname SB-CORE-SW1\r\ninterface 1/1/1\r\n    description Uplink",
+		rejectPaging:  true,
+	})
+	job := configBackupJob{TargetIP: "127.0.0.1", Port: port, Driver: "aruba_aoscx", Username: "backup", AuthType: "password", Password: "example-password", HostKeySHA256: fingerprint}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	content, _, failure := collectConfigBackup(ctx, job)
+	if failure != nil {
+		t.Fatalf("Aruba AOS-CX backup failed: %+v", failure)
+	}
+	if noPageCommands.Load() != 1 || !strings.Contains(string(content), "!Version AOS-CX") {
+		t.Fatalf("AOS-CX operator backup missed configuration: count=%d content=%q", noPageCommands.Load(), content)
+	}
+}
+
+func TestConfigBackupAdvancesAOSCXPagination(t *testing.T) {
+	port, fingerprint, _, _ := startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{
+		prompt:          "switch>",
+		pagerMarker:     "-- MORE --, next page: Space, next line: Enter, quit: q",
+		pagerFirstPage:  "Current configuration:\r\n!Version AOS-CX 10.16.1000",
+		pagerSecondPage: "hostname SB-CORE-SW1\r\ninterface 1/1/1\r\n    description Uplink",
+		rejectPaging:    true,
+	})
+	job := configBackupJob{TargetIP: "127.0.0.1", Port: port, Driver: "aruba_aoscx", Username: "backup", AuthType: "password", Password: "example-password", HostKeySHA256: fingerprint}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	content, _, failure := collectConfigBackup(ctx, job)
+	if failure != nil {
+		t.Fatalf("paged AOS-CX backup failed: %+v", failure)
+	}
+	if !strings.Contains(string(content), "!Version AOS-CX") || !strings.Contains(string(content), "interface 1/1/1") || strings.Contains(string(content), "MORE") {
+		t.Fatalf("AOS-CX pager was not handled cleanly: %q", content)
+	}
+}
+
+func TestBackupConversationHandlesSplitPagerAndTerminalErase(t *testing.T) {
+	output, switchOutput := io.Pipe()
+	switchInput, input := io.Pipe()
+	conversation := newBackupConversation(output, input)
+	defer conversation.close()
+	defer switchOutput.Close()
+	defer switchInput.Close()
+	defer input.Close()
+	result := make(chan error, 1)
+	go func() {
+		if _, err := io.WriteString(switchOutput, "show running-config\r\nCurrent configuration:\r\nhostname SB-CORE-SW1\r\n\x1b[0m-- MO"); err != nil {
+			result <- err
+			return
+		}
+		if _, err := io.WriteString(switchOutput, "RE --, next page: Space, next line: Enter, quit: q"); err != nil {
+			result <- err
+			return
+		}
+		var continuation [1]byte
+		if _, err := io.ReadFull(switchInput, continuation[:]); err != nil {
+			result <- err
+			return
+		}
+		if continuation[0] != ' ' {
+			result <- errors.New("pager continuation was not a space")
+			return
+		}
+		_, err := io.WriteString(switchOutput, "\r\x1b[2Kinterface 1/1/1\r\n    description Uplink\r\nswitch#")
+		result <- err
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	outputText, prompt, _, err := conversation.readUntil(ctx, "switch#", false, 64*1024, true)
+	if err != nil {
+		t.Fatalf("capture failed: %v", err)
+	}
+	if err := <-result; err != nil {
+		t.Fatalf("switch transcript failed: %v", err)
+	}
+	content := stripBackupShell(outputText, "show running-config", prompt)
+	if !strings.Contains(content, "hostname SB-CORE-SW1\n") || !strings.Contains(content, "interface 1/1/1\n") {
+		t.Fatalf("capture lost configuration lines: %q", content)
+	}
+	if strings.Contains(content, "MORE") || strings.Contains(content, "\x1b") {
+		t.Fatalf("pager control leaked into configuration: %q", content)
+	}
+}
+
+func TestConfigBackupRejectsWrongDriverHeader(t *testing.T) {
+	port, fingerprint, _, _ := startBackupTestSwitch(t)
+	job := configBackupJob{TargetIP: "127.0.0.1", Port: port, Driver: "aruba_aoss", Username: "backup", AuthType: "password", Password: "example-password", HostKeySHA256: fingerprint}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _, failure := collectConfigBackup(ctx, job)
+	if failure == nil || failure.code != "incomplete_output" {
+		t.Fatalf("expected incomplete_output for wrong OS driver, got %+v", failure)
+	}
+}
+
+func TestConfigBackupRejectsResidualPagerControls(t *testing.T) {
+	port, fingerprint, _, _ := startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{
+		configuration: "Running configuration:\r\n; JL075A Configuration Editor;\r\nhostname SB-CORE-SW1\r\n-- MORE --\b\b\b\r\nvlan 1",
+	})
+	job := configBackupJob{TargetIP: "127.0.0.1", Port: port, Driver: "aruba_aoss", Username: "backup", AuthType: "password", Password: "example-password", HostKeySHA256: fingerprint}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _, failure := collectConfigBackup(ctx, job)
+	if failure == nil || failure.code != "pager_stalled" {
+		t.Fatalf("expected pager_stalled for residual control sequence, got %+v", failure)
+	}
+}
+
+func TestBackupControlDetectionRejectsUnhandledEscape(t *testing.T) {
+	if !backupHasTerminalControl("Current configuration:\n\x1b]0;switch\x07hostname switch\n") {
+		t.Fatal("unhandled terminal control was accepted")
+	}
+	if backupHasTerminalControl("Current configuration:\nhostname switch\n") {
+		t.Fatal("normal configuration was rejected")
+	}
+}
+
+func TestBackupReadTimeoutReportsPromptStage(t *testing.T) {
+	output, switchOutput := io.Pipe()
+	conversation := newBackupConversation(output, io.Discard)
+	defer conversation.close()
+	defer switchOutput.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	_, _, _, err := conversation.readUntil(ctx, "switch#", false, 1024, false)
+	if failure := backupReadProblem(err); failure.code != "prompt_timeout" {
+		t.Fatalf("expected prompt_timeout, got %+v from %v", failure, err)
+	}
+}
+
+func TestBackupReadStalledPagerIsNotSaved(t *testing.T) {
+	output, switchOutput := io.Pipe()
+	conversation := newBackupConversation(output, io.Discard)
+	defer conversation.close()
+	defer switchOutput.Close()
+	go func() {
+		_, _ = io.WriteString(switchOutput, "show running-config\r\nRunning configuration:\r\n-- MORE --")
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	_, _, _, err := conversation.readUntil(ctx, "switch#", false, 1024, true)
+	if failure := backupReadProblem(err); failure.code != "pager_stalled" {
+		t.Fatalf("expected pager_stalled, got %+v from %v", failure, err)
+	}
+}
+
+func TestConfigBackupRejectsFailedConfigurationCommand(t *testing.T) {
+	port, fingerprint, _, _ := startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{rejectConfig: true})
+	job := configBackupJob{TargetIP: "127.0.0.1", Port: port, Driver: "cisco_ios", Username: "backup", AuthType: "password", Password: "example-password", HostKeySHA256: fingerprint}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _, failure := collectConfigBackup(ctx, job)
+	if failure == nil || failure.code != "command_rejected" {
+		t.Fatalf("expected command_rejected, got %+v", failure)
+	}
+}
+
+func TestConfigBackupDistinguishesClosedShell(t *testing.T) {
+	port, fingerprint, _, _ := startBackupTestSwitchWithOptions(t, backupTestSwitchOptions{closeDuringConfig: true})
+	job := configBackupJob{TargetIP: "127.0.0.1", Port: port, Driver: "aruba_aoss", Username: "backup", AuthType: "password", Password: "example-password", HostKeySHA256: fingerprint}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, _, failure := collectConfigBackup(ctx, job)
+	if failure == nil || failure.code != "connection_closed" {
+		t.Fatalf("expected connection_closed, got %+v", failure)
+	}
+}
+
+func TestBackupCommandRejectionOnlyChecksResponseStart(t *testing.T) {
+	if !backupCommandRejected("% Invalid input\n") {
+		t.Fatal("command error was not recognized")
+	}
+	if backupCommandRejected("Current configuration:\nerror: a legitimate banner line\n") {
+		t.Fatal("configuration body was mistaken for command rejection")
+	}
+}
+
+func TestBackupHeaderAllowsShortSwitchNotice(t *testing.T) {
+	output := "Notice: configuration read is audited\nWarning: credentials expire soon\n\nRunning configuration:\n; JL075A Configuration Editor;\n"
+	if !backupHasConfigHeader(output, "Running configuration:") {
+		t.Fatal("standard header was rejected after a short switch notice")
+	}
+	if backupHasConfigHeader(output, "Current configuration:") {
+		t.Fatal("accepted another switch OS header")
+	}
+}
+
 func TestBackupDriverIsReviewedAndClosedToArbitraryCommands(t *testing.T) {
 	if _, ok := backupDriver("custom_command"); ok {
 		t.Fatal("accepted arbitrary command driver")
@@ -180,5 +437,9 @@ func TestBackupDriverIsReviewedAndClosedToArbitraryCommands(t *testing.T) {
 	aruba, ok := backupDriver("aruba_aoss")
 	if !ok || aruba.pagingCommand != "no page" {
 		t.Fatal("unexpected Aruba adapter")
+	}
+	cx, ok := backupDriver("aruba_aoscx")
+	if !ok || cx.pagingCommand != "no page" || cx.configHeader != "Current configuration:" || cx.needsPrivilegedPrompt {
+		t.Fatal("unexpected Aruba AOS-CX adapter")
 	}
 }

@@ -10,7 +10,7 @@ type Sql = string | number | null;
 type Input = Record<string, unknown>;
 type BackupSecrets = { password?: string; privateKey?: string; passphrase?: string; enablePassword?: string };
 
-const drivers = ['cisco_ios', 'aruba_aoss'] as const;
+const drivers = ['cisco_ios', 'aruba_aoss', 'aruba_aoscx'] as const;
 const maxConfigBytes = 2 * 1024 * 1024;
 const fingerprintPattern = /^SHA256:[A-Za-z0-9+/]{32,64}$/;
 const errorDescriptions: Record<string, string> = {
@@ -23,8 +23,13 @@ const errorDescriptions: Record<string, string> = {
   timeout: 'The switch did not complete the configuration read within the time limit.',
   unsupported_driver: 'This switch operating system is not supported by the installed agent.',
   command_failed: 'The switch did not return a usable running configuration.',
+  command_rejected: 'The switch rejected a backup CLI command. Check the selected switch OS and the backup account’s command permissions.',
   privilege_required: 'The backup account lacks permission to read the complete running configuration.',
-  incomplete_output: 'The switch output appears incomplete. The last good backup was kept.',
+  insufficient_privilege: 'The backup account could not enter the privilege level needed to read the running configuration.',
+  pager_stalled: 'Configuration output stopped at a CLI pager that the agent could not advance. Check this switch’s paging settings and selected switch OS.',
+  prompt_timeout: 'The agent did not receive a recognizable CLI prompt before the capture deadline. Check the selected switch OS and CLI prompt settings.',
+  connection_closed: 'The switch closed the SSH session during capture. Check SSH session limits and CLI access on the switch.',
+  incomplete_output: 'The agent could not verify a complete running configuration. Check the selected switch OS, CLI prompt, and paging settings.',
   output_too_large: 'The switch configuration exceeded the 2 MiB capture limit.',
   scope_denied: 'The switch address is outside the agent’s authorized network scope.',
   out_of_scope: 'The switch address is outside the agent’s authorized network scope.',
@@ -175,7 +180,7 @@ function redacted(content: string): string {
       if (/-----END [A-Z0-9][A-Z0-9 ]*-----/i.test(line)) inPemBlock = false;
       return null;
     }
-    return /\b(password|passwd|secret|community|private.key|certificate|token|pre.shared|authentication.key|snmp-server user)\b/i.test(line)
+    return /\b(password|passwd|secret|community|private.key|certificate|token|pre.shared|authentication.key|snmp-server user|snmpv3\s+(?:remote-engine-id\s+\S+\s+)?user)\b|\b(?:radius|tacacs)-server\b.*\bkey\b/i.test(line)
       ? '[redacted sensitive configuration line]' : line;
   }).filter((line) => line !== null).join('\n');
 }
@@ -201,6 +206,17 @@ function agentForToken(db: PatchnestDatabase, id: string, authorization: string 
     fail('Invalid agent token', 401);
   }
   return row;
+}
+function supportsAoscx(agent: Row): boolean {
+  const version = String(agent.version || '').replace(/^v/, '').match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!version) return false;
+  const [major, minor, patch] = version.slice(1).map(Number);
+  return major > 0 || minor > 6 || (minor === 6 && patch >= 1);
+}
+function supportsBackups(agent: Row): boolean {
+  const version = String(agent.version || '').replace(/^v/, '').match(/^(\d+)\.(\d+)\.(\d+)/);
+  if (!version) return false;
+  return Number(version[1]) > 0 || Number(version[2]) >= 6;
 }
 
 export function registerConfigBackupRoutes(app: FastifyInstance, input: {
@@ -363,6 +379,8 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
     const selectedProfile = profile(profileId, tenantId);
     if (selectedProfile.site_id !== selectedAgent.site_id) fail('Backup profile and agent must belong to the same site');
     const enabled = body.enabled === undefined ? true : bool(body.enabled, 'enabled');
+    if (enabled && driver === 'aruba_aoscx' && !supportsAoscx(selectedAgent))
+      fail('Update this site agent to v0.6.1 or later before enabling Aruba AOS-CX backups', 409);
     const intervalMinutes = body.intervalMinutes === undefined ? 1440 : int(body.intervalMinutes, 'intervalMinutes', 60, 10080);
     const id = randomUUID(), at = timestamp();
     run(db, 'INSERT INTO config_backup_targets (id,tenant_id,site_id,agent_id,ip,driver,profile_id,enabled,interval_minutes,next_due_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -371,6 +389,67 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
     audit(db, tenantId, String(selectedAgent.site_id), 'target_created', actorId, agentId, id, { ip, driver });
     reply.code(201).header('Cache-Control', 'no-store');
     return mapTarget(target(id, tenantId));
+  });
+
+  app.post('/api/config-backups/targets/bulk', async (request, reply) => {
+    const { tenantId, actorId } = await owner(request);
+    const body = object(request.body);
+    only(body, ['agentId', 'profileId', 'intervalMinutes', 'targets']);
+    const agentId = str(body.agentId, 'agentId', 100);
+    const selectedAgent = agent(agentId, tenantId);
+    if (!supportsBackups(selectedAgent))
+      fail('Update this site agent to v0.6.0 or later before enabling switch backups', 409);
+    const profileId = str(body.profileId, 'profileId', 100);
+    const selectedProfile = profile(profileId, tenantId);
+    if (selectedProfile.site_id !== selectedAgent.site_id)
+      fail('Backup profile and agent must belong to the same site');
+    const intervalMinutes = body.intervalMinutes === undefined ? 1440 :
+      int(body.intervalMinutes, 'intervalMinutes', 60, 10080);
+    if (!Array.isArray(body.targets) || body.targets.length < 1 || body.targets.length > 100)
+      fail('targets must contain 1 to 100 switches');
+
+    // Validate the entire batch before inserting any target. Each device can
+    // use its own reviewed adapter, but all share one site agent and profile.
+    const seen = new Set<string>();
+    const targets = body.targets.map((value) => {
+      const item = object(value);
+      only(item, ['ip', 'driver']);
+      const ip = ipv4(item.ip, 'ip');
+      if (seen.has(ip)) fail('The same switch address cannot appear twice in one batch');
+      seen.add(ip);
+      if (!inScope(ip, selectedAgent.configured_networks_json))
+        fail('Switch address ' + ip + ' is outside the agent’s reported authorized network scope');
+      const driver = str(item.driver, 'driver', 50);
+      if (!(drivers as readonly string[]).includes(driver)) fail('Unsupported switch operating system for ' + ip);
+      if (driver === 'aruba_aoscx' && !supportsAoscx(selectedAgent))
+        fail('Update this site agent to v0.6.1 or later before enabling Aruba AOS-CX backups', 409);
+      return { ip, driver };
+    });
+
+    const created: Row[] = [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const item of targets) {
+        if (get(db, 'SELECT id FROM config_backup_targets WHERE agent_id = ? AND ip = ?', agentId, item.ip))
+          fail('Backup setup already exists for switch ' + item.ip, 409);
+      }
+      const at = timestamp();
+      for (const item of targets) {
+        const id = randomUUID();
+        run(db, 'INSERT INTO config_backup_targets (id,tenant_id,site_id,agent_id,ip,driver,profile_id,enabled,interval_minutes,next_due_at,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+          id, tenantId, String(selectedAgent.site_id), agentId, item.ip, item.driver,
+          profileId, 1, intervalMinutes, at, at, at);
+        audit(db, tenantId, String(selectedAgent.site_id), 'target_created', actorId, agentId, id,
+          { ip: item.ip, driver: item.driver, bulk: true });
+        created.push(mapTarget(target(id, tenantId)));
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    reply.code(201).header('Cache-Control', 'no-store');
+    return { created };
   });
 
   app.patch('/api/config-backups/targets/:id', async (request, reply) => {
@@ -393,6 +472,8 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
     const selectedProfile = profile(profileId, tenantId);
     if (selectedProfile.site_id !== current.site_id) fail('Backup profile and target must belong to the same site');
     const enabled = body.enabled === undefined ? Boolean(current.enabled) : bool(body.enabled, 'enabled');
+    if (enabled && driver === 'aruba_aoscx' && agentId && !supportsAoscx(agent(agentId, tenantId)))
+      fail('Update this site agent to v0.6.1 or later before enabling Aruba AOS-CX backups', 409);
     const intervalMinutes = body.intervalMinutes === undefined ? Number(current.interval_minutes) :
       int(body.intervalMinutes, 'intervalMinutes', 60, 10080);
     let pinned = String(current.host_key_sha256), candidate = String(current.candidate_host_key_sha256);
@@ -442,6 +523,56 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
     return mapTarget(target(id, tenantId));
   });
 
+  app.post('/api/config-backups/host-keys/approve', async (request, reply) => {
+    const { tenantId, actorId } = await owner(request);
+    const body = object(request.body);
+    only(body, ['keys']);
+    if (!Array.isArray(body.keys) || body.keys.length < 1 || body.keys.length > 100)
+      fail('keys must contain 1 to 100 pending fingerprints');
+    const seen = new Set<string>();
+    const keys = body.keys.map((value) => {
+      const item = object(value);
+      only(item, ['targetId', 'fingerprint']);
+      const id = str(item.targetId, 'targetId', 100);
+      if (seen.has(id)) fail('The same backup target cannot appear twice in one approval');
+      seen.add(id);
+      const fingerprint = str(item.fingerprint, 'fingerprint', 100);
+      if (!fingerprintPattern.test(fingerprint)) fail('A valid SSH SHA-256 fingerprint is required');
+      return { id, fingerprint };
+    });
+
+    const approved: Row[] = [];
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const pending = keys.map((item) => {
+        const current = target(item.id, tenantId);
+        if (current.status !== 'pending_host_key' || current.host_key_sha256 ||
+          current.last_error_code !== 'host_key_untrusted' ||
+          !current.candidate_host_key_sha256 || current.candidate_host_key_sha256 !== item.fingerprint ||
+          !current.agent_id)
+          fail('A pending SSH fingerprint changed or is no longer available; refresh and review again', 409);
+        return { current, fingerprint: item.fingerprint };
+      });
+      const at = timestamp();
+      for (const item of pending) {
+        const current = item.current;
+        const id = String(current.id);
+        run(db, "DELETE FROM config_backup_jobs WHERE target_id = ? AND state IN ('queued','leased')", id);
+        run(db, "UPDATE config_backup_targets SET host_key_sha256 = ?,candidate_host_key_sha256 = '',status = 'not_started',next_due_at = ?,updated_at = ? WHERE id = ?",
+          item.fingerprint, current.enabled ? at : null, at, id);
+        audit(db, tenantId, String(current.site_id), 'host_key_approved', actorId,
+          String(current.agent_id), id, { bulk: true });
+        approved.push(mapTarget(target(id, tenantId)));
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+    reply.header('Cache-Control', 'no-store');
+    return { approved };
+  });
+
   app.delete('/api/config-backups/targets/:id', async (request, reply) => {
     const { tenantId, actorId } = await owner(request);
     const id = (request.params as { id: string }).id;
@@ -458,6 +589,8 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
     const current = target(id, tenantId);
     if (!current.enabled) fail('Enable this backup target before running it', 409);
     if (!current.agent_id) fail('Assign a site agent before running this backup', 409);
+    if (current.driver === 'aruba_aoscx' && !supportsAoscx(agent(String(current.agent_id), tenantId)))
+      fail('Update this site agent to v0.6.1 or later before running Aruba AOS-CX backups', 409);
     const at = timestamp();
     const expired = all(db,
       "SELECT id FROM config_backup_jobs WHERE target_id = ? AND state = 'leased' AND lease_until < ?",
@@ -481,6 +614,7 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
   app.get('/api/agents/:id/config-backup/jobs', async (request, reply) => {
     const id = (request.params as { id: string }).id;
     const selectedAgent = agentForToken(db, id, request.headers.authorization);
+    const canCollectAoscx = supportsAoscx(selectedAgent) ? 1 : 0;
     const query = request.query as Input;
     if (query.limit !== undefined && query.limit !== '1') fail('limit must be 1');
     const at = timestamp();
@@ -501,12 +635,12 @@ export function registerConfigBackupRoutes(app: FastifyInstance, input: {
           null, id, String(job.target_id), { jobId: job.id });
       }
       let job = get(db,
-        "SELECT j.id,j.target_id FROM config_backup_jobs j JOIN config_backup_targets t ON t.id = j.target_id WHERE j.agent_id = ? AND j.state = 'queued' AND t.enabled = 1 ORDER BY j.created_at LIMIT 1",
-        id);
+        "SELECT j.id,j.target_id FROM config_backup_jobs j JOIN config_backup_targets t ON t.id = j.target_id WHERE j.agent_id = ? AND j.state = 'queued' AND t.enabled = 1 AND (? = 1 OR t.driver <> 'aruba_aoscx') ORDER BY j.created_at LIMIT 1",
+        id, canCollectAoscx);
       if (!job) {
         const due = get(db,
-          "SELECT t.* FROM config_backup_targets t WHERE t.agent_id = ? AND t.enabled = 1 AND t.next_due_at IS NOT NULL AND t.next_due_at <= ? AND NOT EXISTS (SELECT 1 FROM config_backup_jobs j WHERE j.target_id = t.id AND j.state IN ('queued','leased')) ORDER BY t.next_due_at LIMIT 1",
-          id, at);
+          "SELECT t.* FROM config_backup_targets t WHERE t.agent_id = ? AND t.enabled = 1 AND t.next_due_at IS NOT NULL AND t.next_due_at <= ? AND (? = 1 OR t.driver <> 'aruba_aoscx') AND NOT EXISTS (SELECT 1 FROM config_backup_jobs j WHERE j.target_id = t.id AND j.state IN ('queued','leased')) ORDER BY t.next_due_at LIMIT 1",
+          id, at, canCollectAoscx);
         if (due) {
           job = { id: randomUUID(), target_id: due.id };
           run(db, "INSERT INTO config_backup_jobs (id,target_id,agent_id,state,manual,created_at) VALUES (?,?,?,'queued',0,?)",

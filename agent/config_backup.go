@@ -18,8 +18,9 @@ import (
 // Configuration backups are independent of the discovery sweep. A slow or
 // inaccessible switch must not delay host and topology observations.
 const (
-	maxConfigBackupBytes  = 2 * 1024 * 1024
-	maxBackupJobsPerCycle = 4
+	maxConfigBackupBytes   = 2 * 1024 * 1024
+	maxBackupJobsPerCycle  = 4
+	backupBacklogPollDelay = 10 * time.Second
 )
 
 type configBackupJob struct {
@@ -135,6 +136,7 @@ func runConfigBackupLoop(ctx context.Context, local config, api *apiClient, save
 			return
 		case <-timer.C:
 		}
+		completed := 0
 		for attempt := 0; attempt < maxBackupJobsPerCycle && ctx.Err() == nil; attempt++ {
 			jobs, err := api.fetchConfigBackupJobs(ctx, saved)
 			if err != nil {
@@ -150,8 +152,16 @@ func runConfigBackupLoop(ctx context.Context, local config, api *apiClient, save
 				log.Printf("configuration backup result upload failed: %v", err)
 				break
 			}
+			completed++
 		}
-		timer.Reset(interval)
+		// A full batch suggests more queued work, including first SSH identity
+		// probes after bulk setup. Drain the backlog promptly without starting
+		// concurrent SSH sessions or busy polling an empty queue.
+		if completed == maxBackupJobsPerCycle {
+			timer.Reset(backupBacklogPollDelay)
+		} else {
+			timer.Reset(interval)
+		}
 	}
 }
 
