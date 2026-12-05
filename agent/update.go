@@ -42,6 +42,7 @@ type agentStatus struct {
 	ScanInterval string `json:"scanInterval"`
 	TotalAuthorizedHosts uint64 `json:"totalAuthorizedHosts,omitempty"`
 	MaxHosts int `json:"maxHosts,omitempty"`
+	AppliedConfigRevision int `json:"appliedConfigRevision,omitempty"`
 	UpdateCheckInterval string `json:"updateCheckInterval"`
 	UpdateEnabled bool `json:"updateEnabled"`
 	UpdateState string `json:"updateState"`
@@ -93,6 +94,7 @@ func statusFor(c config, state, detail string) agentStatus {
 		Hostname: hostname, InstallType: currentInstallType(),
 		Networks: append([]string(nil), c.Networks...), ScanInterval: interval,
 		TotalAuthorizedHosts: c.totalHosts, MaxHosts: c.MaxHosts,
+		AppliedConfigRevision: c.appliedConfigRevision,
 		UpdateCheckInterval: updateInterval,
 		UpdateEnabled: c.AllowRemoteUpdates && currentInstallType() != "manual",
 		UpdateState: state, UpdateError: detail,

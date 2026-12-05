@@ -148,7 +148,7 @@ An enrolled agent reports details to `POST /api/agents/:id/status` with its own 
 
 ```json
 {
-  "version": "0.5.13", "os": "linux", "arch": "amd64", "hostname": "probe-01",
+  "version": "0.5.15", "os": "linux", "arch": "amd64", "hostname": "probe-01",
   "installType": "systemd", "networks": ["192.168.1.0/24"], "scanInterval": "15m0s",
   "totalAuthorizedHosts": 254, "maxHosts": 1024,
   "updateCheckInterval": "2m0s",
@@ -160,13 +160,21 @@ An enrolled agent reports details to `POST /api/agents/:id/status` with its own 
 
 Signed-in administrators can list official complete stable releases with `GET /api/agent-releases`. A release is listed only after all Linux and Windows agent binaries, both Windows setup installers, the Linux `install-linux.sh` script, and `SHA256SUMS` are uploaded to the official [Patchnest GitHub releases](https://github.com/drakkcoil/Patchnest/releases). The response includes their fixed official download URLs for the web app. The catalog is cached for ten minutes when populated and 30 seconds when empty; failed fetches are cached for 30 seconds. The GitHub request has a six-second timeout.
 
-Use `PATCH /api/agents/:id/update` with an authenticated administrator session to set the policy. `{"autoUpdate":true,"desiredVersion":null}` tracks the newest listed stable release. `{"autoUpdate":false,"desiredVersion":"0.5.13"}` requests and pins a specific listed release. `{"autoUpdate":false,"desiredVersion":null}` turns updates off and clears a pin. Versions are plain `X.Y.Z`, without a leading `v`. Arbitrary download URLs and unlisted releases are rejected.
+Use `PATCH /api/agents/:id/update` with an authenticated administrator session to set the policy. `{"autoUpdate":true,"desiredVersion":null}` tracks the newest listed stable release. `{"autoUpdate":false,"desiredVersion":"0.5.15"}` requests and pins a specific listed release. `{"autoUpdate":false,"desiredVersion":null}` turns updates off and clears a pin. Versions are plain `X.Y.Z`, without a leading `v`. Arbitrary download URLs and unlisted releases are rejected.
 
 The agent polls `GET /api/agents/:id/update` with its own bearer token and receives `{ "desiredVersion": "0.5.13" }` or `null`. It constructs download URLs under the fixed official repository and verifies the matching `SHA256SUMS` entry before replacing its binary. The local `allow_remote_updates` setting must also be enabled; this is a separate control from the server policy. The agent reports its configured update check interval. A long scan can delay a check.
 
-## SNMP discovery settings and switch topology
+## Agent scan scope and SNMP discovery
 
-An authenticated administrator can configure each agent in the Agents page or with `GET` and `PATCH /api/agents/:id/config`. `PATCH` accepts a full `snmp` object and optional `revision`; a stale revision returns 409. Automatic discovery uses up to four ordered credential profiles on responsive hosts and authorized LLDP/CDP management addresses. Explicit targets take precedence and are polled every cycle. Profiles and targets receive stable IDs on first save. For example:
+An authenticated administrator can configure each agent in the Agents page or with `GET` and `PATCH /api/agents/:id/config`. `PATCH` accepts a full `snmp` object, an optional `discovery` object for web-managed network scope, and optional `revision`; a stale revision returns 409. To scan several reachable VLAN subnets, set `discovery.networks` to a list of private/local IPv4 CIDRs, inclusive ranges, or individual addresses. The agent checks for a new revision on its update interval (two minutes by default), starts a scan when idle, and applies a valid new scope without reinstalling or restarting its Windows or Linux service. Setting `discovery` to `null` restores the installed local scan settings. Optional `ports`, `scanInterval`, and `maxHosts` override their local counterparts when supplied; omitted fields retain local values. For example:
+
+```json
+{"revision":0,"discovery":{"networks":["10.1.10.0/24","10.1.20.0/24","10.1.30.10-10.1.30.50"]}}
+```
+
+The API and agent both validate web-managed scope. It accepts at most 64 entries, each at most 50 characters, and rejects public IPv4 addresses; public scope remains a local agent setting. `maxHosts` is capped at 4,096 addresses per scan, while larger authorized scopes rotate over later scans. An agent must have IP reachability to a VLAN subnet for its hosts to respond; a VLAN number by itself does not provide a route. A separately placed agent can improve MAC visibility on a segment. The agent reports its active scope and applied configuration revision so a saved change can be distinguished from one it has actually fetched. Older agents continue using their installed scope until updated.
+
+Automatic SNMP discovery uses up to four ordered credential profiles on responsive hosts and authorized LLDP/CDP management addresses. Explicit targets take precedence and are polled every cycle. Profiles and targets receive stable IDs on first save. For example:
 
 ```json
 {
@@ -194,9 +202,11 @@ An authenticated administrator can configure each agent in the Agents page or wi
 }
 ```
 
-Versions `1`, `2c`, and `3` are accepted. Versions 1 and 2c require `community`; version 3 supports `noAuthNoPriv`, `authNoPriv`, and `authPriv`. Authentication protocols are `MD5`, `SHA`, `SHA224`, `SHA256`, `SHA384`, and `SHA512`; privacy protocols are `DES`, `AES`, `AES192`, `AES256`, `AES192C`, and `AES256C`. MD5, DES, and SNMP v1/v2c are for legacy equipment; prefer SNMPv3 with authentication and privacy where available. `SHA` means SHA-1, while `SHA256` is a separate option. Explicit target addresses must be IPv4. The agent limits all SNMP probes to its locally approved CIDRs, explicit ranges, and individual addresses. A configuration can contain at most 32 explicit targets and four profiles; automatic polling tries up to 32 eligible addresses per cycle and rotates through larger sets.
+Versions `1`, `2c`, and `3` are accepted. Versions 1 and 2c require `community`; version 3 supports `noAuthNoPriv`, `authNoPriv`, and `authPriv`. Authentication protocols are `MD5`, `SHA`, `SHA224`, `SHA256`, `SHA384`, and `SHA512`; privacy protocols are `DES`, `AES`, `AES192`, `AES256`, `AES192C`, and `AES256C`. MD5, DES, and SNMP v1/v2c are for legacy equipment; prefer SNMPv3 with authentication and privacy where available. `SHA` means SHA-1, while `SHA256` is a separate option. Explicit target addresses must be IPv4. The agent limits all SNMP probes to its active CIDRs, explicit ranges, and individual addresses. A configuration can contain at most 32 explicit targets and four profiles; automatic polling tries up to 32 eligible addresses per cycle and rotates through larger sets.
 
 The administrator's `GET` response omits `community`, `authPassword`, and `privPassword`, returning `hasCommunity`, `hasAuthPassword`, and `hasPrivPassword` flags instead. Omitting a secret, or sending an empty string, during a `PATCH` preserves its existing value for the same profile or target `id` and version. The matching agent uses its own bearer token on `GET /api/agents/:id/config` to receive the full configuration over HTTPS. An agent token cannot modify settings or read another agent's settings. Credentials are encrypted with AES-256-GCM in SQLite using `PATCHNEST_CREDENTIAL_KEY`; losing this key makes stored settings unreadable.
+
+An idle agent can check `GET /api/agents/:id/config?poll=1` without adding a successful delivery event to Agent Activity. A normal scan fetch still records delivery, and configuration fetch failures are logged for either form.
 
 Agents can include a `switches` array of SNMP observations. Each record contains `ip`, optional `systemName` and `systemDescription`, plus vendor, model, serial, sysObjectId, location, contact, and hardware, firmware and software revisions when its MIB supports them. New agents identify automatic records with `discoveryMode: "auto"` and classify devices conservatively; a printer or server with SNMP is not automatically labeled a switch. Interface rows include `ifIndex`, name, alias, MAC, admin and operational state, speed, type, MTU and optional `mauType`, the IANA dot3MauType number of the port's operational medium. LLDP/CDP neighbor rows include local and remote port identity, optional remote port/system descriptions, and optional `localMauType` and `remoteMauType` from the LLDP 802.3 extension; forwarding rows include `mac`, `bridgePort`, optional `ifIndex` and `vlan`. A failed explicit poll can include `error`; partial data can include `warnings`. The API bounds array sizes and redacts configured credentials from diagnostics. `GET /api/agents/:id/topology` returns the latest SNMP snapshots with raw `systemName`, inventory `displayName` when matched, identity fields, `observedAt`, and poll diagnostics. Automatic snapshots survive credential edits, are retained for at most 30 days, and are capped at 4,096 per agent; disabling automatic discovery removes those without explicit targets.
 

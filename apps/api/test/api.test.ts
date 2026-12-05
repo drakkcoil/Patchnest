@@ -216,6 +216,14 @@ test('agent activity records configuration, scans and safe diagnostics with boun
     headers: { authorization: 'Bearer wrong' },
     payload: { events: [{ at: new Date().toISOString(), level: 'info', code: 'scan_started', message: 'Scan started.' }] } })).statusCode, 401);
   assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${registration.agentId}/config`, headers: auth })).statusCode, 200);
+  const deliveredCount = (db.prepare('SELECT COUNT(*) AS n FROM agent_events WHERE agent_id = ?')
+    .get(registration.agentId) as { n: number }).n;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    assert.equal((await app.inject({ method: 'GET',
+      url: `/api/agents/${registration.agentId}/config?poll=1`, headers: auth })).statusCode, 200);
+  }
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM agent_events WHERE agent_id = ?')
+    .get(registration.agentId) as { n: number }).n, deliveredCount);
   const at = new Date().toISOString();
   const sent = await app.inject({ method: 'POST', url: path, headers: auth, payload: { events: [
     { at, level: 'info', code: 'scan_started', message: 'Scan started.' },
@@ -252,7 +260,7 @@ test('agent activity records configuration, scans and safe diagnostics with boun
   assert.equal(autoActivity.items[0].category, 'discovery');
   db.prepare('INSERT INTO agent_configs (agent_id,revision,ciphertext,updated_at) VALUES (?,?,?,?)')
     .run(registration.agentId, 1, 'unreadable', at);
-  assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${registration.agentId}/config`, headers: auth })).statusCode, 503);
+  assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${registration.agentId}/config?poll=1`, headers: auth })).statusCode, 503);
   const afterFailure = (await app.inject({ method: 'GET', url: path })).json();
   assert.equal(afterFailure.items[0].code, 'config_fetch_failed');
   assert.doesNotMatch(afterFailure.items[0].message, /unreadable/);
@@ -443,7 +451,8 @@ test('SNMP settings are encrypted, redacted for administrators, and delivered on
   const url = `/api/agents/${agentId}/config`;
   assert.equal((await app.inject({ method: 'GET', url })).statusCode, 401);
   assert.deepEqual((await app.inject({ method: 'GET', url, headers: adminAuth })).json(),
-    { revision: 0, snmp: { enabled: false, autoDiscover: false, discoveryProfiles: [], targets: [] } });
+    { revision: 0, discovery: null,
+      snmp: { enabled: false, autoDiscover: false, discoveryProfiles: [], targets: [] } });
   assert.equal((await app.inject({ method: 'PATCH', url, headers: agentAuth,
     payload: { snmp: { enabled: true, targets: [] } } })).statusCode, 401);
   const target = { host: '10.0.0.2', port: 161, version: '3', username: 'readonly',
@@ -561,6 +570,69 @@ test('automatic SNMP profiles are secret, accept generic hosts, and preserve top
       discoveryProfiles: [], targets: [] } } })).statusCode, 200);
   assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${agentId}/topology`,
     headers: adminAuth })).json().total, 0);
+});
+
+test('administrators can replace multi-segment scan scope without reinstalling an agent', async () => {
+  const db = openDatabase(':memory:');
+  const app = await buildServer({ db, bootstrapKey: 'test-bootstrap', adminToken: 'test-admin',
+    credentialKey: 'test-credential-key-with-32-characters', serveWeb: false });
+  open.push({ app, db });
+  const registration = (await app.inject({ method: 'POST', url: '/api/agents/register',
+    headers: { 'x-bootstrap-key': 'test-bootstrap' },
+    payload: { name: 'vlan-probe', platform: 'windows', hostname: 'vlan-probe' } })).json();
+  const id = registration.agentId as string;
+  const admin = { authorization: 'Bearer test-admin' };
+  const agent = { authorization: `Bearer ${registration.token}` };
+  const path = `/api/agents/${id}/config`;
+  const settings = { networks: ['10.12.10.0/24', '10.12.20.10-10.12.20.30', '192.168.50.5'] };
+  const rejected = [
+    ['8.8.8.8'], ['10.0.0.1-192.168.1.1'], ['10.12.1.0/33'],
+    ['10.12.20.30-10.12.20.10'], [],
+  ];
+  for (const networks of rejected) {
+    assert.equal((await app.inject({ method: 'PATCH', url: path, headers: admin,
+      payload: { revision: 0, discovery: { networks } } })).statusCode, 400);
+  }
+  assert.equal((await app.inject({ method: 'PATCH', url: path, headers: agent,
+    payload: { revision: 0, discovery: settings } })).statusCode, 401);
+  const saved = await app.inject({ method: 'PATCH', url: path, headers: admin,
+    payload: { revision: 0, discovery: settings } });
+  assert.equal(saved.statusCode, 200, saved.body);
+  assert.deepEqual(saved.json().discovery, settings);
+  assert.deepEqual((await app.inject({ method: 'GET', url: path, headers: agent })).json().discovery, settings);
+  const before = (await app.inject({ method: 'GET', url: `/api/agents/${id}`, headers: admin })).json();
+  assert.equal(before.configRevision, 1);
+  assert.equal(before.appliedConfigRevision, null);
+
+  const status = { version: '0.6.0', os: 'windows', arch: 'amd64', hostname: 'vlan-probe',
+    installType: 'windows-service', networks: settings.networks, scanInterval: '15m0s',
+    totalAuthorizedHosts: 276, maxHosts: 1024, updateEnabled: true, updateState: 'idle',
+    appliedConfigRevision: 1 };
+  assert.equal((await app.inject({ method: 'POST', url: `/api/agents/${id}/status`, headers: agent,
+    payload: status })).statusCode, 200);
+  assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${id}`, headers: admin })).json()
+    .appliedConfigRevision, 1);
+
+  const expanded = { ...settings, networks: [...settings.networks, '172.20.8.0/24'], maxHosts: 2048 };
+  assert.equal((await app.inject({ method: 'PATCH', url: path, headers: admin,
+    payload: { revision: 0, discovery: expanded } })).statusCode, 409);
+  assert.equal((await app.inject({ method: 'PATCH', url: path, headers: admin,
+    payload: { revision: 1, discovery: { ...expanded, ports: [22, 22] } } })).statusCode, 400);
+  const updated = await app.inject({ method: 'PATCH', url: path, headers: admin,
+    payload: { revision: 1, discovery: expanded } });
+  assert.equal(updated.statusCode, 200, updated.body);
+  assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${id}`, headers: admin })).json()
+    .configRevision, 2);
+  assert.equal((await app.inject({ method: 'GET', url: `/api/agents/${id}`, headers: admin })).json()
+    .appliedConfigRevision, 1);
+  const preserved = await app.inject({ method: 'PATCH', url: path, headers: admin,
+    payload: { revision: 2, snmp: { enabled: false, targets: [] } } });
+  assert.equal(preserved.statusCode, 200, preserved.body);
+  assert.deepEqual(preserved.json().discovery, expanded);
+  const restored = await app.inject({ method: 'PATCH', url: path, headers: admin,
+    payload: { revision: 3, discovery: null } });
+  assert.equal(restored.statusCode, 200, restored.body);
+  assert.equal(restored.json().discovery, null);
 });
 
 test('switch interfaces, LLDP/CDP neighbors, FDB entries, and polling diagnostics survive ingestion', async () => {

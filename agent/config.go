@@ -46,6 +46,7 @@ type config struct {
 	ranges   []addressRange
 	totalHosts uint64
 	path string
+	appliedConfigRevision int
 }
 
 func loadConfig(path string) (config, error) {
