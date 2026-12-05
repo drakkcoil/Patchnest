@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-var version = "0.6.3"
+var version = "0.6.4"
 
 type apiClient struct {
 	baseURL string

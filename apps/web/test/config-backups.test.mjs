@@ -19,6 +19,30 @@ test('switch OS suggestion selects Aruba AOS-CX without mistaking AOS-S or Cisco
   assert.equal(suggestBackupDriver({ vendor: 'Cisco', model: 'Nexus 9300' }), '');
 });
 
+test('Comware 7 is suggested from firmware evidence or the JG933A model and requires a capable agent', () => {
+  assert.equal(suggestBackupDriver({ systemDescription: 'HPE Comware Platform Software, Software Version 7.1.045, Release 3113P05' }), 'hpe_comware7');
+  assert.equal(suggestBackupDriver({ model: 'JG933A' }), 'hpe_comware7');
+  assert.equal(suggestBackupDriver({ vendor: 'HPE', model: '5120', systemDescription: 'Comware Software, Version 5.20' }), '');
+  assert.equal(suggestBackupDriver({ vendor: 'HPE', model: '5130' }), '');
+
+  const backup = {
+    profiles: [{ id: 'profile-east', siteId: 'east', name: 'Switch account', username: 'ops' }],
+    switches: [{ agentId: 'agent-east', siteId: 'east', ip: '192.0.2.10', model: 'JG933A', systemName: 'Lab switch' }],
+    targets: [], selectedKey: 'agent-east:192.0.2.10',
+  };
+  const renderOptions = (version) => ({ backup, agents: [{ ...agents[0], version }], sites, siteId: 'east',
+    esc, svg, dateAgo: () => 'Just now', pageHeader });
+  const setup = renderBackupModal({ ...renderOptions('0.6.4'), modal: { kind: 'backup-target', key: backup.selectedKey } });
+  assert.match(setup, /value="hpe_comware7" selected>HPE Comware 7 · display current-configuration/);
+  const oldAgent = renderConfigBackups(renderOptions('0.6.3'));
+  assert.match(oldAgent, /Suggested platform <strong>HPE Comware 7/);
+  assert.match(oldAgent, /Update this site agent to v0\.6\.4/);
+
+  const bulk = (version) => renderBackupModal({ ...renderOptions(version), modal: { kind: 'backup-bulk-targets', agentId: 'agent-east' } });
+  assert.match(bulk('0.6.3'), /value="hpe_comware7" selected disabled/);
+  assert.match(bulk('0.6.4'), /value="hpe_comware7" selected\s*>/);
+});
+
 test('AOS-CX needs the newer agent and backup failures identify the capture stage', () => {
   const backup = { profiles: [{ id: 'profile-1', siteId: 'east', name: 'Aruba AOS-S' }],
     switches: [{ agentId: 'agent-east', siteId: 'east', ip: '10.1.2.4', vendor: 'Aruba',

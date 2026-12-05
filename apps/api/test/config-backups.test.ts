@@ -39,14 +39,14 @@ async function privateFixture() {
   addAgent(db, 'agent-one', 'token-one', DEFAULT_TENANT_ID, DEFAULT_SITE_ID, '10.1.2.0/24');
   return { app, db, browserHeaders };
 }
-async function configure(app: FastifyInstance, headers: Record<string, string>, agentId = 'agent-one') {
+async function configure(app: FastifyInstance, headers: Record<string, string>, driver = 'aruba_aoss') {
   const profile = await app.inject({ method: 'POST', url: '/api/config-backups/profiles', headers,
     payload: { siteId: DEFAULT_SITE_ID, name: 'Switch backup', username: 'backup', port: 22,
       authType: 'password', password: ' ssh-password-value ', enablePassword: ' enable-secret-value ' } });
   assert.equal(profile.statusCode, 201, profile.body);
   assert.equal(profile.body.includes('ssh-password-value'), false);
   const target = await app.inject({ method: 'POST', url: '/api/config-backups/targets', headers,
-    payload: { agentId, ip: '10.1.2.4', driver: 'aruba_aoss', profileId: profile.json().id,
+    payload: { agentId: 'agent-one', ip: '10.1.2.4', driver, profileId: profile.json().id,
       intervalMinutes: 60 } });
   assert.equal(target.statusCode, 201, target.body);
   return { profileId: profile.json().id as string, targetId: target.json().id as string };
@@ -87,6 +87,63 @@ test('AOS-CX targets wait for a v0.6.1 agent and expose only fixed capture diagn
   assert.equal(current.lastErrorCode, 'config_header_missing');
   assert.match(current.lastErrorMessage, /running-configuration header/);
   assert.doesNotMatch(current.lastErrorMessage, /secret running-config/);
+});
+
+test('Comware targets require v0.6.4 for scheduling and leasing', async () => {
+  const { app, db, browserHeaders } = await privateFixture();
+  const { profileId } = await configure(app, browserHeaders);
+  const setVersion = (version: string) => db.prepare('UPDATE agents SET version = ? WHERE id = ?')
+    .run(version, 'agent-one');
+  setVersion('v0.6.3');
+  const targetsUrl = '/api/config-backups/targets';
+  const ip = '10.1.2.5', driver = 'hpe_comware7';
+  const base = { agentId: 'agent-one', profileId };
+  const payload = { ...base, ip, driver };
+  const browser = { headers: browserHeaders };
+  const tooOld = await app.inject({ ...browser, method: 'POST', url: targetsUrl, payload });
+  assert.equal(tooOld.statusCode, 409, tooOld.body);
+  assert.match(tooOld.body, /v0\.6\.4.*HPE Comware 7/);
+  const bulk = await app.inject({ ...browser, method: 'POST', url: `${targetsUrl}/bulk`,
+    payload: { ...base, targets: [{ ip: '10.1.2.6', driver: 'aruba_aoss' }, { ip, driver }] } });
+  assert.equal(bulk.statusCode, 409, bulk.body);
+  assert.equal((db.prepare('SELECT COUNT(*) AS n FROM config_backup_targets').get() as { n: number }).n, 1);
+
+  const paused = await app.inject({ ...browser, method: 'POST', url: targetsUrl,
+    payload: { ...payload, enabled: false } });
+  assert.equal(paused.statusCode, 201, paused.body);
+  const targetId = paused.json().id;
+  const edit = { ...browser, method: 'PATCH' as const, url: `${targetsUrl}/${targetId}`,
+    payload: { enabled: true } };
+  assert.equal((await app.inject(edit)).statusCode, 409);
+  setVersion('v0.6.4');
+  assert.equal((await app.inject(edit)).statusCode, 200);
+
+  setVersion('v0.6.3');
+  const getJobs = async (version?: string) => {
+    const headers: Record<string, string> = { authorization: 'Bearer token-one' };
+    if (version) headers['user-agent'] = `patchnest-agent/${version}`;
+    const response = await app.inject({ method: 'GET', url: '/api/agents/agent-one/config-backup/jobs',
+      headers });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json().jobs;
+  };
+  assert.equal((await getJobs())[0].driver, 'aruba_aoss');
+  assert.deepEqual(await getJobs(), []);
+  const manual = { ...browser, method: 'POST' as const, url: `${targetsUrl}/${targetId}/run` };
+  assert.equal((await app.inject(manual)).statusCode, 409);
+  setVersion('v0.6.4');
+  const queued = await app.inject(manual);
+  assert.equal(queued.statusCode, 202, queued.body);
+  setVersion('v0.6.3');
+  assert.deepEqual(await getJobs(), []);
+  const jobId = queued.json().jobId;
+  assert.equal(db.prepare('SELECT state FROM config_backup_jobs WHERE id = ?').get(jobId)?.state, 'queued');
+  setVersion('v0.6.4');
+  assert.deepEqual(await getJobs('0.6.3'), []);
+  const [job] = await getJobs('0.6.4');
+  assert.equal(job.id, jobId);
+  assert.equal(job.driver, driver);
+  assert.equal(job.password, undefined);
 });
 
 test('an AOS-S confirmation prompt reports a fixed diagnostic without saving a configuration', async () => {
@@ -392,6 +449,58 @@ test('Aruba SNMPv3 and AAA keys are absent from previews and diffs but preserved
     headers: browserHeaders })).json().items;
   assert.ok(audit.some((entry: { action: string; targetId: string }) =>
     entry.action === 'snapshot_raw_downloaded' && entry.targetId === targetId));
+});
+
+test('Comware wrapped credential data is absent from previews and diffs but preserved in the audited original', async () => {
+  const { app, db, browserHeaders } = await privateFixture();
+  db.prepare('UPDATE agents SET version = ? WHERE id = ?').run('v0.6.4', 'agent-one');
+  const { targetId } = await configure(app, browserHeaders, 'hpe_comware7');
+  const fingerprint = 'SHA256:' + Buffer.alloc(32, 7).toString('base64').replace(/=+$/, '');
+  db.prepare('UPDATE config_backup_targets SET host_key_sha256 = ? WHERE id = ?').run(fingerprint, targetId);
+  const agentHeaders = { authorization: 'Bearer token-one' };
+  const jobsUrl = '/api/agents/agent-one/config-backup/jobs';
+  const capture = async (content: string) => {
+    const claim = await app.inject({ method: 'GET', url: jobsUrl, headers: agentHeaders });
+    assert.equal(claim.statusCode, 200, claim.body);
+    const [job] = claim.json().jobs;
+    assert.equal(job.driver, 'hpe_comware7');
+    const result = await app.inject({ method: 'POST', url: `${jobsUrl}/${job.id}/result`, headers: agentHeaders,
+      payload: { status: 'success', observedHostKeySha256: fingerprint,
+        contentBase64: Buffer.from(content).toString('base64') } });
+    assert.equal(result.statusCode, 200, result.body);
+    assert.equal(result.json().changed, true);
+    return job.id;
+  };
+  const configuration = (version: string) => [
+    '#', ' version 7.1.045, Release 1000', '#', 'local-user backup class manage',
+    ' password hash', `$h$6$hash-${version}`, `wrappedHash-${version}==`, ' service-type ssh',
+    '#', 'radius scheme main', ` key authentication cipher inlineCipher-${version}`,
+    ` wrappedCipher-${version}==`, '#', 'interface GigabitEthernet1/0/1', ` description ${version}`,
+    '#', `snmp-agent usm-user v3 backup authentication-mode sha cipher auth-${version}`,
+    `privacyCipher-${version}==`, '#', 'return', '',
+  ].join('\n');
+  const firstJob = await capture(configuration('original'));
+  db.prepare('UPDATE config_backup_snapshots SET captured_at = ? WHERE job_id = ?')
+    .run(new Date(Date.now() - 1000).toISOString(), firstJob);
+  const changed = configuration('updated');
+  const requested = await app.inject({ method: 'POST', url: `/api/config-backups/targets/${targetId}/run`,
+    headers: browserHeaders });
+  assert.equal(requested.statusCode, 202, requested.body);
+  const secondJob = await capture(changed);
+  const snapshotId = db.prepare('SELECT id FROM config_backup_snapshots WHERE job_id = ?').get(secondJob)?.id;
+  assert.equal(typeof snapshotId, 'string');
+  const snapshotUrl = `/api/config-backups/snapshots/${snapshotId}`;
+  const preview = await app.inject({ method: 'GET', url: snapshotUrl, headers: browserHeaders });
+  assert.equal(preview.statusCode, 200, preview.body);
+  assert.doesNotMatch(preview.body, /hash-(?:original|updated)|wrappedHash|inlineCipher|wrappedCipher|auth-(?:original|updated)|privacyCipher/);
+  assert.match(preview.json().redactedContent, /service-type ssh[\s\S]*return/);
+  assert.match(preview.json().diff, /- description original\n\+ description updated/);
+  const raw = await app.inject({ method: 'GET', url: `${snapshotUrl}/raw`, headers: browserHeaders });
+  assert.equal(raw.statusCode, 200, raw.body);
+  assert.equal(raw.body, changed);
+  const audit = (await app.inject({ method: 'GET', url: '/api/config-backups/audit', headers: browserHeaders })).json().items;
+  assert.ok(audit.some((entry: { action: string; details: { snapshotId?: string } }) =>
+    entry.action === 'snapshot_raw_downloaded' && entry.details.snapshotId === snapshotId));
 });
 
 test('unchanged captures deduplicate, failures preserve last good version, and oversize content is refused', async () => {

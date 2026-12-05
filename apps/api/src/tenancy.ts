@@ -72,9 +72,9 @@ function siteItems(db: PatchnestDatabase, tenantId: string): Row[] {
 }
 
 export function registerTenancyRoutes(app: FastifyInstance, input: {
-  db: PatchnestDatabase; auth: AuthService; mode: TenancyMode;
+  db: PatchnestDatabase; auth: AuthService; mode: TenancyMode; version: string | null;
 }): TenancyService {
-  const { db, auth, mode } = input;
+  const { db, auth, mode, version } = input;
   async function sessionUser(request: FastifyRequest): Promise<{ id: string; isPlatformAdmin: boolean } | null> {
     const user = await auth.currentUser(request);
     if (!user) return null;
@@ -120,13 +120,14 @@ export function registerTenancyRoutes(app: FastifyInstance, input: {
     if (selection.role !== 'owner' && !selection.isPlatformAdmin) fail('Workspace owner access is required', 403);
   }
 
-  app.get('/api/tenancy/context', async (request) => {
+  app.get('/api/tenancy/context', async (request, reply) => {
     const { user, tenants } = await available(request);
     const header = request.headers['x-patchnest-tenant-id'];
     if (header !== undefined && (typeof header !== 'string' || !header.trim())) fail('Invalid tenant selection');
     const selected = header ? tenants.find((tenant) => tenant.id === header) : tenants[0];
     if (header && !selected) fail('Workspace access denied', 403);
-    return { mode, tenant: selected ? { id: selected.id, name: selected.name, role: selected.role } : null,
+    reply.header('Cache-Control', 'no-store');
+    return { mode, version, tenant: selected ? { id: selected.id, name: selected.name, role: selected.role } : null,
       tenants, sites: selected ? siteItems(db, selected.id) : [],
       canCreateTenant: mode === 'managed' && Boolean(user?.isPlatformAdmin),
       canManageSites: Boolean(selected && (selected.role === 'owner' || user?.isPlatformAdmin)) };

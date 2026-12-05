@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import manifest from '../../../package.json' with { type: 'json' };
 import { openDatabase } from '../dist/db.js';
 import { buildServer } from '../dist/server.js';
 
@@ -28,6 +29,12 @@ test('site keys enroll agents into separate sites and duplicate network identiti
     publicOrigin: origin, tenancyMode: 'private', serveWeb: false });
   try {
     const session = await setup(app);
+    const unauthenticated = await app.inject({ method: 'GET', url: '/api/tenancy/context' });
+    assert.equal(unauthenticated.statusCode, 401);
+    const context = await app.inject({ method: 'GET', url: '/api/tenancy/context', headers: headers(session) });
+    assert.equal(context.statusCode, 200, context.body);
+    assert.equal(context.json().version, manifest.version);
+    assert.equal(context.headers['cache-control'], 'no-store');
     const siteA = await app.inject({ method: 'POST', url: '/api/sites', headers: headers(session),
       payload: { name: 'East office', location: 'Toronto' } });
     const siteB = await app.inject({ method: 'POST', url: '/api/sites', headers: headers(session),
@@ -157,8 +164,10 @@ test('managed tenants isolate inventory and require membership for directory use
     const member = cookie(login);
     assert.equal((await app.inject({ method: 'GET', url: '/api/racks',
       headers: { cookie: member } })).statusCode, 403);
-    assert.equal((await app.inject({ method: 'GET', url: '/api/tenancy/context',
-      headers: { cookie: member } })).json().tenant, null);
+    const context = await app.inject({ method: 'GET', url: '/api/tenancy/context', headers: { cookie: member } });
+    assert.equal(context.statusCode, 200, context.body);
+    assert.equal(context.json().tenant, null);
+    assert.equal(context.json().version, manifest.version);
     const assigned = await app.inject({ method: 'POST', url: `/api/tenants/${a.tenant.id}/members`,
       headers: headers(admin, a.tenant.id), payload: { userId: login.json().user.id, role: 'member' } });
     assert.equal(assigned.statusCode, 201, assigned.body);

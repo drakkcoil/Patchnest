@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { createReadStream, existsSync } from 'node:fs';
+import { createReadStream, existsSync, readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -53,6 +53,16 @@ const maxDeviceFreshnessMs = 7 * 24 * 60 * 60 * 1000;
 const scanRuntimeAllowanceMs = 5 * 60 * 1000;
 const now = () => new Date().toISOString();
 const hashToken = (value: string) => createHash('sha256').update(value).digest('hex');
+
+function readAppVersion(): string | null {
+  try {
+    const manifest = readFileSync(new URL('../../../package.json', import.meta.url), 'utf8');
+    const { version } = JSON.parse(manifest) as { version?: unknown };
+    return (typeof version === 'string' && version.trim()) || null;
+  } catch {
+    return null;
+  }
+}
 
 class ApiError extends Error {
   constructor(message: string, public statusCode = 400) { super(message); }
@@ -737,7 +747,7 @@ export async function buildServer(options: ServerOptions = {}): Promise<FastifyI
     ldapConfig: options.ldapConfig,
     ldapAuthenticator: options.ldapAuthenticator,
   });
-  const tenancy = registerTenancyRoutes(app, { db, auth, mode: tenancyMode });
+  const tenancy = registerTenancyRoutes(app, { db, auth, mode: tenancyMode, version: readAppVersion() });
   if (options.tlsManager) {
     const tlsManager = options.tlsManager;
     async function requireWorkspaceSession(request: import('fastify').FastifyRequest): Promise<void> {
