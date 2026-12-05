@@ -184,6 +184,82 @@ export function openDatabase(path = process.env.PATCHNEST_DB_PATH ?? defaultData
       ciphertext TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS config_backup_profiles (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      username TEXT NOT NULL,
+      port INTEGER NOT NULL DEFAULT 22 CHECK (port BETWEEN 1 AND 65535),
+      auth_type TEXT NOT NULL CHECK (auth_type IN ('password', 'privateKey')),
+      credential_ciphertext TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (tenant_id, site_id, name)
+    );
+    CREATE INDEX IF NOT EXISTS idx_config_backup_profiles_site ON config_backup_profiles(tenant_id, site_id);
+    CREATE TABLE IF NOT EXISTS config_backup_targets (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+      agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+      ip TEXT NOT NULL,
+      driver TEXT NOT NULL,
+      profile_id TEXT NOT NULL REFERENCES config_backup_profiles(id) ON DELETE RESTRICT,
+      enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+      interval_minutes INTEGER NOT NULL DEFAULT 1440 CHECK (interval_minutes BETWEEN 60 AND 10080),
+      host_key_sha256 TEXT NOT NULL DEFAULT '',
+      candidate_host_key_sha256 TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'not_started',
+      last_error_code TEXT NOT NULL DEFAULT '',
+      last_error_message TEXT NOT NULL DEFAULT '',
+      last_attempt_at TEXT,
+      last_success_at TEXT,
+      last_changed_at TEXT,
+      next_due_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (agent_id, ip)
+    );
+    CREATE INDEX IF NOT EXISTS idx_config_backup_targets_due ON config_backup_targets(agent_id, enabled, next_due_at);
+    CREATE TABLE IF NOT EXISTS config_backup_jobs (
+      id TEXT PRIMARY KEY,
+      target_id TEXT NOT NULL REFERENCES config_backup_targets(id) ON DELETE CASCADE,
+      agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+      state TEXT NOT NULL CHECK (state IN ('queued', 'leased', 'success', 'failed')),
+      manual INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      leased_at TEXT,
+      lease_until TEXT,
+      completed_at TEXT,
+      error_code TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX IF NOT EXISTS idx_config_backup_jobs_agent_state ON config_backup_jobs(agent_id, state, created_at);
+    CREATE TABLE IF NOT EXISTS config_backup_snapshots (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+      target_id TEXT NOT NULL REFERENCES config_backup_targets(id) ON DELETE CASCADE,
+      job_id TEXT REFERENCES config_backup_jobs(id) ON DELETE SET NULL,
+      content_ciphertext TEXT NOT NULL,
+      content_sha256 TEXT NOT NULL,
+      byte_size INTEGER NOT NULL,
+      captured_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_config_backup_snapshots_target ON config_backup_snapshots(target_id, captured_at DESC);
+    CREATE TABLE IF NOT EXISTS config_backup_audit (
+      id TEXT PRIMARY KEY,
+      tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      site_id TEXT NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+      actor_user_id TEXT REFERENCES auth_users(id) ON DELETE SET NULL,
+      agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+      target_id TEXT,
+      action TEXT NOT NULL,
+      at TEXT NOT NULL,
+      details_json TEXT NOT NULL DEFAULT '{}'
+    );
+    CREATE INDEX IF NOT EXISTS idx_config_backup_audit_tenant_at ON config_backup_audit(tenant_id, at DESC);
     CREATE TABLE IF NOT EXISTS switch_snapshots (
       agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
       ip TEXT NOT NULL,

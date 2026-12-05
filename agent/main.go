@@ -212,6 +212,8 @@ func run(ctx context.Context, c config, once bool) error {
 		saved.SNMPCursor = result.nextSNMPCursor
 		return saveRegistration(c.StateFile, saved)
 	}
+	// Keep configuration collection independent of the discovery sweep.
+	go runConfigBackupLoop(ctx, c, api, saved)
 	var updateState updateRuntime
 	if err := api.checkManagedUpdate(ctx, saved, c, &updateState); err != nil {
 		if errors.Is(err, errUpdateRestart) { return err }
