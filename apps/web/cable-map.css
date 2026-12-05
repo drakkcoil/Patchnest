@@ -151,3 +151,49 @@
   .cable-map-index-head { display: block; }
   .cable-map-index-head span { display: block; margin-top: 3px; }
 }
+
+.cable-map--connections .cable-map-focus-note {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 13px 28px;
+  border-top: 1px solid #3a534f;
+  background: linear-gradient(90deg, #263e36, #1c3030);
+}
+.cable-map-focus-icon { display: grid; place-items: center; width: 31px; height: 31px; flex: none; border-radius: 9px; background: #a9ed761c; color: #b9ef9d; }
+.cable-map-focus-note strong, .cable-map-focus-note span { display: block; }
+.cable-map-focus-note strong { color: #e6f6e9; font-size: 12px; }
+.cable-map-focus-note div > span { margin-top: 2px; color: #a8c1b5; font-size: 11px; }
+.cable-map--connections.is-focused .cable-map-scroll { max-height: 314px; }
+.cable-map--connections .cable-map-index-head { align-items: center; }
+.cable-map--connections .cable-map-index-head > div { min-width: 0; }
+.cable-map--connections .cable-map-index-head > div > span { display: block; margin-top: 3px; }
+.cable-map-index-count { flex: none; padding: 5px 8px; border: 1px solid #476354; border-radius: 999px; background: #253d33; color: #b8e69f !important; font-size: 10px !important; font-weight: 800; white-space: nowrap; }
+.cable-map--connections .cable-map-links { max-height: 320px; }
+.cable-map--connections .cable-map-link { min-height: 47px; }
+.cable-map--connections .cable-map-link strong { font-size: 12px; }
+.cable-map-search { display: flex; align-items: center; gap: 8px; min-height: 39px; margin-bottom: 10px; padding: 0 10px; border: 1px solid #46625d; border-radius: 9px; background: #102226; color: #a8c8b8; }
+.cable-map-search:focus-within { border-color: #a9ed76; box-shadow: 0 0 0 3px #a9ed7621; }
+.cable-map-search > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; }
+.cable-map-search input { width: 100%; min-width: 0; height: 37px; border: 0; outline: 0; background: transparent; color: #eef8ef; font: inherit; font-size: 11px; }
+.cable-map-search input::placeholder { color: #7d9d92; opacity: 1; }
+.cable-map-no-results { display: grid; gap: 4px; padding: 28px 14px; border: 1px dashed #48645e; border-radius: 9px; color: #dceee3; text-align: center; }
+.cable-map-no-results strong { font-size: 12px; }
+.cable-map-no-results span { color: #91aea3; font-size: 11px; }
+.cable-map-mobile-route { display: none; }
+@media (max-width: 1100px) {
+  .cable-map--connections .cable-map-focus-note { padding: 12px 18px; }
+  .cable-map--connections .cable-map-scroll { display: none; }
+  .cable-map-mobile-route { display: grid; gap: 0; padding: 17px; border-top: 1px solid #3a534f; border-bottom: 1px solid #3a534f; background: #101e24; }
+  .cable-map-mobile-end { display: grid; gap: 3px; padding: 12px 14px; border: 1px solid #557568; border-radius: 11px; background: linear-gradient(120deg, #263e3a, #1a3032); box-shadow: 0 9px 20px #0004; }
+  .cable-map-mobile-end > span { color: #b3e896; font-size: 9px; font-weight: 800; letter-spacing: .13em; }
+  .cable-map-mobile-end strong { overflow: hidden; color: #f1f9f1; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+  .cable-map-mobile-end small { color: #abcac0; font: 11px ui-monospace, monospace; }
+  .cable-map-mobile-path { position: relative; display: grid; place-items: center; min-height: 65px; }
+  .cable-map-mobile-path i { position: absolute; inset: 0 auto; width: 3px; background: var(--cable-map-route-color); box-shadow: 0 0 12px var(--cable-map-route-color); }
+  .cable-map-mobile-path span { position: relative; max-width: calc(100% - 36px); overflow: hidden; padding: 6px 10px; border: 1px solid var(--cable-map-route-color); border-radius: 999px; background: #172b2d; color: #edf8ed; font-size: 10px; font-weight: 800; text-overflow: ellipsis; white-space: nowrap; }
+}
+@media (max-width: 520px) {
+  .cable-map--connections .cable-map-index-head { display: flex; flex-wrap: wrap; align-items: flex-start; }
+  .cable-map--connections .cable-map-index-count { display: inline-flex; width: max-content; margin: 0 0 0 auto; }
+}

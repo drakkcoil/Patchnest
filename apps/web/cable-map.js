@@ -29,6 +29,20 @@ export const colorOf = (cable) => {
 export const nodeLocation = (device) => device?.rackName || device?.ip || device?.hostname || 'Documented device';
 export const uniquePorts = (ports) => [...new Set(ports.map((port) => String(port || '').trim()).filter(Boolean))];
 
+export function filterCableLinks(cables, devices, search) {
+  const query = String(search || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (!query) return cables;
+  const byId = new Map(devices.map((device) => [String(device.id), device]));
+  return cables.filter((cable) => {
+    const from = byId.get(String(cable.fromDeviceId));
+    const to = byId.get(String(cable.toDeviceId));
+    const haystack = [cable.label, cable.type, cable.notes, cable.fromPort, cable.toPort,
+      nameOf(from), from?.hostname, from?.ip, nameOf(to), to?.hostname, to?.ip]
+      .map((value) => String(value || '').toLowerCase()).join(' ');
+    return haystack.includes(query);
+  });
+}
+
 export function nodeMarkup(node, position, linkedPorts, selected, escape, icon,
   { className = '', dataAttribute = 'data-device', label = 'View' } = {}) {
   const device = node.device;
@@ -61,7 +75,7 @@ function pathFor(from, to, offset) {
     labelX: loop + (onRight ? 25 : -25), labelY: (sourceY + targetY) / 2 };
 }
 
-function visualLayout(nodes, links) {
+function visualLayout(nodes, links, focused = false) {
   const degree = new Map(nodes.map((node) => [node.id, 0]));
   for (const link of links) {
     degree.set(link.fromDeviceId, (degree.get(link.fromDeviceId) || 0) + 1);
@@ -78,33 +92,43 @@ function visualLayout(nodes, links) {
   }
   const positions = new Map();
   const rowHeight = 136;
-  left.forEach((node, index) => positions.set(node.id, { x: 56, y: 78 + index * rowHeight }));
-  right.forEach((node, index) => positions.set(node.id, { x: 680, y: 78 + index * rowHeight }));
-  return { positions, coreColumn, height: Math.max(360, 120 + Math.max(left.length, right.length) * rowHeight) };
+  left.forEach((node, index) => positions.set(node.id, { x: 56, y: (focused ? 92 : 78) + index * rowHeight }));
+  right.forEach((node, index) => positions.set(node.id, { x: 680, y: (focused ? 92 : 78) + index * rowHeight }));
+  return { positions, coreColumn, height: focused ? 314 : Math.max(360, 120 + Math.max(left.length, right.length) * rowHeight) };
 }
 
-export function renderCableMap({ devices = [], cables = [], selectedCableId = null, esc, svg } = {}) {
+export function renderCableMap({ devices = [], cables = [], selectedCableId = null, search = '', esc, svg } = {}) {
   const escape = typeof esc === 'function' ? esc : escapeHtml;
   const icon = typeof svg === 'function' ? svg : () => '';
   const links = Array.isArray(cables) ? cables.filter((cable) => cable?.fromDeviceId && cable?.toDeviceId) : [];
   if (!links.length) return `<section class="panel cable-map" aria-label="Cable connection map"><div class="cable-map-head"><div><p class="eyebrow">VISUAL CONNECTIONS</p><h2>See every link.</h2><p>Map a cable to reveal its path between documented devices.</p></div></div><div class="cable-map-empty"><span>${icon('cable', 33)}</span><strong>No cable paths yet</strong><p>Add a cable with ports at both ends to draw the first connection.</p><button class="btn primary" data-action="new-cable">Add cable</button></div></section>`;
 
-  const deviceById = new Map((Array.isArray(devices) ? devices : []).map((device) => [String(device.id), device]));
-  const involved = [...new Set(links.flatMap((link) => [String(link.fromDeviceId), String(link.toDeviceId)]))];
+  const deviceList = Array.isArray(devices) ? devices : [];
+  const deviceById = new Map(deviceList.map((device) => [String(device.id), device]));
+  const matching = filterCableLinks(links, deviceList, search);
+  const allIds = new Set(links.flatMap((link) => [String(link.fromDeviceId), String(link.toDeviceId)]));
+  const focused = allIds.size > 8 || links.length > 10;
+  const selected = matching.find((link) => String(link.id) === String(selectedCableId)) || matching[0] ||
+    links.find((link) => String(link.id) === String(selectedCableId)) || links[0];
+  const diagramLinks = focused ? [selected] : links;
+  const involved = [...new Set(diagramLinks.flatMap((link) => [String(link.fromDeviceId), String(link.toDeviceId)]))];
   const nodes = involved.map((id) => ({ id, device: deviceById.get(id) || { id, name: 'Missing device', type: 'Unknown', status: 'unknown' } }));
-  const selected = links.find((link) => String(link.id) === String(selectedCableId)) || links[0];
   const selectedIds = new Set([String(selected.fromDeviceId), String(selected.toDeviceId)]);
-  const { positions, coreColumn, height } = visualLayout(nodes, links);
+  const { positions, coreColumn, height } = visualLayout(nodes, diagramLinks, focused);
+  if (focused && selected.fromDeviceId !== selected.toDeviceId) {
+    positions.set(String(selected.fromDeviceId), { x: 56, y: 92 });
+    positions.set(String(selected.toDeviceId), { x: 680, y: 92 });
+  }
   const linkedPorts = new Map(nodes.map((node) => [node.id, []]));
-  for (const link of links) {
+  for (const link of focused ? [selected] : links) {
     linkedPorts.get(String(link.fromDeviceId))?.push(link.fromPort);
     linkedPorts.get(String(link.toDeviceId))?.push(link.toPort);
   }
   const pairOf = (link) => [String(link.fromDeviceId), String(link.toDeviceId)].sort().join('|');
   const pairTotals = new Map();
-  for (const link of links) pairTotals.set(pairOf(link), (pairTotals.get(pairOf(link)) || 0) + 1);
+  for (const link of diagramLinks) pairTotals.set(pairOf(link), (pairTotals.get(pairOf(link)) || 0) + 1);
   const parallels = new Map();
-  const paths = links.map((link) => {
+  const paths = diagramLinks.map((link) => {
     const from = positions.get(String(link.fromDeviceId));
     const to = positions.get(String(link.toDeviceId));
     if (!from || !to) return '';
@@ -124,9 +148,14 @@ export function renderCableMap({ devices = [], cables = [], selectedCableId = nu
   }).join('');
   const nodeCards = nodes.map((node) => nodeMarkup(node, positions.get(node.id), linkedPorts.get(node.id) || [],
     selectedIds.has(node.id), escape, icon)).join('');
-  const list = links.map((link) => linkListItem(link, deviceById, String(link.id) === String(selected.id), escape)).join('');
+  const list = matching.map((link) => linkListItem(link, deviceById, String(link.id) === String(selected.id), escape)).join('');
   const detail = cableDetailMarkup(selected, deviceById, escape, icon);
-  return `<section class="panel cable-map" aria-label="Cable connection map"><div class="cable-map-head"><div><p class="eyebrow">VISUAL CONNECTIONS</p><h2>Follow the signal.</h2><p>Every line represents a documented cable between two devices.</p></div><div class="cable-map-count"><strong>${links.length}</strong><span>mapped ${links.length === 1 ? 'link' : 'links'}</span></div></div><div class="cable-map-scroll" tabindex="0" aria-label="Visual cable diagram; scroll to explore"><div class="cable-map-canvas" style="height:${height}px"><div class="cable-map-column-label left">${coreColumn ? 'CORE &amp; DISTRIBUTION' : 'DOCUMENTED DEVICES'}</div><div class="cable-map-column-label right">${coreColumn ? 'CONNECTED EQUIPMENT' : 'LINKED DEVICES'}</div><svg class="cable-map-lines" viewBox="0 0 960 ${height}" preserveAspectRatio="xMinYMin meet" aria-hidden="true"><defs><filter id="cable-map-glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="4" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>${paths}</svg>${nodeCards}</div></div><div class="cable-map-bottom"><div class="cable-map-index"><div class="cable-map-index-head"><strong>Documented links</strong><span>Select a cable to trace it</span></div><div class="cable-map-links">${list}</div></div>${detail}</div><p class="cable-map-caption">Port names and paths come from cable records. Device faces show only documented connection labels.</p></section>`;
+  const query = String(search || '').trim();
+  const focusNote = focused ? `<div class="cable-map-focus-note" role="status"><span class="cable-map-focus-icon">${icon('link', 17)}</span><div><strong>One route in focus</strong><span>${links.length - 1} other ${links.length === 2 ? 'connection is' : 'connections are'} available in the searchable list below.</span></div></div>` : '';
+  const matchLabel = query ? `${matching.length} of ${links.length} links` : `${links.length} links`;
+  const indexContent = matching.length ? list : '<div class="cable-map-no-results"><strong>No matching connections</strong><span>Try a device name, IP, port, or cable label. The previous route remains visible above.</span></div>';
+  const mobileRoute = `<div class="cable-map-mobile-route" style="--cable-map-route-color:${colorOf(selected)}"><div class="cable-map-mobile-end"><span>FROM DEVICE</span><strong>${escape(nameOf(deviceById.get(String(selected.fromDeviceId))))}</strong><small>${escape(selected.fromPort || 'Port not set')}</small></div><div class="cable-map-mobile-path"><i></i><span>${escape(selected.label || selected.type || 'Cable')}</span></div><div class="cable-map-mobile-end"><span>TO DEVICE</span><strong>${escape(nameOf(deviceById.get(String(selected.toDeviceId))))}</strong><small>${escape(selected.toPort || 'Port not set')}</small></div></div>`;
+  return `<section class="panel cable-map cable-map--connections ${focused ? 'is-focused' : ''}" aria-label="Cable connection map"><div class="cable-map-head"><div><p class="eyebrow">VISUAL CONNECTIONS</p><h2>Trace a connection.</h2><p>Choose any documented cable to see its path and port labels.</p></div><div class="cable-map-count"><strong>${links.length}</strong><span>mapped ${links.length === 1 ? 'link' : 'links'}</span></div></div>${focusNote}${mobileRoute}<div class="cable-map-scroll" tabindex="0" aria-label="${focused ? 'Focused cable route' : 'Visual cable diagram; scroll to explore'}"><div class="cable-map-canvas" style="height:${height}px"><div class="cable-map-column-label left">${focused ? 'FROM DEVICE' : coreColumn ? 'CORE &amp; DISTRIBUTION' : 'DOCUMENTED DEVICES'}</div><div class="cable-map-column-label right">${focused ? 'TO DEVICE' : coreColumn ? 'CONNECTED EQUIPMENT' : 'LINKED DEVICES'}</div><svg class="cable-map-lines" viewBox="0 0 960 ${height}" preserveAspectRatio="xMinYMin meet" aria-hidden="true"><defs><filter id="cable-map-glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="4" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>${paths}</svg>${nodeCards}</div></div><div class="cable-map-bottom"><div class="cable-map-index"><div class="cable-map-index-head"><div><strong>Documented links</strong><span>Search and choose a route to trace</span></div><span class="cable-map-index-count">${matchLabel}</span></div><label class="cable-map-search"><span class="sr-only">Search connections</span>${icon('search', 16)}<input id="cable-map-search" type="search" autocomplete="off" placeholder="Device, IP, port, or cable" value="${escape(search)}" aria-label="Search connections"></label><div class="cable-map-links" aria-label="Documented connections">${indexContent}</div></div>${detail}</div><p class="cable-map-caption">Paths reflect saved cable records. Search the list to trace any connection.</p></section>`;
 }
 
 export function linkListItem(link, deviceById, active, escape, action = 'select-cable-map') {
